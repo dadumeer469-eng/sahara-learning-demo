@@ -11,7 +11,12 @@ import { SplashScreen } from 'src/components/loading-screen';
 
 // JWT
 const JwtLoginPage = lazy(() => import('src/pages/auth/jwt/login'));
-const JwtRegisterPage = lazy(() => import('src/pages/auth/jwt/register'));
+
+// LOGIN-ONLY (2026-11-30): the /auth/register route was removed — public
+// registration is disabled (the backend returns 403 for POST
+// /auth/register). Accounts are created by an administrator from the
+// admin panel. The register page/view files still exist so this is
+// reversible.
 
 // ----------------------------------------------------------------------
 
@@ -31,14 +36,6 @@ export const authRoutes = [
                 element: (
                     <AuthClassicLayout>
                         <JwtLoginPage />
-                    </AuthClassicLayout>
-                )
-            },
-            {
-                path: 'register',
-                element: (
-                    <AuthClassicLayout title="You can enjoy with Our PlatForm">
-                        <JwtRegisterPage />
                     </AuthClassicLayout>
                 )
             }

@@ -30,19 +30,7 @@ function changeBalance(user, amount, type, note) {
 const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets);
 const { parseCricbuzzHome: parseHome, marketsForReal: mktsFor } = require('../server/realdata');
 
-let base; let token;
-before(async () => {
-  await new Promise((r) => server.listen(0, r));
-  base = `http://127.0.0.1:${server.address().port}`;
-  const r = await call('POST', '/auth/register', {
-    email: 'real@example.com', password: 'secret123', firstname: 'Real', lastname: 'Data',
-    username: 'realdata', country: 'PK', currency: 'DEMO',
-  });
-  assert.equal(r.status, 201);
-  token = r.data.accessToken; // starts with 5000 welcome credits
-});
-after(() => server.close());
-
+let base; let token; let adminToken;
 const call = async (method, p, body, auth) => {
   const res = await fetch(base + p, {
     method,
@@ -51,6 +39,27 @@ const call = async (method, p, body, auth) => {
   });
   return { status: res.status, data: await res.json().catch(() => ({})) };
 };
+// Public registration is disabled — test users are created by the admin
+// with 5,000 initial play credits, then logged in.
+const adminCreateToken = async (email) => {
+  if (!adminToken) {
+    const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
+    assert.equal(adminLogin.status, 200);
+    adminToken = adminLogin.data.accessToken;
+  }
+  const created = await call('POST', '/admin/users',
+    { email, password: 'secret123', initialBalance: 5000 }, adminToken);
+  assert.equal(created.status, 201);
+  const login = await call('POST', '/auth/login', { email, password: 'secret123' });
+  assert.equal(login.status, 200);
+  return login.data.accessToken;
+};
+before(async () => {
+  await new Promise((r) => server.listen(0, r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  token = await adminCreateToken('real@example.com'); // starts with 5000 play credits
+});
+after(() => server.close());
 
 // Fabricated Cricbuzz-shaped payload builder (parser/settlement tests).
 const fakePayload = ({ matchId, state, status, format = 'T20', t1 = 'Alpha XI', t2 = 'Beta XI', score = null }) => ({
@@ -204,12 +213,7 @@ test('settlement (test): unparseable winner leaves the bet OPEN', async () => {
 // ------------------------------------------------------------ fancy markets
 let fancyToken;
 test('fancy markets: live match offers over/session markets with model lines', async () => {
-  const r = await call('POST', '/auth/register', {
-    email: 'fancy@example.com', password: 'secret123', firstname: 'Fan', lastname: 'Cy',
-    username: 'fancy', country: 'PK', currency: 'DEMO',
-  });
-  assert.equal(r.status, 201);
-  fancyToken = r.data.accessToken; // 5000 welcome credits
+  fancyToken = await adminCreateToken('fancy@example.com'); // 5000 play credits
 
   const score = {
     team1Score: { inngs1: { inningsId: 1, runs: 36, wickets: 1, overs: 4.0 } },

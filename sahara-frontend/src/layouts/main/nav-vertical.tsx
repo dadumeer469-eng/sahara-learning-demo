@@ -23,7 +23,7 @@ import { NavSectionVertical } from 'src/components/nav-section';
 import Image from 'src/components/image';
 //
 import { NAV } from '../config-layout';
-import { useSportsNavData, useCasinoNavData, useFooterNavData } from './config-navigationMini';
+import { useSportsNavData, useFooterNavData } from './config-navigationMini';
 import { NavToggleButton } from '../_common';
 import DownloadAPP from '../_common/downloadapp';
 // ----------------------------------------------------------------------
@@ -42,13 +42,9 @@ export default function NavVertical({ openNav, onCloseNav }: Props) {
 
     const navSportsData = useSportsNavData();
 
-    const navCasinoData = useCasinoNavData();
-
     const navFooterData = useFooterNavData();
 
     const [open, setOpen] = useState(false);
-
-    const [selectStatus, setSelectStatus] = useState(true);
 
     const handleClose = () => {
         setOpen(false);
@@ -76,96 +72,27 @@ export default function NavVertical({ openNav, onCloseNav }: Props) {
         >
             <Stack direction="row" flexGrow={1} justifyContent="space-evenly" p={1}>
                 <Box component="img" src="/assets/icons/auth/loginHome.svg" onClick={() => navigate('/')} />
-                <Stack direction="row" sx={{ position: 'relative' }}>
-                    <Box
-                        sx={{
-                            bgcolor: selectStatus ? '#D9B80B' : '#1E2738',
-                            borderRadius: 0,
-                            color: selectStatus ? '#0C1221' : 'white',
-                            fontWeight: 600,
-                            fontSize: '15px',
-                            lineHeight: '17.58px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            p: 1,
-                            pr: 3
-                        }}
-                        onClick={() => {
-                            setSelectStatus(true);
-                        }}
-                    >
-                        SPORT
-                    </Box>
-                    <Box
-                        sx={{
-                            transform: 'skew(-20deg)',
-                            width: '13px',
-                            height: '40px',
-                            zIndex: 2,
-                            background: '#0C1221',
-                            position: 'absolute',
-                            right: '47%',
-                            top: '-2px'
-                        }}
-                    />
-                    <Box
-                        sx={{
-                            bgcolor: !selectStatus ? '#D9B80B' : '#1E2738',
-                            color: !selectStatus ? '#0C1221' : 'white',
-                            zIndex: 1,
-                            borderRadius: 0,
-                            fontSize: '15px',
-                            lineHeight: '17.58px',
-                            fontWeight: 600,
-                            p: 1,
-                            pl: '20px',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center'
-                        }}
-                        onClick={() => {
-                            setSelectStatus(false);
-                        }}
-                    >
-                        CASINO
-                    </Box>
-                </Stack>
+                {/* CRICKET-ONLY (2026-11-30): the SPORT / CASINO toggle was removed — the
+                    vertical nav now shows the cricket (sports) links only. The casino
+                    nav data still exists in config-navigationMini.tsx (useCasinoNavData)
+                    so this is reversible. */}
                 <Box component="img" src="/assets/icons/auth/bx_x.svg" onClick={onCloseNav} />
             </Stack>
-            {selectStatus ? (
-                <NavSectionVertical
-                    data={navSportsData}
-                    sx={{
-                        '& .MuiButtonBase-root': {
-                            p: 0,
-                            minHeight: '30px',
-                            fontWeight: 500,
-                            color: '#4E596F'
-                        },
-                        '& span': { margin: 0 },
-                        '& ul': {
-                            p: 0
-                        }
-                    }}
-                />
-            ) : (
-                <NavSectionVertical
-                    data={navCasinoData}
-                    sx={{
-                        '& .MuiButtonBase-root': {
-                            p: 0,
-                            minHeight: '30px',
-                            fontWeight: 500,
-                            color: '#4E596F'
-                        },
-                        '& span': { margin: 0 },
-                        '& ul': {
-                            p: 0
-                        }
-                    }}
-                />
-            )}
+            <NavSectionVertical
+                data={navSportsData}
+                sx={{
+                    '& .MuiButtonBase-root': {
+                        p: 0,
+                        minHeight: '30px',
+                        fontWeight: 500,
+                        color: '#4E596F'
+                    },
+                    '& span': { margin: 0 },
+                    '& ul': {
+                        p: 0
+                    }
+                }}
+            />
             <NavSectionVertical
                 data={navFooterData}
                 mt={2.5}

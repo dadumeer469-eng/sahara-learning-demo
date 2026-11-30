@@ -8,7 +8,7 @@ export default function AdminPage() {
     return (
         <>
             <Helmet>
-                <title> Administration : Betgold216 Sports betting and online casino </title>
+                <title> Administration : Sahara Cricket Exchange - learning demo (virtual credits) </title>
             </Helmet>
 
             <AdminDashboard />

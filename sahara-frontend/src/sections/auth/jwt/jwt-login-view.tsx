@@ -4,15 +4,12 @@ import { useState } from 'react';
 import { yupResolver } from '@hookform/resolvers/yup';
 // @mui
 import LoadingButton from '@mui/lab/LoadingButton';
-import Link from '@mui/material/Link';
 import Alert from '@mui/material/Alert';
 import Stack from '@mui/material/Stack';
 import IconButton from '@mui/material/IconButton';
 import Typography from '@mui/material/Typography';
 import InputAdornment from '@mui/material/InputAdornment';
 // routes
-import { paths } from 'src/routes/paths';
-import { RouterLink } from 'src/routes/components';
 import { useSearchParams, useRouter } from 'src/routes/hooks';
 // config
 import { PATH_AFTER_LOGIN } from 'src/config-global';
@@ -75,13 +72,12 @@ export default function JwtLoginView() {
         <Stack spacing={2} sx={{ mb: 5 }}>
             <Typography variant="h4">Sign in to Our platform</Typography>
 
-            <Stack direction="row" spacing={0.5}>
-                <Typography variant="body2">New user?</Typography>
-
-                <Link component={RouterLink} href={paths.auth.jwt.register} variant="subtitle2">
-                    Create an account
-                </Link>
-            </Stack>
+            {/* LOGIN-ONLY (2026-11-30): the "New user? Create an account" link
+                was removed — public registration is disabled; accounts are
+                created by an administrator. */}
+            <Typography variant="body2" color="text.secondary">
+                Log in with the account created for you by an administrator.
+            </Typography>
         </Stack>
     );
 
@@ -106,9 +102,9 @@ export default function JwtLoginView() {
                 }}
             />
 
-            <Link variant="body2" color="inherit" underline="always" sx={{ alignSelf: 'flex-end' }}>
-                Forgot password?
-            </Link>
+            <Typography variant="body2" color="text.secondary" sx={{ alignSelf: 'flex-end' }}>
+                Forgot your password? Ask an administrator to reset it.
+            </Typography>
 
             <LoadingButton
                 fullWidth

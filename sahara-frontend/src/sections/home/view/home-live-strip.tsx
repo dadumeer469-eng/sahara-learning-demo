@@ -1,6 +1,8 @@
 // Compact "live now" strip for the homepage: real live cricket from
-// GET /sports/live (+ the demo jackpot from GET /casino/getJackpot).
-// Renders nothing while loading or on error — the homepage must never break.
+// GET /sports/live. Renders nothing while loading or on error — the
+// homepage must never break.
+// CRICKET-ONLY (2026-11-30): the demo casino jackpot line was removed
+// from the empty state.
 import { useEffect, useState } from 'react';
 import { Link as RouterLink } from 'react-router-dom';
 // @mui
@@ -49,26 +51,25 @@ function scoreLine(match: LiveMatch): string {
 
 export default function HomeLiveStrip() {
     const [live, setLive] = useState<LiveMatch | null>(null);
-    const [jackpot, setJackpot] = useState<number | null>(null);
     const [ready, setReady] = useState(false);
 
     useEffect(() => {
         let alive = true;
-        Promise.all([
-            fetcher(endpoints.sports.live).catch(() => null),
-            fetcher(endpoints.jackpot.get).catch(() => null)
-        ]).then(([liveData, jackpotData]) => {
-            if (!alive) {
-                return;
-            }
-            if (liveData && typeof liveData === 'object' && 'id' in (liveData as Record<string, unknown>)) {
-                setLive(liveData as LiveMatch);
-            }
-            if (jackpotData && typeof jackpotData.amount === 'number') {
-                setJackpot(jackpotData.amount);
-            }
-            setReady(true);
-        });
+        fetcher(endpoints.sports.live)
+            .then((liveData) => {
+                if (!alive) {
+                    return;
+                }
+                if (liveData && typeof liveData === 'object' && 'id' in (liveData as Record<string, unknown>)) {
+                    setLive(liveData as LiveMatch);
+                }
+                setReady(true);
+            })
+            .catch(() => {
+                if (alive) {
+                    setReady(true);
+                }
+            });
         return () => {
             alive = false;
         };
@@ -117,10 +118,7 @@ export default function HomeLiveStrip() {
                                 No live matches right now
                             </Typography>
                             <Typography variant="body2" color="text.secondary">
-                                {jackpot !== null
-                                    ? `Demo jackpot: ${jackpot.toLocaleString('en-US')} virtual credits. `
-                                    : ''}
-                                Check the upcoming matches and demo bets.
+                                Check the upcoming matches below.
                             </Typography>
                         </Box>
                         <Button

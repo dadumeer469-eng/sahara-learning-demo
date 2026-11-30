@@ -30,7 +30,7 @@ function send(res, status, body) {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
-    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   });
   res.end(data);
 }
@@ -54,6 +54,7 @@ function publicUser(u) {
     displayName: `${u.firstname || ''} ${u.lastname || ''}`.trim() || u.username,
     country: u.country, currency: u.currency, role: u.role || 'user',
     balance: u.balance, // virtual play credits
+    blocked: Boolean(u.blocked),
     isVirtualAccount: true,
     createdAt: u.created_at,
   };
@@ -68,6 +69,8 @@ function getUser(req) {
 function requireUser(req, res) {
   const user = getUser(req);
   if (!user) { send(res, 401, { error: 'Unauthorized — login required (demo auth)' }); return null; }
+  // A blocked user's existing token stops working immediately.
+  if (user.blocked) { send(res, 403, { error: 'This account has been blocked by the admin (demo)' }); return null; }
   return user;
 }
 
@@ -164,23 +167,13 @@ route('GET', '/', (req, res) => send(res, 200, {
 }));
 
 // ---- auth (frontend: /auth/login, /auth/register, /auth/me, /auth/logout)
+// Public self-registration is DISABLED (admin-only user creation).
+// The route is kept (returning 403) so old clients get a clear error
+// instead of a confusing 404. Accounts are created by the admin via
+// POST /admin/users — see ADMIN.md.
 route('POST', '/auth/register', async (req, res) => {
-  const b = await readBody(req);
-  const { email, password, firstname = '', lastname = '', username = '', country = '', currency = 'DEMO' } = b;
-  if (!email || !password) return send(res, 400, { error: 'email and password are required' });
-  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
-    return send(res, 400, { error: 'An account with this email already exists (demo)' });
-  }
-  const user = {
-    id: id('user'), email, username: username || String(email).split('@')[0],
-    firstname, lastname, country, currency, balance: 5000, created_at: nowIso(),
-  };
-  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(user.id, user.email, user.username, user.firstname, user.lastname, user.country, user.currency,
-      hashPassword(password), user.balance, user.created_at);
-  recordTxn(user.id, 'bonus', 5000, 5000, 'Welcome play credits (virtual, demo only)');
-  return send(res, 201, { accessToken: signToken(user), user: publicUser(user) });
+  await readBody(req);
+  return send(res, 403, { error: 'Registration is disabled — accounts are created by the admin' });
 });
 
 route('POST', '/auth/login', async (req, res) => {
@@ -188,6 +181,9 @@ route('POST', '/auth/login', async (req, res) => {
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(b.email || '');
   if (!user || !verifyPassword(b.password || '', user.password_hash)) {
     return send(res, 401, { error: 'Invalid email or password (demo auth)' });
+  }
+  if (user.blocked) {
+    return send(res, 403, { error: 'This account has been blocked by the admin (demo)' });
   }
   return send(res, 200, { accessToken: signToken(user), user: publicUser(user) });
 });
@@ -273,11 +269,12 @@ route('GET', '/admin/stats', (req, res) => {
 route('GET', '/admin/users', (req, res) => {
   const admin = requireAdmin(req, res); if (!admin) return;
   // Internal exchange liquidity bots (is_bot = 1) are not people — excluded.
-  const rows = db.prepare(`SELECT id, email, username, balance, COALESCE(role, 'user') AS role, created_at
+  const rows = db.prepare(`SELECT id, email, username, balance, COALESCE(role, 'user') AS role,
+                            COALESCE(blocked, 0) AS blocked, created_at
                             FROM users WHERE COALESCE(is_bot, 0) = 0 ORDER BY created_at DESC`).all();
   return send(res, 200, rows.map((u) => ({
     id: u.id, email: u.email, username: u.username,
-    balance: u.balance, role: u.role, createdAt: u.created_at,
+    balance: u.balance, role: u.role, blocked: Boolean(u.blocked), createdAt: u.created_at,
   })));
 });
 
@@ -317,6 +314,113 @@ route('POST', '/admin/topup', async (req, res) => {
   }
   const balance = changeBalance(target, amount, 'topup', 'Admin demo top-up of play credits (no real payment)');
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
+});
+
+// ---- admin-only user creation (public self-registration is disabled) ----
+// POST /admin/users — create a regular user. Role is ALWAYS 'user': an
+// admin can never be created through this endpoint.
+route('POST', '/admin/users', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const email = String(b.email || '').trim();
+  const password = String(b.password || '');
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  if (!email || !password) return send(res, 400, { error: 'email and password are required' });
+  if (password.length < 6) return send(res, 400, { error: 'password must be at least 6 characters' });
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+    return send(res, 400, { error: 'An account with this email already exists (demo)' });
+  }
+  const initialBalance = b.initialBalance === undefined ? 0 : b.initialBalance;
+  if (!Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
+    return send(res, 400, { error: 'initialBalance must be an integer 0..100000 virtual credits' });
+  }
+  const user = {
+    id: id('user'), email, username: name || String(email).split('@')[0],
+    firstname: name, lastname: '', country: '', currency: 'DEMO',
+    balance: initialBalance, created_at: nowIso(),
+  };
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(user.id, user.email, user.username, user.firstname, user.lastname, user.country, user.currency,
+      hashPassword(password), user.balance, 'user', user.created_at);
+  if (initialBalance > 0) {
+    recordTxn(user.id, 'bonus', initialBalance, initialBalance, 'Initial play credits set by admin');
+  }
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  return send(res, 201, { user: publicUser(fresh) });
+});
+
+// PATCH /admin/users/:id/block — toggle the blocked flag. The admin
+// account and the internal exchange bots can never be blocked.
+route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  if (typeof b.blocked !== 'boolean') {
+    return send(res, 400, { error: 'blocked must be a boolean' });
+  }
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'user not found' });
+  if (target.role === 'admin' || target.is_bot) {
+    return send(res, 403, { error: 'the admin account and internal bot accounts cannot be blocked (demo)' });
+  }
+  db.prepare('UPDATE users SET blocked = ? WHERE id = ?').run(b.blocked ? 1 : 0, target.id);
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+  return send(res, 200, { user: publicUser(fresh) });
+});
+
+// POST /admin/deduct — subtract virtual credits from a user. Refuses
+// invalid amounts, missing users, admin/bot targets, and overdrafts.
+route('POST', '/admin/deduct', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const amount = b.amount;
+  if (!Number.isInteger(amount) || amount <= 0) {
+    return send(res, 400, { error: 'amount must be a positive integer number of virtual credits' });
+  }
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
+  if (!target) return send(res, 400, { error: 'user not found' });
+  if (target.role === 'admin' || target.is_bot) {
+    return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts (demo)' });
+  }
+  if (amount > target.balance) {
+    return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
+  }
+  const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits (demo)');
+  return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
+});
+
+// DELETE /admin/users/:id — delete a user. Refuses the admin account and
+// internal bots (403), and any user with open bets or open exchange
+// exposure (400). Only the user row is removed; the user's wallet
+// transactions are LEFT as-is (kept for the admin audit trail, listed
+// with no e-mail after deletion). Bets are never deleted by this
+// endpoint — an open bet blocks deletion, and a settled bet left behind
+// simply keeps its user_id.
+route('DELETE', '/admin/users/:id', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  await readBody(req);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'user not found' });
+  if (target.role === 'admin' || target.is_bot) {
+    return send(res, 403, { error: 'the admin account and internal bot accounts cannot be deleted (demo)' });
+  }
+  const openBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE user_id = ? AND status IN ('open', 'pending')").get(target.id).c;
+  if (openBets > 0) {
+    return send(res, 400, { error: 'cannot delete a user with open bets (demo)' });
+  }
+  // Open exchange exposure: resting unmatched offers (escrow still held)
+  // or matched pairs not yet settled. Either blocks deletion.
+  const openOffers = db.prepare(`SELECT COUNT(*) c FROM exchange_offers
+                                  WHERE user_id = ? AND (status IN ('open', 'partially_matched') OR escrow_held > 0)`)
+    .get(target.id).c;
+  const openPairs = db.prepare(`SELECT COUNT(*) c FROM exchange_pairs
+                                 WHERE (backer_id = ? OR layer_id = ?) AND status = 'open'`)
+    .get(target.id, target.id).c;
+  if (openOffers > 0 || openPairs > 0) {
+    return send(res, 400, { error: 'cannot delete a user with open exchange offers or matched pairs (demo)' });
+  }
+  db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
+  return send(res, 200, { success: true });
 });
 
 // ---- sports events + betting (demo API surface; the frontend opens an

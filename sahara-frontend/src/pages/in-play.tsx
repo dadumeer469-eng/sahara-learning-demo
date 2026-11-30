@@ -12,7 +12,7 @@ export default function InPlayPage() {
     return (
         <>
             <Helmet>
-                <title> In-Play: Betgold216 Sports betting and online casino </title>
+                <title> In-Play: Sahara Cricket Exchange - learning demo (virtual credits) </title>
             </Helmet>
 
             <Box sx={{ pb: 'calc(56px + env(safe-area-inset-bottom) + 16px)' }}>

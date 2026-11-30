@@ -54,6 +54,7 @@ type AdminUser = {
     username: string;
     balance: number;
     role: string;
+    blocked: boolean;
     createdAt: string;
 };
 
@@ -156,8 +157,15 @@ export default function AdminDashboard() {
     const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
 
     const [topupAmounts, setTopupAmounts] = useState<Record<string, string>>({});
-    const [topupBusy, setTopupBusy] = useState<string | null>(null);
-    const [topupMsg, setTopupMsg] = useState<string | null>(null);
+    const [rowBusy, setRowBusy] = useState<string | null>(null);
+    const [notice, setNotice] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
+
+    // Create-user form (POST /admin/users)
+    const [createEmail, setCreateEmail] = useState('');
+    const [createPassword, setCreatePassword] = useState('');
+    const [createName, setCreateName] = useState('');
+    const [createCredits, setCreateCredits] = useState('');
+    const [createBusy, setCreateBusy] = useState(false);
 
     const mountedRef = useRef(true);
 
@@ -223,11 +231,11 @@ export default function AdminDashboard() {
     const handleTopup = async (target: AdminUser) => {
         const amount = Math.floor(Number(topupAmounts[target.id] || 0));
         if (!amount || amount <= 0 || amount > 100000) {
-            setTopupMsg('Invalid amount — between 1 and 100,000 credits.');
+            setNotice({ kind: 'error', text: 'Invalid amount — between 1 and 100,000 credits.' });
             return;
         }
-        setTopupBusy(target.id);
-        setTopupMsg(null);
+        setRowBusy(target.id);
+        setNotice(null);
         try {
             const res = await axios.post(endpoints.admin.topup, { userId: target.id, amount });
             const newBalance = res.data?.balance;
@@ -235,12 +243,138 @@ export default function AdminDashboard() {
                 prev.map((u) => (u.id === target.id ? { ...u, balance: newBalance } : u))
             );
             setTopupAmounts((prev) => ({ ...prev, [target.id]: '' }));
-            setTopupMsg(`${formatCredits(amount)} credited to ${target.email} — new balance: ${formatCredits(newBalance)}.`);
+            setNotice({
+                kind: 'success',
+                text: `${formatCredits(amount)} credited to ${target.email} — new balance: ${formatCredits(newBalance)}.`
+            });
             loadData(false);
         } catch (error) {
-            setTopupMsg(errorMessage(error));
+            setNotice({ kind: 'error', text: errorMessage(error) });
         } finally {
-            setTopupBusy(null);
+            setRowBusy(null);
+        }
+    };
+
+    const handleDeduct = async (target: AdminUser) => {
+        const amount = Math.floor(Number(topupAmounts[target.id] || 0));
+        if (!amount || amount <= 0) {
+            setNotice({ kind: 'error', text: 'Invalid amount — enter a positive number of credits.' });
+            return;
+        }
+        if (amount > target.balance) {
+            setNotice({
+                kind: 'error',
+                text: `Cannot deduct ${formatCredits(amount)} — ${target.email} only has ${formatCredits(target.balance)}.`
+            });
+            return;
+        }
+        setRowBusy(target.id);
+        setNotice(null);
+        try {
+            const res = await axios.post('/admin/deduct', { userId: target.id, amount });
+            const newBalance = res.data?.balance;
+            setUsers((prev) =>
+                prev.map((u) => (u.id === target.id ? { ...u, balance: newBalance } : u))
+            );
+            setTopupAmounts((prev) => ({ ...prev, [target.id]: '' }));
+            setNotice({
+                kind: 'success',
+                text: `${formatCredits(amount)} deducted from ${target.email} — new balance: ${formatCredits(newBalance)}.`
+            });
+            loadData(false);
+        } catch (error) {
+            setNotice({ kind: 'error', text: errorMessage(error) });
+        } finally {
+            setRowBusy(null);
+        }
+    };
+
+    const handleBlockToggle = async (target: AdminUser) => {
+        const blocked = !target.blocked;
+        setRowBusy(target.id);
+        setNotice(null);
+        try {
+            const res = await axios.patch(`/admin/users/${target.id}/block`, { blocked });
+            const updated = res.data?.user;
+            setUsers((prev) =>
+                prev.map((u) =>
+                    u.id === target.id ? { ...u, blocked: updated ? Boolean(updated.blocked) : blocked } : u
+                )
+            );
+            setNotice({
+                kind: 'success',
+                text: blocked ? `${target.email} has been blocked.` : `${target.email} has been unblocked.`
+            });
+        } catch (error) {
+            setNotice({ kind: 'error', text: errorMessage(error) });
+        } finally {
+            setRowBusy(null);
+        }
+    };
+
+    const handleDelete = async (target: AdminUser) => {
+        const confirmed = window.confirm(
+            `Delete the account ${target.email}? This cannot be undone. ` +
+                `Users with open bets cannot be deleted.`
+        );
+        if (!confirmed) {
+            return;
+        }
+        setRowBusy(target.id);
+        setNotice(null);
+        try {
+            await axios.delete(`/admin/users/${target.id}`);
+            setUsers((prev) => prev.filter((u) => u.id !== target.id));
+            setNotice({ kind: 'success', text: `Account ${target.email} deleted.` });
+            loadData(false);
+        } catch (error) {
+            setNotice({ kind: 'error', text: errorMessage(error) });
+        } finally {
+            setRowBusy(null);
+        }
+    };
+
+    const handleCreateUser = async () => {
+        const newEmail = createEmail.trim();
+        const newPassword = createPassword;
+        const name = createName.trim();
+        const creditsRaw = createCredits.trim();
+        const initialBalance = creditsRaw === '' ? 0 : Math.floor(Number(creditsRaw));
+        if (!newEmail || !newPassword) {
+            setNotice({ kind: 'error', text: 'E-mail and password are required to create a user.' });
+            return;
+        }
+        if (newPassword.length < 6) {
+            setNotice({ kind: 'error', text: 'Password must be at least 6 characters.' });
+            return;
+        }
+        if (creditsRaw !== '' && (!Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 100000)) {
+            setNotice({ kind: 'error', text: 'Initial credits must be a whole number between 0 and 100,000.' });
+            return;
+        }
+        setCreateBusy(true);
+        setNotice(null);
+        try {
+            const res = await axios.post('/admin/users', {
+                email: newEmail,
+                password: newPassword,
+                name: name === '' ? undefined : name,
+                initialBalance
+            });
+            const created = res.data?.user;
+            setCreateEmail('');
+            setCreatePassword('');
+            setCreateName('');
+            setCreateCredits('');
+            setNotice({
+                kind: 'success',
+                text: `Account created for ${created?.email || newEmail} (username: ${created?.username || '—'}).`
+            });
+            loadData(false);
+        } catch (error) {
+            setNotice({ kind: 'error', text: errorMessage(error) });
+        } finally {
+            setCreateBusy(false);
         }
     };
 
@@ -369,7 +503,7 @@ export default function AdminDashboard() {
                 </Alert>
 
                 {dataError && <Alert severity="error">{dataError}</Alert>}
-                {topupMsg && <Alert severity="success">{topupMsg}</Alert>}
+                {notice && <Alert severity={notice.kind}>{notice.text}</Alert>}
 
                 {dataLoading && !stats ? (
                     <Box sx={{ textAlign: 'center', py: 6 }}>
@@ -459,6 +593,71 @@ export default function AdminDashboard() {
 
                         <Card>
                             <CardContent>
+                                <Typography variant="h6" sx={{ mb: 1 }}>
+                                    Create user
+                                </Typography>
+                                <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                                    Public registration is disabled — new accounts are created here by an
+                                    administrator. The new account is a regular user (never an admin) and starts
+                                    with the initial credits below (0 by default). All balances are virtual demo
+                                    credits.
+                                </Typography>
+                                <Grid container spacing={2}>
+                                    <Grid item xs={12} sm={6} md={3}>
+                                        <TextField
+                                            label="E-mail"
+                                            type="email"
+                                            value={createEmail}
+                                            onChange={(e) => setCreateEmail(e.target.value)}
+                                            fullWidth
+                                            disabled={createBusy}
+                                        />
+                                    </Grid>
+                                    <Grid item xs={12} sm={6} md={3}>
+                                        <TextField
+                                            label="Password (min. 6 characters)"
+                                            type="password"
+                                            value={createPassword}
+                                            onChange={(e) => setCreatePassword(e.target.value)}
+                                            fullWidth
+                                            disabled={createBusy}
+                                        />
+                                    </Grid>
+                                    <Grid item xs={12} sm={6} md={3}>
+                                        <TextField
+                                            label="Name (optional)"
+                                            value={createName}
+                                            onChange={(e) => setCreateName(e.target.value)}
+                                            fullWidth
+                                            disabled={createBusy}
+                                        />
+                                    </Grid>
+                                    <Grid item xs={12} sm={6} md={3}>
+                                        <TextField
+                                            label="Initial credits (optional, 0–100,000)"
+                                            type="number"
+                                            value={createCredits}
+                                            onChange={(e) => setCreateCredits(e.target.value)}
+                                            placeholder="0"
+                                            fullWidth
+                                            disabled={createBusy}
+                                        />
+                                    </Grid>
+                                    <Grid item xs={12}>
+                                        <Button
+                                            variant="contained"
+                                            onClick={handleCreateUser}
+                                            disabled={createBusy || !createEmail.trim() || !createPassword}
+                                        >
+                                            {createBusy ? 'Creating…' : 'Create user'}
+                                        </Button>
+                                    </Grid>
+                                </Grid>
+                            </CardContent>
+                        </Card>
+
+                        <Card>
+                            <CardContent>
                                 <Typography variant="h6" sx={{ mb: 2 }}>
                                     Users ({users.length})
                                 </Typography>
@@ -475,56 +674,99 @@ export default function AdminDashboard() {
                                                     <TableCell>Username</TableCell>
                                                     <TableCell>Balance</TableCell>
                                                     <TableCell>Role</TableCell>
+                                                    <TableCell>Status</TableCell>
                                                     <TableCell>Registered on</TableCell>
-                                                    <TableCell>Credit (demo)</TableCell>
+                                                    <TableCell>Actions</TableCell>
                                                 </TableRow>
                                             </TableHead>
                                             <TableBody>
-                                                {users.map((u) => (
-                                                    <TableRow key={u.id}>
-                                                        <TableCell>{u.email}</TableCell>
-                                                        <TableCell>{u.username}</TableCell>
-                                                        <TableCell>{formatCredits(u.balance)}</TableCell>
-                                                        <TableCell>
-                                                            <Chip
-                                                                label={u.role === 'admin' ? 'Admin' : 'User'}
-                                                                color={u.role === 'admin' ? 'primary' : 'default'}
-                                                                size="small"
-                                                            />
-                                                        </TableCell>
-                                                        <TableCell>{formatDateTime(u.createdAt)}</TableCell>
-                                                        <TableCell>
-                                                            <Stack direction="row" spacing={1} alignItems="center">
-                                                                <TextField
+                                                {users.map((u) => {
+                                                    const isAdminRow = u.role === 'admin';
+                                                    const rowBusyNow = rowBusy === u.id;
+                                                    return (
+                                                        <TableRow key={u.id}>
+                                                            <TableCell>{u.email}</TableCell>
+                                                            <TableCell>{u.username}</TableCell>
+                                                            <TableCell>{formatCredits(u.balance)}</TableCell>
+                                                            <TableCell>
+                                                                <Chip
+                                                                    label={u.role === 'admin' ? 'Admin' : 'User'}
+                                                                    color={u.role === 'admin' ? 'primary' : 'default'}
                                                                     size="small"
-                                                                    type="number"
-                                                                    placeholder="Amount"
-                                                                    value={topupAmounts[u.id] || ''}
-                                                                    onChange={(e) =>
-                                                                        setTopupAmounts((prev) => ({
-                                                                            ...prev,
-                                                                            [u.id]: e.target.value
-                                                                        }))
-                                                                    }
-                                                                    sx={{ width: 120 }}
-                                                                    disabled={topupBusy === u.id}
                                                                 />
-                                                                <Button
+                                                            </TableCell>
+                                                            <TableCell>
+                                                                <Chip
+                                                                    label={u.blocked ? 'Blocked' : 'Active'}
+                                                                    color={u.blocked ? 'error' : 'success'}
                                                                     size="small"
-                                                                    variant="contained"
-                                                                    disabled={topupBusy === u.id}
-                                                                    onClick={() => handleTopup(u)}
-                                                                >
-                                                                    Credit
-                                                                </Button>
-                                                            </Stack>
-                                                        </TableCell>
-                                                    </TableRow>
-                                                ))}
+                                                                />
+                                                            </TableCell>
+                                                            <TableCell>{formatDateTime(u.createdAt)}</TableCell>
+                                                            <TableCell>
+                                                                <Stack direction="row" spacing={1} alignItems="center">
+                                                                    <TextField
+                                                                        size="small"
+                                                                        type="number"
+                                                                        placeholder="Amount"
+                                                                        value={topupAmounts[u.id] || ''}
+                                                                        onChange={(e) =>
+                                                                            setTopupAmounts((prev) => ({
+                                                                                ...prev,
+                                                                                [u.id]: e.target.value
+                                                                            }))
+                                                                        }
+                                                                        sx={{ width: 110 }}
+                                                                        disabled={rowBusyNow}
+                                                                    />
+                                                                    <Button
+                                                                        size="small"
+                                                                        variant="contained"
+                                                                        disabled={rowBusyNow}
+                                                                        onClick={() => handleTopup(u)}
+                                                                    >
+                                                                        Credit
+                                                                    </Button>
+                                                                    <Button
+                                                                        size="small"
+                                                                        variant="outlined"
+                                                                        disabled={rowBusyNow || isAdminRow}
+                                                                        onClick={() => handleDeduct(u)}
+                                                                    >
+                                                                        Deduct
+                                                                    </Button>
+                                                                    <Button
+                                                                        size="small"
+                                                                        variant="outlined"
+                                                                        color={u.blocked ? 'success' : 'warning'}
+                                                                        disabled={rowBusyNow || isAdminRow}
+                                                                        onClick={() => handleBlockToggle(u)}
+                                                                    >
+                                                                        {u.blocked ? 'Unblock' : 'Block'}
+                                                                    </Button>
+                                                                    <Button
+                                                                        size="small"
+                                                                        variant="outlined"
+                                                                        color="error"
+                                                                        disabled={rowBusyNow || isAdminRow}
+                                                                        onClick={() => handleDelete(u)}
+                                                                    >
+                                                                        Delete
+                                                                    </Button>
+                                                                </Stack>
+                                                            </TableCell>
+                                                        </TableRow>
+                                                    );
+                                                })}
                                             </TableBody>
                                         </Table>
                                     </TableContainer>
                                 )}
+                                <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mt: 1 }}>
+                                    Block and Delete are disabled for the administrator account (the API refuses
+                                    them). Internal bot accounts are not listed here. A user with open bets
+                                    cannot be deleted.
+                                </Typography>
                             </CardContent>
                         </Card>
 

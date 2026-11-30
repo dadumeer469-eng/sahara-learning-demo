@@ -108,7 +108,17 @@ export default function BookmakerMarket({ event, modelOdds, onSelect }: Props) {
                         const odds = modelOdds?.[sel.name] ?? sel.odds;
                         return (
                             <Stack key={sel.name} direction="row" spacing={1} alignItems="stretch">
-                                <Box sx={{ flex: 1.4, minWidth: 0, display: 'flex', alignItems: 'center' }}>
+                                <Box
+                                    sx={{
+                                        flex: 1.4,
+                                        minWidth: 0,
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        bgcolor: '#FFFDE7',
+                                        borderRadius: 1,
+                                        px: 1
+                                    }}
+                                >
                                     <Typography
                                         variant="body2"
                                         sx={{
@@ -141,9 +151,15 @@ export default function BookmakerMarket({ event, modelOdds, onSelect }: Props) {
                                         '&:hover': isSuspended ? undefined : { bgcolor: BACK_BG_HOVER }
                                     }}
                                 >
-                                    <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
-                                        {formatOdds(odds)}
-                                    </Typography>
+                                    {isSuspended ? (
+                                        <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2, color: '#FFFFFF' }}>
+                                            Suspend
+                                        </Typography>
+                                    ) : (
+                                        <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
+                                            {formatOdds(odds)}
+                                        </Typography>
+                                    )}
                                 </Box>
                                 <Box
                                     sx={{
@@ -155,11 +171,11 @@ export default function BookmakerMarket({ event, modelOdds, onSelect }: Props) {
                                         textAlign: 'center',
                                         bgcolor: LAY_BG,
                                         color: '#1A1A1A',
-                                        opacity: 0.55
+                                        opacity: isSuspended ? 1 : 0.55
                                     }}
                                 >
-                                    <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
-                                        —
+                                    <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2, color: isSuspended ? '#FFFFFF' : undefined }}>
+                                        {isSuspended ? 'Suspend' : '—'}
                                     </Typography>
                                 </Box>
                             </Stack>

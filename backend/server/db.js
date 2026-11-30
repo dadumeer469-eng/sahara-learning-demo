@@ -121,6 +121,16 @@ if (!userCols.includes('role')) {
   db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
 }
 
+// Migration: users.blocked — 0 (default, account usable) or 1 (blocked by
+// the admin). A blocked user cannot log in (POST /auth/login returns 403)
+// and any existing token stops working (requireUser in server/index.js
+// rejects blocked accounts). Public self-registration is disabled —
+// accounts are created by the admin only (POST /admin/users).
+const blockedCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+if (!blockedCols.includes('blocked')) {
+  db.exec('ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0');
+}
+
 // NOTE (2026-11-30, Meer's order): the hand-seeded fake fixtures are no
 // longer seeded at all. The events table is populated ONLY by the real
 // Cricbuzz feed poller (server/realdata.js, ids "cbz-*").

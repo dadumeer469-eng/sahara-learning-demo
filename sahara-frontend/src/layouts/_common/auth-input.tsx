@@ -18,7 +18,6 @@ import { useLocales } from 'src/locales';
 
 import AuthLogin from './auth/login';
 import AuthReset from './auth/reset';
-import AuthRegister from './auth/register';
 import DownloadAPP from './downloadapp/index';
 import { useSportsContext } from '../../sections/casino/sportsbook';
 
@@ -48,9 +47,9 @@ const AuthInput = () => {
     useEffect(() => {
         if (activeLogin === 'login') {
             loginOpen('login');
-        } else if (activeLogin === 'register') {
-            loginOpen('register');
         }
+        // LOGIN-ONLY (2026-11-30): the 'register' branch was removed —
+        // public registration is disabled; accounts are created by an admin.
     }, [activeLogin]);
 
     return (
@@ -105,20 +104,8 @@ const AuthInput = () => {
                             {t('header.login')}
                         </Button>
 
-                        <Button
-                            variant="contained"
-                            sx={{
-                                height: 1,
-                                px: 2.5,
-                                borderRadius: 0.75,
-                                bgcolor: 'white',
-                                fontSize: '14px',
-                                fontWeight: 700
-                            }}
-                            onClick={() => loginOpen('register')}
-                        >
-                            {t('header.register')}
-                        </Button>
+                        {/* LOGIN-ONLY (2026-11-30): the Register button was removed —
+                            public registration is disabled; accounts are created by an admin. */}
                     </>
                 ) : (
                     <>
@@ -181,16 +168,12 @@ const AuthInput = () => {
                     }
                 }}
             >
+                {/* LOGIN-ONLY (2026-11-30): the register dialog was removed —
+                    public registration is disabled. */}
                 {loginStatus === 'login' ? (
-                    <AuthLogin
-                        onLoginStatus={() => loginOpen('register')}
-                        onPassReset={() => loginOpen('reset')}
-                        onHandleClose={handleClose}
-                    />
+                    <AuthLogin onPassReset={() => loginOpen('reset')} onHandleClose={handleClose} />
                 ) : (
-                    (loginStatus === 'register' && (
-                        <AuthRegister onLoginStatus={() => loginOpen('login')} onHandleClose={handleClose} />
-                    )) || <AuthReset onLoginStatus={() => loginOpen('login')} />
+                    <AuthReset onLoginStatus={() => loginOpen('login')} />
                 )}
             </Dialog>
         </>

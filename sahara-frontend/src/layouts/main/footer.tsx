@@ -306,11 +306,11 @@ const Footer = () => {
                                     maxWidth={{ md: '70%', xs: '100%' }}
                                     textAlign={{ xs: 'center', md: 'unset' }}
                                 >
-                                    Betgold216 is operated by Gamblix Limited, which is registered in 1065, Sliema,
-                                    Malta, registration No. MA 400062
+                                    Sahara is a cricket learning demo. All balances are virtual
+                                    play credits — no real money, no payments, no real betting.
                                 </Typography>
                                 <Typography fontSize="10px" color="white" maxWidth="100%" textAlign="center">
-                                    2025 © Betgold216, all rights reserved
+                                    2026 © Sahara Learning Demo, all rights reserved
                                 </Typography>
                             </Stack>
                         )}

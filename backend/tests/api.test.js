@@ -39,7 +39,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
   }],
 });
 
-let base; let token;
+let base; let token; let adminToken;
 before(async () => {
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
@@ -55,14 +55,31 @@ const call = async (method, p, body, auth) => {
   return { status: res.status, data: await res.json().catch(() => ({})) };
 };
 
-test('register creates an account with welcome play credits', async () => {
+test('public self-registration is disabled (403)', async () => {
   const r = await call('POST', '/auth/register', {
     email: 'learner@example.com', password: 'secret123', firstname: 'Learn', lastname: 'Er',
     username: 'learner', country: 'PK', currency: 'DEMO',
   });
-  assert.equal(r.status, 201);
-  assert.ok(r.data.accessToken);
-  assert.equal(r.data.user.balance, 5000);
+  assert.equal(r.status, 403);
+  assert.match(r.data.error, /Registration is disabled/i);
+});
+
+// Accounts are created by the admin only. The learner account used by
+// the tests below is created here (5,000 initial play credits).
+test('admin creates a user; the new user can log in with it', async () => {
+  const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
+  assert.equal(adminLogin.status, 200);
+  adminToken = adminLogin.data.accessToken;
+  const created = await call('POST', '/admin/users', {
+    email: 'learner@example.com', password: 'secret123', name: 'learner', initialBalance: 5000,
+  }, adminToken);
+  assert.equal(created.status, 201);
+  assert.equal(created.data.user.email, 'learner@example.com');
+  assert.equal(created.data.user.balance, 5000);
+  assert.equal(created.data.user.role, 'user');
+  assert.equal(created.data.user.blocked, false);
+  const r = await call('POST', '/auth/login', { email: 'learner@example.com', password: 'secret123' });
+  assert.equal(r.status, 200);
   token = r.data.accessToken;
 });
 
@@ -147,4 +164,131 @@ test('no simulated or seeded-fake events are exposed anywhere', async () => {
   const ghostBet = await call('POST', '/bets',
     { eventId: 'evt-005', market: 'Match Winner', selection: 'X', stake: 10 }, token);
   assert.equal(ghostBet.status, 404);
+});
+
+// ------------------------------------------- admin-only user management
+// Public registration is disabled; the admin creates, blocks, deducts
+// from and deletes users. (WORK 3 — backend half.)
+test('admin user creation validates input; non-admins are refused', async () => {
+  const dup = await call('POST', '/admin/users',
+    { email: 'learner@example.com', password: 'secret123' }, adminToken);
+  assert.equal(dup.status, 400);
+  const short = await call('POST', '/admin/users',
+    { email: 'short@example.com', password: '123' }, adminToken);
+  assert.equal(short.status, 400);
+  const missing = await call('POST', '/admin/users', { email: 'x@example.com' }, adminToken);
+  assert.equal(missing.status, 400);
+  const badBalance = await call('POST', '/admin/users',
+    { email: 'rich@example.com', password: 'secret123', initialBalance: 100001 }, adminToken);
+  assert.equal(badBalance.status, 400);
+  // A regular user token cannot create users, and a role:'admin' in the
+  // body must not escalate the new account.
+  const forbidden = await call('POST', '/admin/users',
+    { email: 'sneaky@example.com', password: 'secret123' }, token);
+  assert.equal(forbidden.status, 403);
+  const created = await call('POST', '/admin/users',
+    { email: 'plain@example.com', password: 'secret123', role: 'admin' }, adminToken);
+  assert.equal(created.status, 201);
+  assert.equal(created.data.user.role, 'user');
+  assert.equal(created.data.user.balance, 0);
+});
+
+test('GET /admin/users includes the blocked flag and role per user', async () => {
+  const r = await call('GET', '/admin/users', null, adminToken);
+  assert.equal(r.status, 200);
+  const learner = r.data.find((u) => u.email === 'learner@example.com');
+  assert.ok(learner);
+  assert.equal(learner.role, 'user');
+  assert.equal(learner.blocked, false);
+  // Internal bots stay excluded from the list.
+  assert.ok(r.data.every((u) => !u.email.startsWith('bot-market-')));
+});
+
+test('blocked user cannot log in, and an existing token stops working', async () => {
+  const created = await call('POST', '/admin/users',
+    { email: 'blockme@example.com', password: 'secret123', initialBalance: 100 }, adminToken);
+  assert.equal(created.status, 201);
+  const uid = created.data.user.id;
+  const login = await call('POST', '/auth/login', { email: 'blockme@example.com', password: 'secret123' });
+  assert.equal(login.status, 200);
+  const userToken = login.data.accessToken;
+  const blocked = await call('PATCH', `/admin/users/${uid}/block`, { blocked: true }, adminToken);
+  assert.equal(blocked.status, 200);
+  assert.equal(blocked.data.user.blocked, true);
+  const denied = await call('POST', '/auth/login', { email: 'blockme@example.com', password: 'secret123' });
+  assert.equal(denied.status, 403);
+  assert.match(denied.data.error, /blocked/i);
+  const me = await call('GET', '/auth/me', null, userToken);
+  assert.equal(me.status, 403);
+  // Unblocking restores login.
+  const unblocked = await call('PATCH', `/admin/users/${uid}/block`, { blocked: false }, adminToken);
+  assert.equal(unblocked.status, 200);
+  assert.equal(unblocked.data.user.blocked, false);
+  const back = await call('POST', '/auth/login', { email: 'blockme@example.com', password: 'secret123' });
+  assert.equal(back.status, 200);
+});
+
+test('block toggle refuses the admin account and bot accounts', async () => {
+  const adminBlock = await call('PATCH', '/admin/users/user-admin/block', { blocked: true }, adminToken);
+  assert.equal(adminBlock.status, 403);
+  const botBlock = await call('PATCH', '/admin/users/user-bot-1/block', { blocked: true }, adminToken);
+  assert.equal(botBlock.status, 403);
+  const badBody = await call('PATCH', '/admin/users/user-demo/block', { blocked: 'yes' }, adminToken);
+  assert.equal(badBody.status, 400);
+});
+
+test('admin deduct subtracts credits and refuses overdrafts, admin and bots', async () => {
+  const created = await call('POST', '/admin/users',
+    { email: 'spend@example.com', password: 'secret123', initialBalance: 500 }, adminToken);
+  const uid = created.data.user.id;
+  const ok = await call('POST', '/admin/deduct', { userId: uid, amount: 200 }, adminToken);
+  assert.equal(ok.status, 200);
+  assert.equal(ok.data.balance, 300);
+  const overdraft = await call('POST', '/admin/deduct', { userId: uid, amount: 301 }, adminToken);
+  assert.equal(overdraft.status, 400);
+  const invalid = await call('POST', '/admin/deduct', { userId: uid, amount: 0 }, adminToken);
+  assert.equal(invalid.status, 400);
+  const missing = await call('POST', '/admin/deduct', { userId: 'user-nope', amount: 10 }, adminToken);
+  assert.equal(missing.status, 400);
+  const adminDeduct = await call('POST', '/admin/deduct', { userId: 'user-admin', amount: 10 }, adminToken);
+  assert.equal(adminDeduct.status, 400);
+  const botDeduct = await call('POST', '/admin/deduct', { userId: 'user-bot-1', amount: 10 }, adminToken);
+  assert.equal(botDeduct.status, 400);
+  // Balance is unchanged after the refused deducts.
+  const users = await call('GET', '/admin/users', null, adminToken);
+  assert.equal(users.data.find((u) => u.id === uid).balance, 300);
+});
+
+test('delete refuses a user with open bets, and deletes a clean user', async () => {
+  ingest(fakeRealPayload({ matchId: 880003, state: 'Preview', status: 'Match starts soon' }));
+  const created = await call('POST', '/admin/users',
+    { email: 'bettor@example.com', password: 'secret123', initialBalance: 5000 }, adminToken);
+  const uid = created.data.user.id;
+  const login = await call('POST', '/auth/login', { email: 'bettor@example.com', password: 'secret123' });
+  const ev = (await call('GET', '/sports/events')).data.find((e) => e.id === 'cbz-880003');
+  const bet = await call('POST', '/bets',
+    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 },
+    login.data.accessToken);
+  assert.equal(bet.status, 201);
+  const refused = await call('DELETE', `/admin/users/${uid}`, null, adminToken);
+  assert.equal(refused.status, 400);
+  // Settle the bet by reporting the match Complete, then deletion works.
+  ingest(fakeRealPayload({ matchId: 880003, state: 'Complete', status: 'Real Alpha won by 10 runs' }));
+  const deleted = await call('DELETE', `/admin/users/${uid}`, null, adminToken);
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.data.success, true);
+  const gone = await call('POST', '/auth/login', { email: 'bettor@example.com', password: 'secret123' });
+  assert.equal(gone.status, 401);
+  // A clean user with no bets deletes straight away.
+  const clean = await call('POST', '/admin/users',
+    { email: 'clean@example.com', password: 'secret123' }, adminToken);
+  const cleanDel = await call('DELETE', `/admin/users/${clean.data.user.id}`, null, adminToken);
+  assert.equal(cleanDel.status, 200);
+});
+
+test('delete refuses the admin account and bot accounts', async () => {
+  const adminDel = await call('DELETE', '/admin/users/user-admin', null, adminToken);
+  assert.equal(adminDel.status, 403);
+  const botDel = await call('DELETE', '/admin/users/user-bot-1', null, adminToken);
+  assert.equal(botDel.status, 403);
 });

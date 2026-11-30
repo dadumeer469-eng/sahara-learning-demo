@@ -16,6 +16,7 @@ import Skeleton from '@mui/material/Skeleton';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 // @mui icons
+import MicIcon from '@mui/icons-material/Mic';
 import PushPinIcon from '@mui/icons-material/PushPin';
 import PushPinOutlinedIcon from '@mui/icons-material/PushPinOutlined';
 // router
@@ -248,6 +249,23 @@ export default function InPlayList() {
     const liveCount = liveMatches.length;
     const hasAnyMatches = liveMatches.length > 0 || upcomingMatches.length > 0;
 
+    // News ticker, like the reference: built ONLY from the real events
+    // just fetched — live matches first, then upcoming. No invented items.
+    const tickerHalf = useMemo(() => {
+        const today = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+        const items: string[] = [];
+        liveMatches.forEach((m) => {
+            items.push(`${today}  Event : ${m.home} v ${m.away} : ${m.statusText || m.league} : Live`);
+        });
+        upcomingMatches.slice(0, 8).forEach((m) => {
+            items.push(`${today}  Event : ${m.home} v ${m.away} : Starts ${formatStartTime(m.startTime)}`);
+        });
+        if (items.length === 0) {
+            return '';
+        }
+        return `${items.join('   •   ')}   •   `;
+    }, [liveMatches, upcomingMatches]);
+
     const renderScoreLine = (match: EventMatch) => {
         const score = match.score;
         if (!score || (!score.team1?.length && !score.team2?.length)) {
@@ -310,7 +328,7 @@ export default function InPlayList() {
                         {isLive ? (
                             <Typography
                                 variant="caption"
-                                sx={{ color: 'success.main', fontWeight: 700, whiteSpace: 'nowrap' }}
+                                sx={{ color: '#EA580C', fontWeight: 700, whiteSpace: 'nowrap' }}
                             >
                                 In-Play
                             </Typography>
@@ -331,6 +349,7 @@ export default function InPlayList() {
                             variant="body2"
                             sx={{
                                 fontWeight: 600,
+                                color: '#1565C0',
                                 overflow: 'hidden',
                                 textOverflow: 'ellipsis',
                                 whiteSpace: 'nowrap'
@@ -460,6 +479,55 @@ export default function InPlayList() {
     return (
         <Container maxWidth="lg" sx={{ py: 3 }}>
             <Stack spacing={2}>
+                {tickerHalf && (
+                    <Box
+                        sx={{
+                            display: 'flex',
+                            alignItems: 'stretch',
+                            bgcolor: '#1F2937',
+                            color: '#FFFFFF',
+                            borderRadius: 1,
+                            overflow: 'hidden'
+                        }}
+                    >
+                        <Box
+                            sx={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: 0.5,
+                                px: 1.5,
+                                py: 0.75,
+                                bgcolor: '#111827',
+                                fontWeight: 700,
+                                flexShrink: 0,
+                                zIndex: 1
+                            }}
+                        >
+                            <MicIcon fontSize="small" />
+                            <Typography variant="body2" sx={{ fontWeight: 700 }}>
+                                News
+                            </Typography>
+                        </Box>
+                        <Box sx={{ overflow: 'hidden', flex: 1, display: 'flex', alignItems: 'center' }}>
+                            <Typography
+                                variant="body2"
+                                sx={{
+                                    whiteSpace: 'nowrap',
+                                    pl: 1,
+                                    animation: 'sahara-ticker 40s linear infinite',
+                                    '@keyframes sahara-ticker': {
+                                        from: { transform: 'translateX(0)' },
+                                        to: { transform: 'translateX(-50%)' }
+                                    }
+                                }}
+                            >
+                                {tickerHalf}
+                                {tickerHalf}
+                            </Typography>
+                        </Box>
+                    </Box>
+                )}
+
                 <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap">
                     <Typography variant="h5" sx={{ fontWeight: 700 }}>
                         In-Play

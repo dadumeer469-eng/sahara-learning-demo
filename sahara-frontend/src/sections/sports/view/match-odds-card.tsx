@@ -10,6 +10,8 @@ import CardContent from '@mui/material/CardContent';
 import Chip from '@mui/material/Chip';
 import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
+// @mui icons
+import BarChartIcon from '@mui/icons-material/BarChart';
 
 // ----------------------------------------------------------------------
 
@@ -102,8 +104,9 @@ export default function MatchOddsCard({ event, book, onSelect }: Props) {
                         <Chip
                             label="Match Odds"
                             size="small"
-                            sx={{ bgcolor: '#FFC800', color: '#1A1A1A', fontWeight: 700 }}
+                            sx={{ bgcolor: '#FF9800', color: '#1A1A1A', fontWeight: 700, borderRadius: 999, px: 1 }}
                         />
+                        <BarChartIcon fontSize="small" sx={{ color: 'text.secondary' }} />
                         <Typography variant="body2" color="text.secondary">
                             Matched {(book?.totalMatched ?? 0).toLocaleString('en-US')} credits
                         </Typography>
@@ -161,12 +164,20 @@ export default function MatchOddsCard({ event, book, onSelect }: Props) {
                                     onClick={() => onSelect({ side: 'back', selection: sel.name, odds: backOdds })}
                                     sx={cellSx(BACK_BG, BACK_BG_HOVER, !isSuspended)}
                                 >
-                                    <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
-                                        {formatOdds(backOdds)}
-                                    </Typography>
-                                    <Typography variant="caption" sx={{ lineHeight: 1.2 }}>
-                                        {backAmount !== null ? backAmount.toLocaleString('en-US') : '—'}
-                                    </Typography>
+                                    {isSuspended ? (
+                                        <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2, color: '#FFFFFF' }}>
+                                            Suspend
+                                        </Typography>
+                                    ) : (
+                                        <>
+                                            <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
+                                                {formatOdds(backOdds)}
+                                            </Typography>
+                                            <Typography variant="caption" sx={{ lineHeight: 1.2 }}>
+                                                {backAmount !== null ? backAmount.toLocaleString('en-US') : '—'}
+                                            </Typography>
+                                        </>
+                                    )}
                                 </Box>
                                 <Box
                                     component="button"
@@ -177,12 +188,20 @@ export default function MatchOddsCard({ event, book, onSelect }: Props) {
                                     }
                                     sx={cellSx(LAY_BG, LAY_BG_HOVER, !isSuspended && !!bestLay)}
                                 >
-                                    <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
-                                        {bestLay ? formatOdds(bestLay.odds) : '—'}
-                                    </Typography>
-                                    <Typography variant="caption" sx={{ lineHeight: 1.2 }}>
-                                        {bestLay ? bestLay.amount.toLocaleString('en-US') : '—'}
-                                    </Typography>
+                                    {isSuspended ? (
+                                        <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2, color: '#FFFFFF' }}>
+                                            Suspend
+                                        </Typography>
+                                    ) : (
+                                        <>
+                                            <Typography variant="body2" sx={{ fontWeight: 700, lineHeight: 1.2 }}>
+                                                {bestLay ? formatOdds(bestLay.odds) : '—'}
+                                            </Typography>
+                                            <Typography variant="caption" sx={{ lineHeight: 1.2 }}>
+                                                {bestLay ? bestLay.amount.toLocaleString('en-US') : '—'}
+                                            </Typography>
+                                        </>
+                                    )}
                                 </Box>
                             </Stack>
                         );

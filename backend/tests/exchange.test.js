@@ -44,21 +44,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
 
 let base;
 const tokens = {};
-before(async () => {
-  await new Promise((r) => server.listen(0, r));
-  base = `http://127.0.0.1:${server.address().port}`;
-  ingest(fakeRealPayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
-  for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
-    const r = await call('POST', '/auth/register', {
-      email: `${name}@example.com`, password: 'secret123', firstname: name.toUpperCase(), lastname: 'Ex',
-      username: `user${name}`, country: 'PK', currency: 'DEMO',
-    });
-    assert.equal(r.status, 201);
-    tokens[name] = r.data.accessToken;
-  }
-});
-after(() => server.close());
-
+let adminToken;
 const call = async (method, p, body, auth) => {
   const res = await fetch(base + p, {
     method,
@@ -67,6 +53,31 @@ const call = async (method, p, body, auth) => {
   });
   return { status: res.status, data: await res.json().catch(() => ({})) };
 };
+// Public registration is disabled — test users are created by the admin
+// with 5,000 initial play credits, then logged in.
+const adminCreateToken = async (email) => {
+  if (!adminToken) {
+    const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
+    assert.equal(adminLogin.status, 200);
+    adminToken = adminLogin.data.accessToken;
+  }
+  const created = await call('POST', '/admin/users',
+    { email, password: 'secret123', initialBalance: 5000 }, adminToken);
+  assert.equal(created.status, 201);
+  const login = await call('POST', '/auth/login', { email, password: 'secret123' });
+  assert.equal(login.status, 200);
+  return login.data.accessToken;
+};
+before(async () => {
+  await new Promise((r) => server.listen(0, r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  ingest(fakeRealPayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
+  for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
+    tokens[name] = await adminCreateToken(`${name}@example.com`);
+  }
+});
+after(() => server.close());
+
 const wallet = async (t) => (await call('GET', '/wallet', null, t)).data.balance;
 const EV = 'cbz-990001';
 

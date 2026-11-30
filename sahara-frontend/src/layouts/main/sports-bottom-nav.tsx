@@ -5,7 +5,6 @@ import BottomNavigationAction from '@mui/material/BottomNavigationAction';
 import Box from '@mui/material/Box';
 // @mui icons
 import AccessTimeIcon from '@mui/icons-material/AccessTime';
-import CasinoIcon from '@mui/icons-material/Casino';
 import EmojiEventsIcon from '@mui/icons-material/EmojiEvents';
 import HomeIcon from '@mui/icons-material/Home';
 import PersonIcon from '@mui/icons-material/Person';
@@ -20,7 +19,6 @@ import { paths } from 'src/routes/paths';
 const NAV_HEIGHT = 56;
 
 const NAV_ITEMS = [
-    { label: 'Games', icon: <CasinoIcon />, to: paths.casino },
     { label: 'Home', icon: <HomeIcon />, to: paths.home },
     { label: 'In-Play', icon: <AccessTimeIcon />, to: '/sports/in-play' },
     { label: 'Sports', icon: <EmojiEventsIcon />, to: paths.sports },
@@ -40,9 +38,6 @@ export default function SportsBottomNav() {
         }
         if (pathname === paths.live_sports) {
             return paths.live_sports;
-        }
-        if (pathname === paths.casino) {
-            return paths.casino;
         }
         if (pathname === paths.user.profile) {
             return paths.user.profile;

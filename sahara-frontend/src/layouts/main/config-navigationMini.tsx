@@ -10,6 +10,10 @@ import { useAuthContext } from 'src/auth/hooks';
 import { getSelectCateogry } from 'src/api/game';
 // ----------------------------------------------------------------------
 
+// CRICKET-ONLY (2026-11-30): the esports / virtual / racing /
+// tournaments entries were removed from this array. The casino array
+// below and its hook are kept (unused by the vertical nav now) so the
+// change is reversible — only the links are gone, no files deleted.
 const itemSportsArray = [
     {
         path: paths.sports,
@@ -37,83 +41,6 @@ const itemSportsArray = [
         info: (
             <Image
                 src="/assets/icons/navbar/mobile/livesport.svg"
-                sx={{
-                    color: 'text.secondary',
-                    cursor: 'pointer',
-                    transition: (theme) =>
-                        theme.transitions.create('color', {
-                            duration: 250
-                        }),
-                    '&:hover': {
-                        color: 'text.primary'
-                    }
-                }}
-            />
-        )
-    },
-    {
-        path: paths.esports,
-        id: 'esports',
-        info: (
-            <Image
-                src="/assets/icons/navbar/mobile/e-sport.svg"
-                sx={{
-                    color: 'text.secondary',
-                    cursor: 'pointer',
-                    transition: (theme) =>
-                        theme.transitions.create('color', {
-                            duration: 250
-                        }),
-                    '&:hover': {
-                        color: 'text.primary'
-                    }
-                }}
-            />
-        )
-    },
-    {
-        path: paths.virtual,
-        info: (
-            <Image
-                src="/assets/icons/navbar/mobile/virtual.svg"
-                sx={{
-                    color: 'text.secondary',
-                    cursor: 'pointer',
-                    transition: (theme) =>
-                        theme.transitions.create('color', {
-                            duration: 250
-                        }),
-                    '&:hover': {
-                        color: 'text.primary'
-                    }
-                }}
-            />
-        )
-    },
-    {
-        path: paths.racing,
-        info: (
-            <Image
-                src="/assets/icons/navbar/mobile/racing.svg"
-                sx={{
-                    color: 'text.secondary',
-                    cursor: 'pointer',
-                    transition: (theme) =>
-                        theme.transitions.create('color', {
-                            duration: 250
-                        }),
-                    '&:hover': {
-                        color: 'text.primary'
-                    }
-                }}
-            />
-        )
-    },
-    {
-        path: paths.tournaments,
-        info: (
-            <Image
-                src="/assets/icons/navbar/mobile/tournament.svg"
                 sx={{
                     color: 'text.secondary',
                     cursor: 'pointer',

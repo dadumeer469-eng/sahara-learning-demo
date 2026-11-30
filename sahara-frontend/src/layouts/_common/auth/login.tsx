@@ -10,7 +10,6 @@ import InputAdornment from '@mui/material/InputAdornment';
 import Stack from '@mui/material/Stack';
 import LoadingButton from '@mui/lab/LoadingButton';
 import Typography from '@mui/material/Typography';
-import ArrowBackIcon from '@mui/icons-material/ArrowBack';
 import Link from '@mui/material/Link';
 
 // hooks
@@ -25,13 +24,14 @@ import { useSnackbar } from 'src/components/snackbar';
 // locales
 import { useLocales } from 'src/locales';
 
+// LOGIN-ONLY (2026-11-30): the onLoginStatus prop (which switched this
+// dialog to the register form) was removed with public registration.
 type Props = {
-    onLoginStatus: VoidFunction;
     onPassReset: VoidFunction;
     onHandleClose: VoidFunction;
 };
 
-const Login = ({ onLoginStatus, onPassReset, onHandleClose }: Props) => {
+const Login = ({ onPassReset, onHandleClose }: Props) => {
     const { t } = useLocales();
 
     const { login } = useAuthContext();
@@ -92,42 +92,17 @@ const Login = ({ onLoginStatus, onPassReset, onHandleClose }: Props) => {
                         <Box sx={{ width: '20px', height: '50px', bgcolor: '#D9B80B', marginRight: 2 }} />
                         <Stack direction="row" flexGrow={1} justifyContent="space-evenly">
                             <Box component="img" src="/assets/icons/auth/loginHome.svg" onClick={onHandleClose} />
-                            <Stack direction="row" sx={{ position: 'relative' }}>
-                                <Button
-                                    sx={{
-                                        bgcolor: '#D9B80B',
-                                        borderRadius: 0,
-                                        color: '#0C1221',
-                                        fontWeight: 600,
-                                        pr: '20px'
-                                    }}
-                                >
-                                    {t('header.login')}
-                                </Button>
-                                <Box
-                                    sx={{
-                                        transform: 'skew(-20deg)',
-                                        width: '15px',
-                                        height: '40px',
-                                        zIndex: 2,
-                                        background: '#0C1221',
-                                        position: 'absolute',
-                                        right: '44%',
-                                        top: '-2px'
-                                    }}
-                                />
-                                <Button
-                                    sx={{
-                                        bgcolor: '#1E2738',
-                                        zIndex: 1,
-                                        borderRadius: 0,
-                                        px: 3
-                                    }}
-                                    onClick={onLoginStatus}
-                                >
-                                    Sign up
-                                </Button>
-                            </Stack>
+                            <Button
+                                sx={{
+                                    bgcolor: '#D9B80B',
+                                    borderRadius: 0,
+                                    color: '#0C1221',
+                                    fontWeight: 600,
+                                    pr: '20px'
+                                }}
+                            >
+                                {t('header.login')}
+                            </Button>
                             <Box component="img" src="/assets/icons/auth/bx_x.svg" onClick={onHandleClose} />
                         </Stack>
                     </>
@@ -196,31 +171,6 @@ const Login = ({ onLoginStatus, onPassReset, onHandleClose }: Props) => {
                 </Link>
 
                 <Stack direction="row" spacing={2} mt={1}>
-                    <IconButton
-                        size="small"
-                        sx={{
-                            p: 1,
-                            bgcolor: '#0C1221',
-                            borderRadius: 0.75,
-                            display: 'flex',
-                            gap: 1
-                        }}
-                        onClick={onLoginStatus}
-                    >
-                        <ArrowBackIcon
-                            sx={{
-                                color: 'text.secondary',
-                                cursor: 'pointer',
-                                transition: (theme) =>
-                                    theme.transitions.create('color', {
-                                        duration: 250
-                                    }),
-                                '&:hover': {
-                                    color: 'text.primary'
-                                }
-                            }}
-                        />
-                    </IconButton>
                     <LoadingButton
                         fullWidth
                         color="primary"
@@ -231,20 +181,6 @@ const Login = ({ onLoginStatus, onPassReset, onHandleClose }: Props) => {
                     >
                         {t('header.login')}
                     </LoadingButton>
-                </Stack>
-
-                <Stack direction="row" spacing={1} mt={2} justifyContent="center">
-                    <Typography variant="caption">{t('login.account_faq')}</Typography>
-                    <Typography
-                        variant="caption"
-                        sx={{
-                            color: '#D9B80B',
-                            cursor: 'pointer'
-                        }}
-                        onClick={onLoginStatus}
-                    >
-                        {t('header.register')}
-                    </Typography>
                 </Stack>
             </Stack>
         </FormProvider>

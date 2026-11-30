@@ -2,31 +2,25 @@
 import Container from '@mui/material/Container';
 // components
 import { useSettingsContext } from 'src/components/settings';
-import { useResponsive } from 'src/hooks/use-responsive';
 
 import HomeCarousel from '../home-carousel';
-import HomeNav from '../home-nav';
 import HomeLiveStrip from './home-live-strip';
-import CardGallery from '../card-gallery';
-import CasnioGame from '../casino-game';
-import CardGame from '../card-game';
-import LiveGame from '../live-game';
+import HomeUpcoming from './home-upcoming';
 
 // ----------------------------------------------------------------------
 
+// CRICKET-ONLY (2026-11-30): the casino / games sections (HomeNav provider
+// carousel, CardGallery, CasnioGame, CardGame, LiveGame) are hidden from
+// the home page. The component files still exist under src/sections/home/
+// and are simply not rendered here, so this is reversible.
 export default function HomeView() {
     const settings = useSettingsContext();
-    const mdUp = useResponsive('up', 'md');
 
     return (
         <Container maxWidth={settings.themeStretch ? false : 'xl'} sx={{ mt: 2 }}>
             <HomeCarousel />
-            <HomeNav />
             <HomeLiveStrip />
-            {mdUp && <CardGallery />}
-            <CasnioGame />
-            {mdUp && <CardGame />}
-            <LiveGame />
+            <HomeUpcoming />
         </Container>
     );
 }

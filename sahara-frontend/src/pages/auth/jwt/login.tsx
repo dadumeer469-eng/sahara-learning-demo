@@ -8,7 +8,7 @@ export default function LoginPage() {
     return (
         <>
             <Helmet>
-                <title> Jwt: Betgold216 Sports betting and online casino</title>
+                <title> Jwt: Sahara Cricket Exchange - learning demo (virtual credits)</title>
             </Helmet>
 
             <JwtLoginView />

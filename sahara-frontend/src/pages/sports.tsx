@@ -24,7 +24,7 @@ export default function UserProfilePage() {
     return (
         <>
             <Helmet>
-                <title> Sports: Betgold216 Sports betting and online casino </title>
+                <title> Sports: Sahara Cricket Exchange - learning demo (virtual credits) </title>
             </Helmet>
 
             <LiveMatches liveOnly={liveOnly} />

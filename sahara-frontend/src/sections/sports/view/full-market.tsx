@@ -112,7 +112,7 @@ type Offer = {
 
 const REFRESH_MS = 30000;
 
-type PremiumTab = 'all' | 'match' | 'innings' | 'over' | 'fancy';
+type PremiumTab = 'all' | 'innings' | 'over' | 'fancy';
 type SlipAnchor = 'matchOdds' | 'bookmaker' | 'fancy';
 
 function formatInnings(inn: Innings): string {
@@ -186,6 +186,7 @@ export default function FullMarket() {
 
     const [premiumTab, setPremiumTab] = useState<PremiumTab>('all');
     const [fancyTab, setFancyTab] = useState<FancyTabId | null>(null);
+    const [fancyCollapsed, setFancyCollapsed] = useState(false);
     const [slip, setSlip] = useState<BetSlipData | null>(null);
     const [slipAnchor, setSlipAnchor] = useState<SlipAnchor | null>(null);
 
@@ -295,16 +296,17 @@ export default function FullMarket() {
         return event.markets.filter((m) => m.name !== 'Match Winner');
     }, [event]);
 
+    // The orange Premium Cricket bar sits above the Fancy Bet section (like
+    // the reference) and drives its tab. Match Odds + Bookmaker above it
+    // are always visible.
     const handlePremiumTab = (_: unknown, value: PremiumTab) => {
         setPremiumTab(value);
         if (value === 'innings') {
             setFancyTab('innings');
         } else if (value === 'over') {
             setFancyTab('ballByBall');
-        } else if (value === 'fancy') {
-            setFancyTab('all');
         } else {
-            setFancyTab(null);
+            setFancyTab('all');
         }
     };
 
@@ -416,9 +418,6 @@ export default function FullMarket() {
         );
     };
 
-    const showMatchMarkets = premiumTab === 'all' || premiumTab === 'match';
-    const showFancy = premiumTab === 'all' || premiumTab === 'innings' || premiumTab === 'over' || premiumTab === 'fancy';
-
     return (
         <Container maxWidth="md" sx={{ py: 2, pb: 10 }}>
             <ExchangeTopBar
@@ -518,6 +517,15 @@ export default function FullMarket() {
                             </CardContent>
                         </Card>
 
+                        <MatchOddsCard event={event} book={book} onSelect={handleExchangeSelect} />
+                        {slip && slipAnchor === 'matchOdds' && (
+                            <MarketBetSlip slip={slip} onClose={() => { setSlip(null); setSlipAnchor(null); }} onPlaced={handlePlaced} />
+                        )}
+                        <BookmakerMarket event={event} modelOdds={book?.modelOdds} onSelect={handleBookmakerSelect} />
+                        {slip && slipAnchor === 'bookmaker' && (
+                            <MarketBetSlip slip={slip} onClose={() => { setSlip(null); setSlipAnchor(null); }} onPlaced={handlePlaced} />
+                        )}
+
                         <Box
                             sx={{
                                 bgcolor: '#EA580C',
@@ -537,34 +545,30 @@ export default function FullMarket() {
                                     scrollButtons="auto"
                                     sx={{
                                         minHeight: 36,
+                                        flex: 1,
+                                        minWidth: 0,
                                         '& .MuiTab-root': { minHeight: 36, py: 0.5, color: '#FFE7D6', fontWeight: 600 },
                                         '& .MuiTab-root.Mui-selected': { color: '#FFFFFF', fontWeight: 700 },
                                         '& .MuiTabs-indicator': { bgcolor: '#FFFFFF' }
                                     }}
                                 >
                                     <Tab value="all" label="All" />
-                                    <Tab value="match" label="Match" />
                                     <Tab value="innings" label="Innings" />
                                     <Tab value="over" label="Over" />
                                     <Tab value="fancy" label="Fancy" />
                                 </Tabs>
+                                <Button
+                                    size="small"
+                                    variant="outlined"
+                                    onClick={() => setFancyCollapsed((v) => !v)}
+                                    sx={{ color: '#FFFFFF', borderColor: 'rgba(255,255,255,0.6)', minWidth: 0, flexShrink: 0 }}
+                                >
+                                    {fancyCollapsed ? 'Max' : 'Min'}
+                                </Button>
                             </Stack>
                         </Box>
 
-                        {showMatchMarkets && (
-                            <>
-                                <MatchOddsCard event={event} book={book} onSelect={handleExchangeSelect} />
-                                {slip && slipAnchor === 'matchOdds' && (
-                                    <MarketBetSlip slip={slip} onClose={() => { setSlip(null); setSlipAnchor(null); }} onPlaced={handlePlaced} />
-                                )}
-                                <BookmakerMarket event={event} modelOdds={book?.modelOdds} onSelect={handleBookmakerSelect} />
-                                {slip && slipAnchor === 'bookmaker' && (
-                                    <MarketBetSlip slip={slip} onClose={() => { setSlip(null); setSlipAnchor(null); }} onPlaced={handlePlaced} />
-                                )}
-                            </>
-                        )}
-
-                        {showFancy && (
+                        {!fancyCollapsed && (
                             <>
                                 <FancyBet markets={fancyMarkets} onSelect={handleFancySelect} activeTab={fancyTab} />
                                 {slip && slipAnchor === 'fancy' && (

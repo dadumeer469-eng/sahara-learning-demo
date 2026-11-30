@@ -8,7 +8,7 @@ export default function HomePage() {
     return (
         <>
             <Helmet>
-                <title> Home: Betgold216 Sports betting and online casino</title>
+                <title> Home: Sahara Cricket Exchange - learning demo (virtual credits)</title>
             </Helmet>
 
             <HomeView />

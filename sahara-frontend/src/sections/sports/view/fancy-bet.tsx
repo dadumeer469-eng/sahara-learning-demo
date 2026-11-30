@@ -19,6 +19,8 @@ import Stack from '@mui/material/Stack';
 import Tab from '@mui/material/Tab';
 import Tabs from '@mui/material/Tabs';
 import Typography from '@mui/material/Typography';
+// @mui icons
+import InfoOutlinedIcon from '@mui/icons-material/InfoOutlined';
 
 // ----------------------------------------------------------------------
 
@@ -181,52 +183,59 @@ export default function FancyBet({ markets, onSelect, activeTab: activeTabProp =
                         const underOdds = selectionOdds(market, 'Under ');
 
                         return (
-                            <Stack key={market.name} direction="row" spacing={1} alignItems="stretch">
-                                <Box sx={{ flex: 1.6, minWidth: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+                            <Stack key={market.name} spacing={0.5}>
+                                {/* Market name on its own pale strip, like the reference */}
+                                <Box
+                                    sx={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: 1,
+                                        bgcolor: '#E8F0FE',
+                                        borderRadius: 1,
+                                        px: 1.5,
+                                        py: 0.75
+                                    }}
+                                >
                                     <Typography
                                         variant="body2"
                                         sx={{
                                             fontWeight: 600,
-                                            color: isSettled ? 'text.secondary' : 'text.primary'
+                                            color: isSettled ? 'text.secondary' : 'text.primary',
+                                            flex: 1,
+                                            minWidth: 0
                                         }}
                                     >
                                         {market.name}
                                     </Typography>
                                     {market.line !== undefined && (
-                                        <Typography variant="caption" color="text.secondary">
+                                        <Typography variant="caption" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
                                             Line {market.line.toFixed(1)}
                                         </Typography>
                                     )}
-                                    {isSettled && (
-                                        <Typography variant="caption" color="text.secondary">
-                                            Settled:{' '}
-                                            {market.result?.actual !== null && market.result?.actual !== undefined
-                                                ? market.result.actual
-                                                : '—'}
-                                            {market.result?.winningSelection
-                                                ? ` — ${market.result.winningSelection} won`
-                                                : ''}
-                                        </Typography>
-                                    )}
+                                    <InfoOutlinedIcon fontSize="small" sx={{ color: 'text.secondary', flexShrink: 0 }} />
                                 </Box>
 
                                 {isSettled ? (
-                                    <Box
-                                        sx={{
-                                            flex: 2,
-                                            display: 'flex',
-                                            alignItems: 'center',
-                                            justifyContent: 'center',
-                                            borderRadius: 1,
-                                            bgcolor: 'background.neutral',
-                                            px: 1,
-                                            py: 1
-                                        }}
-                                    >
-                                        <Chip label="Settled" size="small" />
-                                    </Box>
+                                    <Stack direction="row" spacing={1} alignItems="stretch">
+                                        <Box sx={{ flex: 1.6, minWidth: 0 }} />
+                                        <Box
+                                            sx={{
+                                                flex: 2,
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'center',
+                                                borderRadius: 1,
+                                                bgcolor: 'background.neutral',
+                                                px: 1,
+                                                py: 1
+                                            }}
+                                        >
+                                            <Chip label="Settled" size="small" />
+                                        </Box>
+                                    </Stack>
                                 ) : (
-                                    <>
+                                    <Stack direction="row" spacing={1} alignItems="stretch">
+                                        <Box sx={{ flex: 1.6, minWidth: 0 }} />
                                         <Box
                                             component="button"
                                             type="button"
@@ -289,7 +298,17 @@ export default function FancyBet({ markets, onSelect, activeTab: activeTabProp =
                                                 Over
                                             </Typography>
                                         </Box>
-                                    </>
+                                    </Stack>
+                                )}
+
+                                {isSettled && (
+                                    <Typography variant="caption" color="text.secondary" sx={{ px: 0.5 }}>
+                                        Settled:{' '}
+                                        {market.result?.actual !== null && market.result?.actual !== undefined
+                                            ? market.result.actual
+                                            : '—'}
+                                        {market.result?.winningSelection ? ` — ${market.result.winningSelection} won` : ''}
+                                    </Typography>
                                 )}
                             </Stack>
                         );

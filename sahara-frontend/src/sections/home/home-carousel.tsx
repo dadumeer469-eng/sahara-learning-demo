@@ -64,14 +64,8 @@ function CarouselItem({ item }: { item: string }) {
     const { setLogin } = useSportsContext();
     const { user } = useAuthContext();
 
-    const handleClick = () => {
-        document.getElementById('clickId')?.click();
-    }
     return (
-        <Box onClick={handleClick}>
-            <a href="https://games.api.com" id="clickId" target="_blank" rel="noreferrer" style={{ display: 'none' }}>
-                &nbsp;
-            </a>
+        <Box>
             <Image
                 alt={item}
                 src={item}
@@ -100,14 +94,14 @@ function CarouselItem({ item }: { item: string }) {
                         className="bannerBigText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        BOOSTER
+                        LIVE
                     </Typography>
                     <Typography
                         variant="h1"
                         className="bannerBigText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        COMBO
+                        CRICKET
                     </Typography>
                 </Stack>
 
@@ -117,14 +111,14 @@ function CarouselItem({ item }: { item: string }) {
                         className="bannerSmallText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Discover the welcome bonus on
+                        Live scores and Match Odds on
                     </Typography>
                     <Typography
                         variant="h3"
                         className="bannerSmallText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Betgold216 with your trusted shop
+                        the cricket exchange — demo credits only
                     </Typography>
                 </Stack>
                 {!user && (
@@ -139,23 +133,8 @@ function CarouselItem({ item }: { item: string }) {
                         >
                             Log in
                         </Button>
-                        <Button
-                            variant="contained"
-                            size="large"
-                            sx={{
-                                height: 1,
-                                borderRadius: 0.75,
-                                bgcolor: 'transparent',
-                                color: 'white',
-                                whiteSpace: 'nowrap'
-                            }}
-                            onClick={() => {
-                                setLogin('register');
-                            }}
-                            endIcon={<ArrowRightIcon />}
-                        >
-                            Sign up
-                        </Button>
+                        {/* LOGIN-ONLY (2026-11-30): the "Sign up" button was removed —
+                            public registration is disabled; accounts are created by an admin. */}
                     </Stack>
                 )}
             </Box>
@@ -165,14 +144,8 @@ function CarouselItem({ item }: { item: string }) {
 
 function CarouselMobileItem({ item }: { item: string }) {
     const { setLogin } = useSportsContext();
-    const handleClick = () => {
-        document.getElementById('clickId')?.click();
-    }
     return (
-        <Box mb={2} onClick={handleClick}>
-            <a href="https://games.api.com" id="clickId" target="_blank" rel="noreferrer" style={{ display: 'none' }}>
-                &nbsp;
-            </a>
+        <Box mb={2}>
             <Image
                 alt={item}
                 src={item}
@@ -199,13 +172,13 @@ function CarouselMobileItem({ item }: { item: string }) {
                         color="#D9B80B"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        BOOSTER
+                        LIVE
                     </Typography>
                     <Typography
                         variant="h3"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        COMBO
+                        CRICKET
                     </Typography>
                 </Stack>
 
@@ -217,7 +190,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                         lineHeight="15.23px"
                     // sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Discover the welcome bonus on
+                        Live scores and Match Odds on
                     </Typography>
                     <Typography
                         fontSize="13px"
@@ -226,29 +199,13 @@ function CarouselMobileItem({ item }: { item: string }) {
                         lineHeight="15.23px"
                     // sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Betgold216 with your trusted shop
+                        the cricket exchange — demo credits only
                     </Typography>
                 </Stack>
 
                 <Stack direction="row" spacing={1}>
-                    <Button
-                        variant="contained"
-                        size="small"
-                        sx={{
-                            px: 3,
-                            borderRadius: '3px',
-                            bgcolor: '#D9B80B',
-                            whiteSpace: 'nowrap',
-                            fontSize: '12px',
-                            fontWeight: 700,
-                            height: '25px'
-                        }}
-                        onClick={() => {
-                            setLogin('register');
-                        }}
-                    >
-                        Sign up
-                    </Button>
+                    {/* LOGIN-ONLY (2026-11-30): the "Sign up" button was removed —
+                        public registration is disabled; accounts are created by an admin. */}
                     <Button
                         variant="contained"
                         size="small"

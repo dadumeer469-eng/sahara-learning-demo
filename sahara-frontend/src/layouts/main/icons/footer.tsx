@@ -1,7 +1,5 @@
 // config
 import { ASSETS_API } from 'src/config-global';
-// routes
-import { paths } from 'src/routes/paths';
 
 // import footer icons
 
@@ -47,6 +45,9 @@ export const footerMobileInfo = [
     `${ASSETS_API}/footer/info/mobile/curacao.svg`
 ];
 
+// CRICKET-ONLY (2026-11-30): the CASINO, LIVE CASINO and VIRTUAL link
+// groups were removed from this list. The routes still exist — only the
+// footer links are gone, so this is reversible.
 export const FooterLinks = [
     [
         { link: '#', title: 'GENERAL INFORMATION' },
@@ -54,30 +55,6 @@ export const FooterLinks = [
         { link: '/contact-us/faq', title: 'FAQ' },
         { link: '/contact-us/contacts', title: 'Contact us' },
         { link: '/contact-us/affiliations', title: 'Affiliations' }
-    ],
-    [
-        { link: '#', title: 'CASINO' },
-        { link: '/casino/Pragmatic%20Play', title: 'Pragmatic Play' },
-        { link: '/casino/Amatic', title: 'Amatic' },
-        { link: '/casino/Netent', title: 'NetEnt' },
-        { link: '/casino/habanero', title: 'Habanero' },
-        { link: 'https://www.babnet.net/sport.php', target: '_blank', title: 'World Match' }
-    ],
-    [
-        { link: '#', title: 'LIVE CASINO' },
-        { link: paths.live_casino, title: 'Evolution ' },
-        { link: paths.live_casino, title: 'Portomaso' },
-        { link: paths.live_casino, title: 'Ezugi' },
-        { link: paths.live_casino, title: 'Pragmatic Live' },
-        { link: paths.live_casino, title: 'TvBet' }
-    ],
-    [
-        { link: '#', title: 'VIRTUAL' },
-        { link: paths.virtual, title: '1X2 Games' },
-        { link: paths.virtual, title: 'Golden Race' },
-        { link: paths.virtual, title: 'Leap gaming' },
-        { link: paths.virtual, title: 'Virtual Generation' },
-        { link: paths.virtual, title: 'Kiron' }
     ],
     [
         { link: '/contact-us/contacts', title: 'PAYMENTS' },
