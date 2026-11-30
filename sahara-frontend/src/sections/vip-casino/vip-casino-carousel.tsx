@@ -143,7 +143,7 @@ function CarouselMobileItem({ item }: { item: string }) {
 
                 <Stack>
                     <Typography fontSize="13px" color="#FFFFFF" fontWeight={500} lineHeight="15.23px">
-                        {`Get up to 100% welcome bonus`}
+                        Get up to 100% welcome bonus
                     </Typography>
                     <Typography fontSize="13px" color="#FFFFFF" fontWeight={500} lineHeight="15.23px">
                         on sports and casino

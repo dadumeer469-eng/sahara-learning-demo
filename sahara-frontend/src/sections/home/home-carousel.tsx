@@ -154,7 +154,7 @@ function CarouselItem({ item }: { item: string }) {
                             }}
                             endIcon={<ArrowRightIcon />}
                         >
-                            {`Sign up`}
+                            Sign up
                         </Button>
                     </Stack>
                 )}

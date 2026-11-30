@@ -26,6 +26,8 @@ export const paths = {
     sports: '/sports',
     esports: '/sports/esports',
     live_sports: '/sports/live-sports',
+    in_play: '/sports/in-play',
+    market: '/sports/market',
     casino: '/casino',
     zeus_casino: '/zeus-casino',
     live_casino: '/live-casino',

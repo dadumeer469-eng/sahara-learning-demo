@@ -10,6 +10,8 @@ import { LoadingScreen } from 'src/components/loading-screen';
 const Sports = lazy(() => import('src/pages/sports'));
 const ESports = lazy(() => import('src/pages/esports'));
 const VirtualPage = lazy(() => import('src/pages/virtual-game'));
+const MarketPage = lazy(() => import('src/pages/market'));
+const InPlayPage = lazy(() => import('src/pages/in-play'));
 // ----------------------------------------------------------------------
 
 export const sportsRoutes = [
@@ -39,6 +41,14 @@ export const sportsRoutes = [
             {
                 path: 'live-sports',
                 element: <Sports />
+            },
+            {
+                path: 'market/:eventId',
+                element: <MarketPage />
+            },
+            {
+                path: 'in-play',
+                element: <InPlayPage />
             }
         ]
     }

@@ -2,6 +2,8 @@
 // No fake data: everything rendered here comes from GET /sports/live and
 // GET /sports/events. Betting uses POST /bets (play credits only).
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+// router
+import { useNavigate } from 'react-router-dom';
 // @mui
 import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
@@ -22,6 +24,8 @@ import axios, { endpoints, fetcher } from 'src/utils/axios';
 import { useAuthContext } from 'src/auth/hooks';
 // sports context (login modal trigger)
 import { useSportsContext } from 'src/sections/casino/sportsbook/sports-context';
+// layouts
+import SportsBottomNav from 'src/layouts/main/sports-bottom-nav';
 // exchange (back/lay) panel
 import ExchangePanel from './exchange-panel';
 
@@ -166,6 +170,7 @@ type Props = {
 };
 
 export default function LiveMatches({ liveOnly = false }: Props) {
+    const navigate = useNavigate();
     const { user, authenticated } = useAuthContext();
     const { setLogin } = useSportsContext();
 
@@ -419,7 +424,11 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                             spacing={2}
                             justifyContent="space-between"
                         >
-                            <Box sx={{ minWidth: 0, flex: 1 }}>
+                            <Box
+                                onClick={() => navigate(`/sports/market/${match.id}`)}
+                                title="Open full market"
+                                sx={{ minWidth: 0, flex: 1, cursor: 'pointer' }}
+                            >
                                 <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
                                     {match.home} <Typography component="span" color="text.secondary">vs</Typography>{' '}
                                     {match.away}
@@ -585,7 +594,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
     };
 
     return (
-        <Container maxWidth="lg" sx={{ py: 3 }}>
+        <Container maxWidth="lg" sx={{ py: 3, pb: 'calc(56px + env(safe-area-inset-bottom) + 24px)' }}>
             <Stack spacing={3}>
                 <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap">
                     <Typography variant="h5" sx={{ fontWeight: 700 }}>
@@ -736,6 +745,8 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                     Learning demo — real matches (Cricbuzz), virtual credits only. No real money, no payments.
                 </Typography>
             </Stack>
+
+            <SportsBottomNav />
         </Container>
     );
 }
