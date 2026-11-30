@@ -37,7 +37,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
       n1: 0, oi: '1', or: 0, q: 'S1',
       res: state === 'Complete' ? status : null,
       a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: state === 'Preview' ? Date.now() + 3600e3 : Date.now() - 3600e3, v: 'V1',
+      t: 'T20', ti: Date.now(), v: 'V1',
     },
   },
   mapping: {
@@ -54,15 +54,51 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
 let base; let adminToken; let agentToken; let agentId; let agentEmail;
 let playerId; let playerEmail;
 let eventSeq = 991000;
-const call = async (method, p, body, auth, raw) => {
+const call = async (method, p, body, auth, raw, key) => {
   const res = await fetch(base + p, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(auth ? { Authorization: auth } : {}),
+      ...(key ? { 'X-Scraper-Key': key } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   if (raw) return { status: res.status, text: await res.text(), headers: res.headers };
   return { status: res.status, data: await res.json().catch(() => ({})) };
 };
+// POST /bets is deleted (rebuild B-1): tests that need a bets-table row
+// insert it directly (the row + the stake debit), which is what the old
+// route did before returning. HTTP placement is tested through the
+// exchange (POST /exchange/offer), which needs a fresh scraped snapshot.
+const insertBet = (userId, eventId, market, selection, odds, stake) => {
+  const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
+  const potentialReturn = Math.round(stake * odds * 100) / 100;
+  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(betId, userId, eventId, market, selection, odds, stake, potentialReturn, 'open', new Date().toISOString());
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  changeBalance(user, -stake, 'bet_stake', `Bet ${betId} on ${eventId} (${selection})`);
+  return betId;
+};
+const seedScraped = async () => {
+  const r = await call('POST', '/api/scraped-rates', {
+    source: 'wbhbhks5x3.xyz',
+    matchKey: 'real-alpha-vs-real-beta',
+    home: 'Real Alpha',
+    away: 'Real Beta',
+    matchOdds: {
+      matched: null, matchedValue: null,
+      selections: [
+        { team: 'Real Alpha', back: { price: 2.0, amount: null }, lay: { price: 2.0, amount: null }, suspended: false },
+        { team: 'Real Beta', back: { price: 2.0, amount: null }, lay: { price: 2.0, amount: null }, suspended: false },
+      ],
+    },
+  }, null, false, 'sahara-demo-scraper-key');
+  assert.equal(r.status, 200, `seed scraped: ${JSON.stringify(r.data)}`);
+};
+const placeOffer = async (ev, token, stake) => call('POST', '/exchange/offer',
+  { eventId: ev.id, selection: ev.markets[0].selections[0].name, side: 'back', odds: 2.0, stake }, token);
 const openEvent = async () => {
   eventSeq += 1;
   ingest(fakeRealPayload({ matchId: eventSeq, state: 'Preview', status: 'Match starts soon' }));
@@ -247,23 +283,21 @@ test('blocking an agent freezes its whole downline instantly', async () => {
   db.prepare('UPDATE users SET parent_id = ? WHERE id = ?').run(other.id, player.id);
   const token = await loginAs('frozenplayer@example.com', 'secret123');
   const ev = await openEvent();
-  const bet = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 }, token);
-  assert.equal(bet.status, 201);
+  await seedScraped();
+  const offer = await placeOffer(ev, token, 100);
+  assert.equal(offer.status, 201);
   const blocked = await call('PATCH', `/admin/users/${other.id}/block`, { blocked: true }, adminToken);
   assert.equal(blocked.status, 200);
   // The player's token now stops working for betting (kill-switch).
-  const frozen = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 }, token);
+  const frozen = await placeOffer(ev, token, 100);
   assert.equal(frozen.status, 403);
   assert.match(frozen.data.error, /frozen/i);
   const unblocked = await call('PATCH', `/admin/users/${other.id}/block`, { blocked: false }, adminToken);
   assert.equal(unblocked.status, 200);
-  const again = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 }, token);
+  const again = await placeOffer(ev, token, 100);
   assert.equal(again.status, 201);
-  await call('POST', `/admin/bets/${bet.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
-  await call('POST', `/admin/bets/${again.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
+  await call('POST', `/exchange/cancel/${offer.data.offer.id}`, {}, token);
+  await call('POST', `/exchange/cancel/${again.data.offer.id}`, {}, token);
 });
 
 test('differential commission: settled GGR x agent rate; settlement + CSV', async () => {
@@ -276,9 +310,7 @@ test('differential commission: settled GGR x agent rate; settlement + CSV', asyn
   const ev = await openEvent();
   const sel = ev.markets[0].selections[0];
   const loser = ev.markets[0].selections[1];
-  const bet = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: sel.name, stake: 1000 }, token);
-  assert.equal(bet.status, 201);
+  const betId = insertBet(player.id, ev.id, ev.markets[0].name, sel.name, sel.odds, 1000);
   // Settle against the OTHER selection: the player loses, GGR = 1000.
   const settled = await call('POST', `/admin/events/${ev.id}/settle`, { winner: loser.name }, adminToken);
   assert.equal(settled.status, 200);
@@ -305,7 +337,7 @@ test('differential commission: settled GGR x agent rate; settlement + CSV', asyn
   assert.equal(ownStmt.status, 200);
   assert.equal(ownStmt.data.masterOverride, 250); // (50-25)% of 1000
   // Keep the settled bet id for the correction test below.
-  globalThis.__commBetId = bet.data.bet.id;
+  globalThis.__commBetId = betId;
   globalThis.__commAgentId = agent3.data.user.id;
 });
 
@@ -314,16 +346,15 @@ test('manual settle of a single open bet pays the winner', async () => {
   const token = await loginAs('manualplayer@example.com', 'secret123');
   const ev = await openEvent();
   const before = (await call('GET', '/wallet', null, token)).data.balance;
-  const bet = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 }, token);
-  assert.equal(bet.status, 201);
-  const odds = bet.data.bet.odds;
-  const settled = await call('POST', `/admin/bets/${bet.data.bet.id}/settle`, { result: 'won' }, adminToken);
+  const odds = ev.markets[0].selections[0].odds;
+  const betId = insertBet(player.id, ev.id, ev.markets[0].name,
+    ev.markets[0].selections[0].name, odds, 100);
+  const settled = await call('POST', `/admin/bets/${betId}/settle`, { result: 'won' }, adminToken);
   assert.equal(settled.status, 200);
   assert.equal(settled.data.bet.status, 'won');
   assert.equal(settled.data.paid, Math.round(100 * odds));
   assert.equal((await call('GET', '/wallet', null, token)).data.balance, before - 100 + Math.round(100 * odds));
-  assert.equal((await call('POST', `/admin/bets/${bet.data.bet.id}/settle`, { result: 'won' }, adminToken)).status, 400);
+  assert.equal((await call('POST', `/admin/bets/${betId}/settle`, { result: 'won' }, adminToken)).status, 400);
 });
 
 test('correcting a settled bet posts a reversing commission entry', async () => {
@@ -356,25 +387,23 @@ test('per-player max_win is enforced at placement', async () => {
   const player = await makePlayer('maxwinplayer@example.com', 5000, adminToken);
   const token = await loginAs('maxwinplayer@example.com', 'secret123');
   const ev = await openEvent();
+  await seedScraped();
   await call('PATCH', `/admin/users/${player.id}/limits`, { maxWin: 10 }, adminToken);
-  const over = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 }, token);
+  const over = await placeOffer(ev, token, 100);
   assert.equal(over.status, 400);
   assert.match(over.data.error, /max win/i);
   await call('PATCH', `/admin/users/${player.id}/limits`, { maxWin: null }, adminToken);
-  const ok = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 }, token);
+  const ok = await placeOffer(ev, token, 100);
   assert.equal(ok.status, 201);
-  await call('POST', `/admin/bets/${ok.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
+  await call('POST', `/exchange/cancel/${ok.data.offer.id}`, {}, token);
 });
 
 test('risk endpoint: top selections, per-agent exposure, liability ceiling', async () => {
   const player = await makePlayer('riskplayer@example.com', 5000, adminToken);
   const token = await loginAs('riskplayer@example.com', 'secret123');
   const ev = await openEvent();
-  const bet = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 250 }, token);
-  assert.equal(bet.status, 201);
+  const betId = insertBet(player.id, ev.id, ev.markets[0].name,
+    ev.markets[0].selections[0].name, ev.markets[0].selections[0].odds, 250);
   const risk = await call('GET', '/admin/risk', null, adminToken);
   assert.equal(risk.status, 200);
   assert.ok(typeof risk.data.totalExposure === 'number');
@@ -392,7 +421,7 @@ test('risk endpoint: top selections, per-agent exposure, liability ceiling', asy
   assert.equal(agentRisk.status, 200);
   assert.ok(!agentRisk.data.topSelections.some((s) => s.eventId === ev.id),
     'another branch open bet must not leak into the agent risk view');
-  await call('POST', `/admin/bets/${bet.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
+  await call('POST', `/admin/bets/${betId}/void`, { reason: 'test cleanup' }, adminToken);
 });
 
 test('dashboard + per-agent reports (master)', async () => {

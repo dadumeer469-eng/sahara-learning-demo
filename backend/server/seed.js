@@ -60,19 +60,8 @@ const EVENTS = [
   },
 ];
 
-// Casino catalog — static mock entries only. There are NO game engines here;
-// "open game" endpoints return a demo notice instead of launching anything.
-const CASINO_GAMES = [
-  { gameid: 'g-1001', name: 'Demo Roulette', provider: { name: 'demolive' }, sevice: 'demo', category: 'live', live: true, virtual: false },
-  { gameid: 'g-1002', name: 'Demo Blackjack', provider: { name: 'demolive' }, sevice: 'demo', category: 'live', live: true, virtual: false },
-  { gameid: 'g-1003', name: 'Demo Baccarat', provider: { name: 'demolive' }, sevice: 'demo', category: 'live', live: true, virtual: false },
-  { gameid: 'g-2001', name: 'Fruit Demo Slots', provider: { name: 'demospin' }, sevice: 'demo', category: 'casino', live: false, virtual: false },
-  { gameid: 'g-2002', name: 'Gold Rush Demo', provider: { name: 'demospin' }, sevice: 'demo', category: 'casino', live: false, virtual: false },
-  { gameid: 'g-2003', name: 'Lucky Sevens Demo', provider: { name: 'demowin' }, sevice: 'demo', category: 'casino', live: false, virtual: false },
-  { gameid: 'g-2004', name: 'Aviator Demo', provider: { name: 'demowin' }, sevice: 'demo', category: 'aviator', live: false, virtual: false },
-  { gameid: 'g-3001', name: 'Virtual Football Demo', provider: { name: 'demospin' }, sevice: 'demo', category: 'virtual', live: false, virtual: true },
-  { gameid: 'g-3002', name: 'Virtual Racing Demo', provider: { name: 'demowin' }, sevice: 'demo', category: 'virtual', live: false, virtual: true },
-];
+// Casino catalog REMOVED (rebuild B-10, 2026-12-01): cricket only.
+// The /casino/* mock routes and the CASINO_GAMES seed were deleted.
 
 const PROMOTIONS = [
   { id: 'promo-1', title: 'Welcome Play Credits', description: 'Demo only: new accounts start with 5,000 virtual play credits. Not real money, cannot be withdrawn.', active: true },
@@ -98,4 +87,4 @@ const RANKING = [
   { rank: 5, username: 'demo_player_5', points: 8025 },
 ];
 
-module.exports = { EVENTS, CASINO_GAMES, PROMOTIONS, CATEGORIES, RANKING };
+module.exports = { EVENTS, PROMOTIONS, CATEGORIES, RANKING };

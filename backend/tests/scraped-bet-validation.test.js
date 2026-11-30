@@ -1,8 +1,8 @@
 'use strict';
 // Tests for the fail-closed scraped-rate validation on POST
-// /exchange/offer (route layer in server/index.js — NOT inside
-// exchange.createOffer, so the liquidity bots keep posting with no
-// scraped data; see the bots test in exchange.test.js).
+// /exchange/offer (route layer in server/index.js). The liquidity bots
+// price from the same scraped snapshot or post nothing (rebuild B-3;
+// see the bots test in exchange.test.js).
 //
 // Owner's rule: a user offer is accepted ONLY while a FRESH scraped
 // snapshot exists for the match AND the requested price matches the
@@ -10,6 +10,11 @@
 // scraped LAY, within max(0.02, 1%)). Otherwise 409:
 //   RATE_UNAVAILABLE — "Live rates unavailable — betting paused for this match"
 //   RATE_MISMATCH    — "Live rate changed — please try again"
+// The same fail-closed rule applies to fancy offers (market 'Fancy',
+// side 'no'/'yes' against the scraped No/Yes price) and to a ball
+// running selection/row, which is treated exactly like suspended.
+// (Rebuild B-3/B-4/B-5: the liquidity bots now price from the scraped
+// snapshot too, or post nothing — see the bots test in exchange.test.js.)
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -42,7 +47,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Abu Dhabi Knight Riders
       n1: 0, oi: '1', or: 0, q: 'S1',
       res: state === 'Complete' ? status : null,
       a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: state === 'Preview' ? Date.now() + 3600e3 : Date.now() - 3600e3, v: 'V1',
+      t: 'T20', ti: Date.now(), v: 'V1',
     },
   },
   mapping: {
@@ -73,7 +78,8 @@ const call = async (method, p, body, auth, key) => {
 const offer = (body) => call('POST', '/exchange/offer', body, token);
 
 // Snapshot shaped like the reference page (SCRAPED_MARKET_SHAPE.md):
-// ADKR back 3.75 / lay 3.85, MI Emirates back 1.35 / lay 1.36.
+// ADKR back 3.75 / lay 3.85, MI Emirates back 1.35 / lay 1.36, plus
+// two fancy rows (runs lines — No/Yes prices, NOT decimal odds).
 const sampleSnapshot = (overrides = {}) => ({
   source: 'wbhbhks5x3.xyz',
   matchKey: 'abu-dhabi-knight-riders-vs-mi-emirates',
@@ -87,6 +93,10 @@ const sampleSnapshot = (overrides = {}) => ({
       { team: 'MI Emirates', back: { price: 1.35, amount: '3.15M' }, lay: { price: 1.36, amount: '50,955' }, suspended: false },
     ],
   },
+  fancy: [
+    { name: '20 Over ADKR', no: { price: 156, amount: '100' }, yes: { price: 157, amount: '100' }, result: null },
+    { name: '17 Over ADKR', no: { price: 118, amount: '100' }, yes: { price: 119, amount: '100' }, result: null },
+  ],
   ...overrides,
 });
 const postSnapshot = async (snap) => {
@@ -197,4 +207,135 @@ test('snapshot matched by team names when matchKey differs', async () => {
   await postSnapshot(sampleSnapshot({ matchKey: 'mi-emirates-vs-abu-dhabi-knight-riders' }));
   const r = await offer({ eventId: EV, selection: 'MI Emirates', side: 'lay', odds: 1.36, stake: 100 });
   assert.equal(r.status, 201, JSON.stringify(r.data));
+});
+
+test('freshest snapshot wins when two rows exist for the same teams', async () => {
+  // The reversed-key row above is still in the table. Posting a newer
+  // snapshot under the canonical key with a moved price must win:
+  // the fresh price is accepted, the stale one is rejected.
+  await postSnapshot(sampleSnapshot({
+    matchOdds: {
+      matched: null, matchedValue: null,
+      selections: [
+        { team: 'Abu Dhabi Knight Riders', back: { price: 3.9, amount: null }, lay: { price: 3.95, amount: null }, suspended: false },
+        { team: 'MI Emirates', back: { price: 1.35, amount: null }, lay: { price: 1.36, amount: null }, suspended: false },
+      ],
+    },
+  }));
+  const fresh = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.9, stake: 100 });
+  assert.equal(fresh.status, 201, JSON.stringify(fresh.data));
+  const stale = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.data.code, 'RATE_MISMATCH');
+  await postSnapshot(sampleSnapshot()); // restore the default prices
+});
+
+// ------------------------------------------------- fancy (B-5) + ball running (B-4)
+test('fancy no offer at the scraped No price -> 201', async () => {
+  await postSnapshot(sampleSnapshot());
+  const r = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'no', odds: 156, stake: 100 });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.offer.market, 'Fancy');
+  assert.equal(r.data.offer.side, 'no');
+  assert.equal(r.data.offer.escrowLocked, 100); // 1:1 escrow, not liability
+});
+
+test('fancy yes offer at the scraped Yes price -> 201', async () => {
+  await postSnapshot(sampleSnapshot());
+  const r = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'yes', odds: 157, stake: 100 });
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.offer.side, 'yes');
+});
+
+test('fancy mismatched price -> 409 RATE_MISMATCH', async () => {
+  await postSnapshot(sampleSnapshot());
+  const r = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'no', odds: 150, stake: 100 });
+  assert.equal(r.status, 409);
+  assert.equal(r.data.code, 'RATE_MISMATCH');
+});
+
+test('fancy settled row (result present) -> 409 FANCY_SETTLED', async () => {
+  await postSnapshot(sampleSnapshot({
+    fancy: [
+      { name: '20 Over ADKR', no: { price: 156, amount: '100' }, yes: { price: 157, amount: '100' }, result: 'Yes' },
+      { name: '17 Over ADKR', no: { price: 118, amount: '100' }, yes: { price: 119, amount: '100' }, result: null },
+    ],
+  }));
+  const r = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'no', odds: 156, stake: 100 });
+  assert.equal(r.status, 409);
+  assert.equal(r.data.code, 'FANCY_SETTLED');
+  await postSnapshot(sampleSnapshot()); // fresh again for the tests below
+});
+
+test('fancy ball-running row -> 409 RATE_UNAVAILABLE', async () => {
+  await postSnapshot(sampleSnapshot({
+    fancy: [
+      { name: '20 Over ADKR', no: { price: null, amount: null }, yes: { price: null, amount: null }, result: null, ballRunning: true },
+      { name: '17 Over ADKR', no: { price: 118, amount: '100' }, yes: { price: 119, amount: '100' }, result: null },
+    ],
+  }));
+  const r = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'yes', odds: 157, stake: 100 });
+  assert.equal(r.status, 409);
+  assert.equal(r.data.code, 'RATE_UNAVAILABLE');
+  await postSnapshot(sampleSnapshot());
+});
+
+test('Match Winner ball-running selection -> 409 RATE_UNAVAILABLE', async () => {
+  await postSnapshot(sampleSnapshot({
+    matchOdds: {
+      matched: null, matchedValue: null,
+      selections: [
+        { team: 'Abu Dhabi Knight Riders', back: { price: 3.75, amount: null }, lay: { price: 3.85, amount: null }, suspended: false, ballRunning: true },
+        { team: 'MI Emirates', back: { price: 1.35, amount: null }, lay: { price: 1.36, amount: null }, suspended: false },
+      ],
+    },
+  }));
+  const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
+  assert.equal(r.status, 409);
+  assert.equal(r.data.code, 'RATE_UNAVAILABLE');
+  // The other selection is still tradeable at its scraped price.
+  const ok = await offer({ eventId: EV, selection: 'MI Emirates', side: 'back', odds: 1.35, stake: 100 });
+  assert.equal(ok.status, 201, JSON.stringify(ok.data));
+  await postSnapshot(sampleSnapshot());
+});
+
+test('fancy full loop: yes/no matched at the line, settled by the row result', async () => {
+  // Fresh users (5000 each) so the wallets are exact.
+  const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
+  assert.equal(adminLogin.status, 200);
+  const adminTok = adminLogin.data.accessToken;
+  const makeUser = async (email) => {
+    const created = await call('POST', '/admin/users',
+      { email, password: 'secret123', initialBalance: 5000 }, adminTok);
+    assert.equal(created.status, 201);
+    const login = await call('POST', '/auth/login', { email, password: 'secret123' });
+    assert.equal(login.status, 200);
+    return login.data.accessToken;
+  };
+  const yesTok = await makeUser('fancy-yes@example.com');
+  const noTok = await makeUser('fancy-no@example.com');
+  const fancyOffer = (tok, body) => call('POST', '/exchange/offer', body, tok);
+  await postSnapshot(sampleSnapshot());
+  const yes = await fancyOffer(yesTok, { eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'yes', odds: 157, stake: 100 });
+  assert.equal(yes.status, 201, JSON.stringify(yes.data));
+  assert.equal(yes.data.matchedPairs, 0);
+  // No at 156 vs resting Yes at 157: |157-156| = 1 <= 1% of 156 = 1.56.
+  const no = await fancyOffer(noTok, { eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'no', odds: 156, stake: 100 });
+  assert.equal(no.status, 201, JSON.stringify(no.data));
+  assert.equal(no.data.matchedPairs, 1);
+  // The row settles "Yes": the yes backer takes the 200 pot.
+  await postSnapshot(sampleSnapshot({
+    fancy: [
+      { name: '20 Over ADKR', no: { price: 156, amount: '100' }, yes: { price: 157, amount: '100' }, result: 'Yes' },
+      { name: '17 Over ADKR', no: { price: 118, amount: '100' }, yes: { price: 119, amount: '100' }, result: null },
+    ],
+  }));
+  assert.equal((await call('GET', '/wallet', null, yesTok)).data.balance, 5100); // 5000 - 100 + 200
+  assert.equal((await call('GET', '/wallet', null, noTok)).data.balance, 4900); // 5000 - 100, lost
+  const pos = await call('GET', '/exchange/positions', null, yesTok);
+  assert.equal(pos.status, 200);
+  assert.ok(!pos.data.positions.some((p) => p.market === 'Fancy'), 'no open fancy position left');
+  const settled = pos.data.settled.find((s) => s.kind === 'pair' && s.market === 'Fancy' && s.selection === '20 Over ADKR');
+  assert.ok(settled, 'settled fancy pair in history');
+  assert.equal(settled.realised, 100);
 });

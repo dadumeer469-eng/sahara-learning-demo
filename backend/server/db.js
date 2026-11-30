@@ -85,9 +85,10 @@ CREATE TABLE IF NOT EXISTS exchange_offers (
   id TEXT PRIMARY KEY,
   user_id TEXT NOT NULL,
   event_id TEXT NOT NULL,
+  market TEXT NOT NULL DEFAULT 'Match Winner', -- 'Match Winner' | 'Fancy'
   selection TEXT NOT NULL,
-  side TEXT NOT NULL,                          -- back | lay
-  odds REAL NOT NULL,                          -- requested odds
+  side TEXT NOT NULL,                          -- back | lay (Match Winner); no | yes (Fancy)
+  odds REAL NOT NULL,                          -- requested odds (Fancy: the scraped No/Yes price)
   stake INTEGER NOT NULL,                      -- backer-stake capacity
   escrow_locked INTEGER NOT NULL,              -- credits locked at placement
   escrow_held INTEGER NOT NULL,                -- credits still locked now
@@ -99,15 +100,17 @@ CREATE TABLE IF NOT EXISTS exchange_offers (
 CREATE TABLE IF NOT EXISTS exchange_pairs (
   id TEXT PRIMARY KEY,
   event_id TEXT NOT NULL,
+  market TEXT NOT NULL DEFAULT 'Match Winner', -- 'Match Winner' | 'Fancy'
   selection TEXT NOT NULL,
   backer_offer_id TEXT NOT NULL,
   layer_offer_id TEXT NOT NULL,
-  backer_id TEXT NOT NULL,
-  layer_id TEXT NOT NULL,
+  backer_id TEXT NOT NULL,                     -- Match Winner: the backer; Fancy: the 'yes' side
+  layer_id TEXT NOT NULL,                      -- Match Winner: the layer; Fancy: the 'no' side
   odds REAL NOT NULL,                          -- matched odds (resting offer's price)
   stake INTEGER NOT NULL,                      -- matched backer stake
-  liability INTEGER NOT NULL,                  -- round(stake * (odds - 1))
+  liability INTEGER NOT NULL,                  -- round(stake * (odds - 1)); Fancy: = stake (1:1)
   status TEXT NOT NULL DEFAULT 'open',         -- open | settled | refunded
+  winner TEXT,                                 -- 'backer' | 'layer' | 'void' (NULL = settled before B-8)
   created_at TEXT NOT NULL,
   settled_at TEXT
 );
@@ -220,6 +223,23 @@ if (!userCols.includes('is_bot')) {
   db.exec('ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0');
 }
 
+// Migration (2026-12-01, rebuild B-5/B-8): exchange market + pair winner.
+//   exchange_offers.market / exchange_pairs.market — 'Match Winner' or
+//   'Fancy' (fancy offers, B-5). exchange_pairs.winner — which side of a
+//   settled pair won ('backer' | 'layer' | 'void'), so the positions
+//   endpoint can report exact realised P/L for settled pairs.
+const offerCols = db.prepare('PRAGMA table_info(exchange_offers)').all().map((c) => c.name);
+if (!offerCols.includes('market')) {
+  db.exec("ALTER TABLE exchange_offers ADD COLUMN market TEXT NOT NULL DEFAULT 'Match Winner'");
+}
+const pairCols = db.prepare('PRAGMA table_info(exchange_pairs)').all().map((c) => c.name);
+if (!pairCols.includes('market')) {
+  db.exec("ALTER TABLE exchange_pairs ADD COLUMN market TEXT NOT NULL DEFAULT 'Match Winner'");
+}
+if (!pairCols.includes('winner')) {
+  db.exec('ALTER TABLE exchange_pairs ADD COLUMN winner TEXT');
+}
+
 // Migration: users.role — 'user' (default) or 'admin'. The admin panel
 // (GET /admin/*, POST /admin/topup — see server/index.js requireAdmin)
 // requires role 'admin'; the role is enforced server-side from this column,
@@ -253,8 +273,8 @@ if (!limitCols.includes('tag')) {
 
 // Default admin settings (INSERT OR IGNORE so existing values survive).
 // commission_pct is stored only — the exchange stays commission-free as
-// documented; the frontend displays it. min/max stake bound POST /bets
-// and exchange offers; maintenance_mode blocks new bets/offers.
+// documented; the frontend displays it. min/max stake bound exchange
+// offers; maintenance_mode blocks new offers.
 for (const [k, v] of [
   ['commission_pct', '0'], ['min_stake', '10'], ['max_stake', '100000'],
   ['site_max_stake', '100000'], ['maintenance_mode', '0'], ['announcement', ''],

@@ -109,6 +109,37 @@ function oversToBalls(overs) {
   return whole * 6 + Math.round((o - whole) * 10);
 }
 
+// ------------------------------------------------------- PKT date helpers
+// The listing gate (GET /sports/events) and the Test day number are
+// computed on the ASIA/KARACHI calendar date — never the server's local
+// date (the server runs in UTC on Railway; the owner and the matches
+// are on Pakistan time).
+const PKT_TZ = 'Asia/Karachi';
+const pktDateFmt = new Intl.DateTimeFormat('en-CA', {
+  timeZone: PKT_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+});
+// 'YYYY-MM-DD' in Asia/Karachi for the given instant.
+function pktDateString(date) {
+  return pktDateFmt.format(date instanceof Date ? date : new Date(date));
+}
+function pktTodayString() { return pktDateString(new Date()); }
+// True when the ISO instant falls on today's PKT calendar date.
+function isTodayPkt(iso) {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return false;
+  return pktDateString(new Date(ms)) === pktTodayString();
+}
+// PKT calendar day of a multi-day match: day 1 is the PKT date the
+// match started on. Pure date arithmetic — no rest-day handling exists
+// in the Crex feed, so a Test with a rest day reads one day high.
+function pktDayNumber(startIso, now = new Date()) {
+  const startMs = Date.parse(startIso);
+  if (!Number.isFinite(startMs)) return null;
+  const startDay = Date.parse(`${pktDateString(new Date(startMs))}T00:00:00Z`);
+  const today = Date.parse(`${pktDateString(now)}T00:00:00Z`);
+  return Math.floor((today - startDay) / 86400000) + 1;
+}
+
 // ------------------------------------------------------------------ parsing
 // Status + format from the Crex `n` code (the site's own client derives
 // them exactly this way). Returns 'upcoming' when `n` is missing.
@@ -214,6 +245,51 @@ function mappingLookups(mapping) {
   return { t: toMap(m.t), s: toMap(m.s), v: toMap(m.v) };
 }
 
+// Score-card fields for one parsed match — pure arithmetic on the live
+// Crex innings data (gap-analysis §14). Anything not derivable is null,
+// never guessed: batsmen, bowler, session, overs-left-today, per-ball
+// values and flags do not exist in the feed, so none are computed here.
+//   crr          current innings run rate (runs / overs, 2dp)
+//   target       runs the chasing side must reach (Tests + limited-overs
+//                chases); the eventual target during a Test 3rd innings
+//   needsRuns    target − current runs, once the chase has started
+//   dayNumber    PKT calendar day of the match (1 = start date)
+//   inningsLabel "1st Inn" / "2nd Inn" for the team currently batting
+//   overNumber   current over (1-based) of the innings in progress
+// Verified against the live NZ vs India Test (1 Dec 03:45 PKT):
+// 148/1 (62.1) -> crr 2.37, target 418, needs 270, over 63.
+function computeScoreFields({ format, startMs, parsedInns, latest }) {
+  const fields = {
+    crr: null, target: null, needsRuns: null,
+    dayNumber: null, inningsLabel: null, overNumber: null,
+  };
+  fields.dayNumber = Number.isFinite(startMs)
+    ? pktDayNumber(new Date(startMs).toISOString()) : null;
+  if (!latest) return fields;
+  const balls = oversToBalls(latest.overs);
+  fields.overNumber = Math.floor(balls / 6) + 1;
+  fields.crr = balls > 0
+    ? Math.round((latest.runs / (balls / 6)) * 100) / 100 : null;
+  fields.inningsLabel = latest.inningsId <= 2 ? '1st Inn' : '2nd Inn';
+  const [first, second, third, fourth] = parsedInns;
+  const isTest = /TEST/i.test(format || '');
+  if (fourth && first && second && third) {
+    // 4th innings: the chasing side's target is set.
+    fields.target = (first.runs + third.runs) - second.runs + 1;
+    fields.needsRuns = fields.target - fourth.runs;
+  } else if (third && first && second && isTest) {
+    // 3rd innings (Test): the eventual target is known, but the chase
+    // has not started, so there is no "needs" figure yet.
+    fields.target = (first.runs + third.runs) - second.runs + 1;
+    fields.needsRuns = null;
+  } else if (second && first && !isTest) {
+    // Limited-overs chase in progress.
+    fields.target = first.runs + 1;
+    fields.needsRuns = fields.target - second.runs;
+  }
+  return fields;
+}
+
 // Parse the Crex top-matches payload (+ resolved mapping) into the
 // backend's internal match shape — the same shape the old Cricbuzz parser
 // produced, so ingest/markets/settlement below are unchanged.
@@ -274,6 +350,9 @@ function parseCrexTopMatches(payload) {
       || (status === 'upcoming' && Number.isFinite(startMs)
         ? `Starts ${new Date(startMs).toISOString().slice(0, 16).replace('T', ' ')} UTC`
         : '');
+    // Score-card fields (B-9): CRR, target/equation, day number,
+    // innings label, over number — derived from live Crex data only.
+    const scoreFields = computeScoreFields({ format, startMs, parsedInns, latest });
     const parsed = {
       sourceId: key,
       id: `cbz-${key}`,
@@ -290,6 +369,7 @@ function parseCrexTopMatches(payload) {
       rawState: typeof raw.d === 'number' ? `d${raw.d}` : null,
       statusText,
       venue: (venue && venue.n) || null,
+      ...scoreFields,
       score: {
         team1: team1Inns,
         team2: team2Inns,
@@ -776,6 +856,14 @@ function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload,
       matchFormat: m.matchFormat,
       matchDesc: m.matchDesc,
       venue: m.venue,
+      // Score-card fields (B-9) — computed in parseCrexTopMatches from
+      // live Crex innings data; null when not derivable, never guessed.
+      crr: m.crr ?? null,
+      target: m.target ?? null,
+      needsRuns: m.needsRuns ?? null,
+      dayNumber: m.dayNumber ?? null,
+      inningsLabel: m.inningsLabel ?? null,
+      overNumber: m.overNumber ?? null,
       fancy: advanced.fancy,
       sourceUpdatedAt: nowIso(),
     });
@@ -980,6 +1068,11 @@ module.exports = {
   limitedOversWinProb,
   testWinProbs,
   oversToBalls,
+  computeScoreFields,
+  pktDateString,
+  pktTodayString,
+  isTodayPkt,
+  pktDayNumber,
   FEED_URL,
   TOP_MATCHES_URL,
   MAPPING_URL,

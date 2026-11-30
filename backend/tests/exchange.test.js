@@ -37,7 +37,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
       n1: 0, oi: '1', or: 0, q: 'S1',
       res: state === 'Complete' ? status : null,
       a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: state === 'Preview' ? Date.now() + 3600e3 : Date.now() - 3600e3, v: 'V1',
+      t: 'T20', ti: Date.now(), v: 'V1',
     },
   },
   mapping: {
@@ -251,9 +251,10 @@ test('void match refunds both sides of a matched pair in full', async () => {
   assert.equal(pair.status, 'refunded');
 });
 
-test('liquidity bots keep a two-sided book and never match each other', async () => {
+test('liquidity bots price from the scraped snapshot and never match each other', async () => {
   ingest(fakeRealPayload({ matchId: 990003, state: 'Preview', status: 'Match starts soon' }));
   const ev3 = 'cbz-990003';
+  await seedScraped(2.0, 2.0, 2.0, 2.0);
   const bots = db.prepare('SELECT * FROM users WHERE is_bot = 1').all();
   assert.equal(bots.length, 2);
   const r1 = refreshBotLiquidity(db, changeBalance);
@@ -262,6 +263,9 @@ test('liquidity bots keep a two-sided book and never match each other', async ()
   for (const sel of ['Real Alpha', 'Real Beta']) {
     assert.ok(book.data.book[sel].availableToBack.length >= 1, `${sel} has a back price`);
     assert.ok(book.data.book[sel].availableToLay.length >= 1, `${sel} has a lay price`);
+    // Bots price AT the scraped rates (B-3), never at model odds.
+    assert.equal(book.data.book[sel].availableToBack[0].odds, 2.0);
+    assert.equal(book.data.book[sel].availableToLay[0].odds, 2.0);
   }
   // The two bots' prices straddle the model odds, so without the
   // bot-vs-bot exclusion they would have filled each other instantly.
@@ -284,4 +288,41 @@ test('liquidity bots keep a two-sided book and never match each other', async ()
     const fresh = db.prepare('SELECT balance FROM users WHERE id = ?').get(bot.id);
     assert.ok(fresh.balance >= 0, 'bot balance never negative');
   }
+});
+
+test('bots post nothing without a fresh snapshot (no scraped rate = no show)', async () => {
+  ingest(fakeRealPayload({ matchId: 990005, state: 'Preview', status: 'Match starts soon' }));
+  db.prepare('DELETE FROM scraped_rates').run();
+  const r = refreshBotLiquidity(db, changeBalance);
+  assert.equal(r.posted, 0);
+});
+
+test('matching re-validates the resting price — a stale resting offer never fills', async () => {
+  ingest(fakeRealPayload({ matchId: 990004, state: 'Preview', status: 'Match starts soon' }));
+  const ev4 = 'cbz-990004';
+  // A backs Real Alpha @2.0 while the scraped price is 2.0 -> rests.
+  await seedScraped(2.0, 2.0, 2.0, 2.0);
+  const a = await call('POST', '/exchange/offer',
+    { eventId: ev4, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 500 }, tokens.a);
+  assert.equal(a.status, 201);
+  assert.equal(a.data.offer.status, 'open');
+  // The scraped price moves to 2.5. B lays at the new price: the lay is
+  // accepted (it matches the fresh scraped rate) but A's resting back
+  // is now stale, so NO pair forms — a bet must never execute at a
+  // price that no longer matches the live scraped rate (B-3).
+  await seedScraped(2.5, 2.5, 2.0, 2.0);
+  const b = await call('POST', '/exchange/offer',
+    { eventId: ev4, selection: 'Real Alpha', side: 'lay', odds: 2.5, stake: 500 }, tokens.b);
+  assert.equal(b.status, 201);
+  assert.equal(b.data.matchedPairs, 0);
+  const aOffers = (await call('GET', '/exchange/my-offers', null, tokens.a)).data;
+  assert.equal(aOffers.find((o) => o.id === a.data.offer.id).status, 'open');
+  // The price comes back to 2.0: C lays at 2.0 and fills A's back.
+  await seedScraped(2.0, 2.0, 2.0, 2.0);
+  const c = await call('POST', '/exchange/offer',
+    { eventId: ev4, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 500 }, tokens.c);
+  assert.equal(c.status, 201);
+  assert.equal(c.data.matchedPairs, 1);
+  const aOffers2 = (await call('GET', '/exchange/my-offers', null, tokens.a)).data;
+  assert.equal(aOffers2.find((o) => o.id === a.data.offer.id).status, 'matched');
 });

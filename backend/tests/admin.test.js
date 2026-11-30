@@ -36,7 +36,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
       n1: 0, oi: '1', or: 0, q: 'S1',
       res: state === 'Complete' ? status : null,
       a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: state === 'Preview' ? Date.now() + 3600e3 : Date.now() - 3600e3, v: 'V1',
+      t: 'T20', ti: Date.now(), v: 'V1',
     },
   },
   mapping: {
@@ -67,13 +67,47 @@ before(async () => {
 });
 after(() => server.close());
 
-const call = async (method, p, body, auth) => {
+const call = async (method, p, body, auth, key) => {
   const res = await fetch(base + p, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(auth ? { Authorization: auth } : {}),
+      ...(key ? { 'X-Scraper-Key': key } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: res.status, data: await res.json().catch(() => ({})) };
+};
+// POST /bets is deleted (rebuild B-1): tests that need a bets-table row
+// insert it directly (the row + the stake debit), which is what the old
+// route did before returning. HTTP placement is tested through the
+// exchange (POST /exchange/offer), which needs a fresh scraped snapshot.
+const insertBet = (userId, eventId, market, selection, odds, stake) => {
+  const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
+  const potentialReturn = Math.round(stake * odds * 100) / 100;
+  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(betId, userId, eventId, market, selection, odds, stake, potentialReturn, 'open', new Date().toISOString());
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  changeBalance(user, -stake, 'bet_stake', `Bet ${betId} on ${eventId} (${selection})`);
+  return betId;
+};
+const seedScraped = async () => {
+  const r = await call('POST', '/api/scraped-rates', {
+    source: 'wbhbhks5x3.xyz',
+    matchKey: 'real-alpha-vs-real-beta',
+    home: 'Real Alpha',
+    away: 'Real Beta',
+    matchOdds: {
+      matched: null, matchedValue: null,
+      selections: [
+        { team: 'Real Alpha', back: { price: 2.0, amount: null }, lay: { price: 2.0, amount: null }, suspended: false },
+        { team: 'Real Beta', back: { price: 2.0, amount: null }, lay: { price: 2.0, amount: null }, suspended: false },
+      ],
+    },
+  }, null, 'sahara-demo-scraper-key');
+  assert.equal(r.status, 200, `seed scraped: ${JSON.stringify(r.data)}`);
 };
 const wallet = async () => (await call('GET', '/wallet', null, token)).data.balance;
 const openEvent = async (matchId) => {
@@ -81,8 +115,13 @@ const openEvent = async (matchId) => {
   const events = (await call('GET', '/sports/events')).data;
   return events.find((e) => e.id === `cbz-${matchId}`);
 };
-const placeBet = async (ev, stake) => call('POST', '/bets',
-  { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake }, token);
+const placeBet = async (ev, stake) => insertBet(learnerId, ev.id,
+  ev.markets[0].name, ev.markets[0].selections[0].name,
+  ev.markets[0].selections[0].odds, stake);
+// HTTP placement on the exchange (the only betting path left): a back
+// offer at the scraped price (2.0, see seedScraped above).
+const placeOffer = async (ev, stake) => call('POST', '/exchange/offer',
+  { eventId: ev.id, selection: ev.markets[0].selections[0].name, side: 'back', odds: 2.0, stake }, token);
 
 test('public /api/settings returns defaults; admin can set + validate settings', async () => {
   const pub = await call('GET', '/api/settings');
@@ -151,62 +190,57 @@ test('user detail + limits (incl. admin/bot refusal and validation)', async () =
   assert.equal((await call('PATCH', '/admin/users/user-bot-1/limits', { vip: true }, adminToken)).status, 403);
 });
 
-test('per-user max_stake is enforced on POST /bets', async () => {
+test('per-user max_stake is enforced on exchange offers', async () => {
   const ev = await openEvent(990001);
+  await seedScraped();
   await call('PATCH', `/admin/users/${learnerId}/limits`, { maxStake: 100 }, adminToken);
-  const over = await placeBet(ev, 200);
+  const over = await placeOffer(ev, 200);
   assert.equal(over.status, 400);
   assert.match(over.data.error, /per-account limit/i);
-  const ok = await placeBet(ev, 100);
+  const ok = await placeOffer(ev, 100);
   assert.equal(ok.status, 201);
-  // Clean up: void the bet so it does not pollute later tests, then clear the limit.
-  const voided = await call('POST', `/admin/bets/${ok.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
-  assert.equal(voided.status, 200);
+  // Clean up: cancel the offer so it does not pollute later tests, then clear the limit.
+  const cancelled = await call('POST', `/exchange/cancel/${ok.data.offer.id}`, {}, token);
+  assert.equal(cancelled.status, 200);
   await call('PATCH', `/admin/users/${learnerId}/limits`, { maxStake: null }, adminToken);
 });
 
 test('bet void refunds the stake; only open bets can be voided; reason required', async () => {
   const ev = await openEvent(990002);
   const before = await wallet();
-  const bet = await placeBet(ev, 300);
-  assert.equal(bet.status, 201);
+  const betId = await placeBet(ev, 300);
   assert.equal(await wallet(), before - 300);
-  assert.equal((await call('POST', `/admin/bets/${bet.data.bet.id}/void`, {}, adminToken)).status, 400);
-  const voided = await call('POST', `/admin/bets/${bet.data.bet.id}/void`, { reason: 'odds error (test)' }, adminToken);
+  assert.equal((await call('POST', `/admin/bets/${betId}/void`, {}, adminToken)).status, 400);
+  const voided = await call('POST', `/admin/bets/${betId}/void`, { reason: 'odds error (test)' }, adminToken);
   assert.equal(voided.status, 200);
   assert.equal(voided.data.bet.status, 'void');
   assert.equal(voided.data.refunded, 300);
   assert.equal(await wallet(), before);
   // Second void is refused (no longer open).
-  assert.equal((await call('POST', `/admin/bets/${bet.data.bet.id}/void`, { reason: 'again' }, adminToken)).status, 400);
+  assert.equal((await call('POST', `/admin/bets/${betId}/void`, { reason: 'again' }, adminToken)).status, 400);
   assert.equal((await call('POST', '/admin/bets/bet-nope/void', { reason: 'x' }, adminToken)).status, 404);
 });
 
-test('market suspend blocks bets; resume re-opens the market', async () => {
+test('market suspend blocks offers; resume re-opens the market', async () => {
   const ev = await openEvent(990003);
+  await seedScraped();
   const suspended = await call('POST', `/admin/events/${ev.id}/markets/Match%20Winner/suspend`, {}, adminToken);
   assert.equal(suspended.status, 200);
   assert.equal(suspended.data.status, 'suspended');
   assert.equal(suspended.data.market, 'Match Winner');
-  const refused = await placeBet(ev, 100);
+  const refused = await placeOffer(ev, 100);
   assert.equal(refused.status, 400);
   assert.match(refused.data.error, /not available/i);
-  // Suspended Match Winner also blocks exchange offers.
-  const offer = await call('POST', '/exchange/offer',
-    { eventId: ev.id, selection: ev.markets[0].selections[0].name, side: 'back', odds: 2.0, stake: 100 }, token);
-  assert.equal(offer.status, 400);
   const resumed = await call('POST', `/admin/events/${ev.id}/markets/Match%20Winner/resume`, {}, adminToken);
   assert.equal(resumed.status, 200);
   assert.equal(resumed.data.status, 'open');
-  const ok = await placeBet(ev, 100);
+  const ok = await placeOffer(ev, 100);
   assert.equal(ok.status, 201);
   // Unknown market / event are 404s.
   assert.equal((await call('POST', `/admin/events/${ev.id}/markets/Nope/suspend`, {}, adminToken)).status, 404);
   assert.equal((await call('POST', '/admin/events/cbz-000000/markets/Match%20Winner/suspend', {}, adminToken)).status, 404);
-  // Leave the placed bet open for the exposure test below; settle this
-  // event at the end of the file's settle test instead — void it here to
-  // keep balances predictable.
-  await call('POST', `/admin/bets/${ok.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
+  // Cancel the placed offer to keep balances predictable.
+  await call('POST', `/exchange/cancel/${ok.data.offer.id}`, {}, token);
 });
 
 test('admin events list + event settle (winner) settles bets', async () => {
@@ -219,15 +253,14 @@ test('admin events list + event settle (winner) settles bets', async () => {
   assert.equal(row.markets[0].selections, 2);
   const before = await wallet();
   const sel = ev.markets[0].selections[0];
-  const bet = await placeBet(ev, 200);
-  assert.equal(bet.status, 201);
+  const betId = await placeBet(ev, 200);
   const settled = await call('POST', `/admin/events/${ev.id}/settle`,
     { winner: sel.name, homeScore: 180, awayScore: 150 }, adminToken);
   assert.equal(settled.status, 200);
   assert.equal(settled.data.winner, sel.name);
   assert.ok(settled.data.settledBets >= 1);
   const bets = await call('GET', '/bets', null, token);
-  assert.equal(bets.data.find((b) => b.id === bet.data.bet.id).status, 'won');
+  assert.equal(bets.data.find((b) => b.id === betId).status, 'won');
   assert.equal(await wallet(), before - 200 + Math.round(200 * sel.odds));
   // Settling again is refused.
   assert.equal((await call('POST', `/admin/events/${ev.id}/settle`, { winner: sel.name }, adminToken)).status, 400);
@@ -236,20 +269,18 @@ test('admin events list + event settle (winner) settles bets', async () => {
 test('event settle (void) refunds open bets', async () => {
   const ev = await openEvent(990005);
   const before = await wallet();
-  const bet = await placeBet(ev, 150);
-  assert.equal(bet.status, 201);
+  const betId = await placeBet(ev, 150);
   const settled = await call('POST', `/admin/events/${ev.id}/settle`, { void: true, reason: 'rain (test)' }, adminToken);
   assert.equal(settled.status, 200);
   assert.ok(settled.data.settledBets >= 1);
   assert.equal(await wallet(), before);
   const bets = await call('GET', '/bets', null, token);
-  assert.equal(bets.data.find((b) => b.id === bet.data.bet.id).status, 'refunded');
+  assert.equal(bets.data.find((b) => b.id === betId).status, 'refunded');
 });
 
 test('exposure shape', async () => {
   const ev = await openEvent(990006);
-  const bet = await placeBet(ev, 250);
-  assert.equal(bet.status, 201);
+  const betId = await placeBet(ev, 250);
   const r = await call('GET', '/admin/exposure', null, adminToken);
   assert.equal(r.status, 200);
   assert.ok(typeof r.data.totalExposure === 'number');
@@ -261,7 +292,7 @@ test('exposure shape', async () => {
   assert.ok(Array.isArray(r.data.topBackers));
   const backer = r.data.topBackers.find((b) => b.email === 'adminlearner@example.com');
   assert.ok(backer && backer.openStake >= 250);
-  await call('POST', `/admin/bets/${bet.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
+  await call('POST', `/admin/bets/${betId}/void`, { reason: 'test cleanup' }, adminToken);
 });
 
 // The top-up request flow is REMOVED (2026-12-01): users can no longer
@@ -330,21 +361,22 @@ test('audit log records admin actions', async () => {
   assert.ok(clamped.data.length <= 500);
 });
 
-test('maintenance mode blocks POST /bets (503) and min_stake is enforced', async () => {
+test('maintenance mode blocks exchange offers (503) and min_stake is enforced', async () => {
   const ev = await openEvent(990007);
+  await seedScraped();
   await call('POST', '/admin/settings', { key: 'maintenance_mode', value: 1 }, adminToken);
   assert.equal((await call('GET', '/api/settings')).data.maintenanceMode, true);
-  const blocked = await placeBet(ev, 100);
+  const blocked = await placeOffer(ev, 100);
   assert.equal(blocked.status, 503);
   assert.match(blocked.data.error, /maintenance/i);
   await call('POST', '/admin/settings', { key: 'maintenance_mode', value: 0 }, adminToken);
-  // Min-stake enforcement on the bookmaker flow.
+  // Min-stake enforcement on the exchange flow.
   await call('POST', '/admin/settings', { key: 'min_stake', value: 500 }, adminToken);
-  const small = await placeBet(ev, 100);
+  const small = await placeOffer(ev, 100);
   assert.equal(small.status, 400);
   assert.match(small.data.error, /at least 500/i);
   await call('POST', '/admin/settings', { key: 'min_stake', value: 10 }, adminToken);
-  const ok = await placeBet(ev, 100);
+  const ok = await placeOffer(ev, 100);
   assert.equal(ok.status, 201);
-  await call('POST', `/admin/bets/${ok.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
+  await call('POST', `/exchange/cancel/${ok.data.offer.id}`, {}, token);
 });

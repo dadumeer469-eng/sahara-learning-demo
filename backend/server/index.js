@@ -14,10 +14,10 @@ const http = require('node:http');
 const crypto = require('node:crypto');
 const { db } = require('./db');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
-const { CASINO_GAMES, PROMOTIONS, CATEGORIES, RANKING } = require('./seed');
+const { PROMOTIONS, CATEGORIES, RANKING } = require('./seed');
 const { settleEvent, settleEventVoid, settleLineBets } = require('./settle');
 const agents = require('./agents');
-const { createRealDataPoller } = require('./realdata');
+const { createRealDataPoller, isTodayPkt } = require('./realdata');
 const exchange = require('./exchange');
 const { attachLivePush } = require('./livePush');
 
@@ -160,20 +160,6 @@ function logAdmin(admin, action, detail) {
   } catch { /* audit logging must never break the action */ }
 }
 
-// Stake/maintenance enforcement for POST /bets (the exchange enforces
-// the same rules inside server/exchange.js). Returns an {status, error}
-// to send, or null when the stake is allowed.
-function stakeLimitError(user, stakeInt) {
-  const s = getSettings();
-  if (s.maintenanceMode) return { status: 503, error: 'Site is in maintenance mode (demo)' };
-  if (stakeInt < s.minStake) return { status: 400, error: `stake must be at least ${s.minStake} virtual credits` };
-  if (stakeInt > s.maxStake) return { status: 400, error: `stake must be at most ${s.maxStake} virtual credits` };
-  if (user.max_stake != null && stakeInt > user.max_stake) {
-    return { status: 400, error: `stake exceeds your per-account limit of ${user.max_stake} virtual credits` };
-  }
-  return null;
-}
-
 const adminUserRow = (u) => ({
   id: u.id, email: u.email, username: u.username,
   balance: u.balance, role: u.role || 'user', blocked: Boolean(u.blocked),
@@ -210,12 +196,19 @@ const eventRow = (r) => {
       row.matchFormat = st.matchFormat;
       row.matchDesc = st.matchDesc;
       row.venue = st.venue;
-    } else {
-      // Simulated live-cricket matches carry a live score snapshot (live.js).
-      row.live = r.status === 'live';
-      row.simulated = true;
-      row.score = st;
+      // Crex score-card fields (B-9) — computed server-side from live
+      // Crex innings data; null when not derivable, never guessed.
+      row.crr = st.crr ?? null;
+      row.target = st.target ?? null;
+      row.needsRuns = st.needsRuns ?? null;
+      row.dayNumber = st.dayNumber ?? null;
+      row.inningsLabel = st.inningsLabel ?? null;
+      row.overNumber = st.overNumber ?? null;
     }
+    // NOTE: the old "simulated" branch was removed (2026-12-01,
+    // rebuild B-9). Simulated matches were removed on the owner's order
+    // 2026-11-30; a live_state without real:true now renders no score
+    // rather than a simulated one.
   }
   return row;
 };
@@ -234,8 +227,8 @@ const eventRow = (r) => {
 const realdata = createRealDataPoller({
   db, changeBalance, settleEvent, settleEventVoid, settleLineBets,
   // After every successful feed ingest, the exchange's two disclosed
-  // liquidity bots re-post their standing offers around the fresh model
-  // odds (server/exchange.js). Demo liquidity only — play credits.
+  // liquidity bots re-post their standing offers around the fresh
+  // SCRAPED rates (server/exchange.js). Demo liquidity only — play credits.
   onPoll: () => exchange.refreshBotLiquidity(db, changeBalance),
 });
 const betRow = (r) => ({
@@ -1749,8 +1742,26 @@ route('GET', '/sports/events', (req, res) => {
   // REAL matches only (ids "cbz-*", from the Crex feed). Simulated and
   // hand-seeded fake fixtures were removed on Meer's order (2026-11-30)
   // and are filtered out here even if stale rows linger in the DB.
+  //
+  // LISTING GATE — one-day rule (rebuild B-6, owner 2026-12-01): only
+  // matches whose Crex startTime falls on TODAY's Asia/Karachi calendar
+  // date are listed. Each row also carries two flags so the frontend
+  // can apply the rest of the gate:
+  //   hasFreshScraped — a scraped snapshot exists and is <= 60s old
+  //   hasFancy        — that snapshot carries >= 1 fancy row
   const rows = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
-  return send(res, 200, rows.map(eventRow));
+  const out = [];
+  for (const r of rows) {
+    if (!isTodayPkt(r.start_time)) continue;
+    const row = eventRow(r);
+    const snap = exchange.scrapedSnapshotForEvent(db, r.home, r.away);
+    const fresh = exchange.isFreshSnapshot(snap);
+    row.hasFreshScraped = fresh;
+    row.hasFancy = fresh && snap.data && Array.isArray(snap.data.fancy)
+      ? snap.data.fancy.length >= 1 : false;
+    out.push(row);
+  }
+  return send(res, 200, out);
 });
 
 route('GET', '/sports/events/:eventId', (req, res, params) => {
@@ -1762,57 +1773,16 @@ route('GET', '/sports/events/:eventId', (req, res, params) => {
   return send(res, 200, eventRow(row));
 });
 
-route('POST', '/bets', async (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
-  const b = await readBody(req);
-  const { eventId, market = '1X2', selection, stake } = b;
-  const stakeInt = Math.floor(Number(stake));
-  // Maintenance blocks new bets before anything else.
-  if (getSetting('maintenance_mode') === 1) {
-    return send(res, 503, { error: 'Site is in maintenance mode (demo)' });
-  }
-  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId || '');
-  if (!ev) return send(res, 404, { error: 'event not found' });
-  // REAL matches only — simulated/seeded fake events were removed on
-  // Meer's order (2026-11-30) and can no longer take bets.
-  if (!ev.id.startsWith('cbz-')) {
-    return send(res, 400, { error: 'only real matches are open for betting (demo)' });
-  }
-  // Bets are accepted on upcoming events AND on live (in-play) real
-  // matches. Odds are locked at placement time.
-  if (ev.status === 'finished') return send(res, 400, { error: 'event already finished (demo)' });
-  if (ev.status !== 'upcoming' && ev.status !== 'live') {
-    return send(res, 400, { error: 'event is not open for betting (demo)' });
-  }
-  const markets = JSON.parse(ev.markets);
-  // Match the named market among markets with status EXACTLY 'open' —
-  // a suspended market takes no bets. No silent fallback to a different
-  // market when a name was given; the unnamed fallback (markets[0])
-  // must itself be open.
-  const mkt = markets.find((m) => m.name === market && m.status === 'open')
-    || (b.market ? null : (markets[0] && markets[0].status === 'open' ? markets[0] : null));
-  if (!mkt) return send(res, 400, { error: 'market not available for this event' });
-  const sel = mkt.selections.find((s) => s.name === selection);
-  if (!sel) return send(res, 400, { error: 'selection not available for this event' });
-  if (!stakeInt || stakeInt <= 0) return send(res, 400, { error: 'stake must be a positive number of play credits' });
-  const limitErr = stakeLimitError(user, stakeInt);
-  if (limitErr) return send(res, limitErr.status, { error: limitErr.error });
-  if (stakeInt > user.balance) return send(res, 400, { error: 'Insufficient virtual balance — ask the admin for credits (demo)' });
-  const potentialReturn = Math.round(stakeInt * sel.odds * 100) / 100;
-  if (user.max_win != null && potentialReturn > user.max_win) {
-    return send(res, 400, { error: `potential win exceeds your per-account max win of ${user.max_win} virtual credits` });
-  }
-  const bet = {
-    id: id('bet'), user_id: user.id, event_id: ev.id, market: mkt.name, selection: sel.name,
-    odds: sel.odds, stake: stakeInt, potential_return: potentialReturn,
-    status: 'open', created_at: nowIso(), settled_at: null,
-  };
-  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(bet.id, bet.user_id, bet.event_id, bet.market, bet.selection, bet.odds, bet.stake, bet.potential_return, bet.status, bet.created_at);
-  const balance = changeBalance(user, -stakeInt, 'bet_stake', `Bet ${bet.id} on ${ev.home} vs ${ev.away} (${sel.name})`);
-  return send(res, 201, { bet: betRow(bet), balance, currency: 'DEMO', virtual: true });
-});
+// ---- POST /bets is DELETED (rebuild B-1, 2026-12-01) ------------------
+// The bookmaker bet path placed bets at MODEL odds with NO scraped-rate
+// validation — the single largest bet-security hole (the "no bet when
+// the source is down" rule was enforced on only one of two betting
+// doors). Betting is exchange-only now: POST /exchange/offer
+// (Match Winner + Fancy), fail-closed against the fresh scraped rate.
+// The frontend's placeBet() had no live caller (verified by grep), so
+// nothing breaks. GET /bets below stays: read-only bet history, which
+// the positions endpoint (B-8) and the admin panel still need. Bets
+// placed before the deletion keep settling through the normal paths.
 
 route('GET', '/bets', (req, res) => {
   const user = requireUser(req, res); if (!user) return;
@@ -1824,56 +1794,31 @@ route('GET', '/bets', (req, res) => {
 // Owner's rule (2026-11-30): a user offer may be placed ONLY at a price
 // that MATCHES the live scraped rate from the reference site
 // (wbhbhks5x3.xyz), and ONLY while a FRESH scraped snapshot exists for
-// that match. Scraper down, snapshot stale, selection suspended, or
-// price moved -> the offer is rejected (409). The exchange NEVER falls
-// back to model odds for bet acceptance.
+// that match. Scraper down, snapshot stale, selection suspended or
+// ball-running, or price moved -> the offer is rejected (409). The
+// exchange NEVER falls back to model odds for bet acceptance.
 //
 // This lives at the HTTP ROUTE layer on purpose: the two internal
 // liquidity bots call exchange.createOffer directly (refreshBotLiquidity)
-// and must keep posting when no scraped data exists (the owner's PC
-// scraper is not running yet — blocking bots would empty the book).
-// createOffer itself is unchanged and performs no scraped-rate check.
+// and price from the fresh scraped snapshot themselves (B-3) — they
+// post nothing when no fresh snapshot exists. createOffer itself
+// performs no scraped-rate check; the shared read helpers live in
+// server/exchange.js so the route layer and runMatching apply exactly
+// the same freshness / tolerance / suspension rules.
 //
-// Freshness: ageSec <= 60 (seconds since received_at) — the same value
-// as the frontend display rule SCRAPED_FRESH_MAX_AGE_SEC in
-// src/scraped.ts. The scraper pushes on change (<= every 2s), so a
-// healthy snapshot is a few seconds old; anything older means the feed
-// is dead and betting on that match must pause.
+// Freshness: ageSec <= 60 — the same value as the frontend display rule
+// SCRAPED_FRESH_MAX_AGE_SEC in src/scraped.ts. The scraper pushes on
+// change (<= every 2s), so a healthy snapshot is a few seconds old;
+// anything older means the feed is dead and betting on that match must
+// pause.
 //
 // Price tolerance: |requested - scraped| <= max(0.02, 1% of scraped).
 // The scraper refreshes every ~1s, so one odds tick can move between
 // the user tapping a price and the POST landing. 0.02 covers the minimum
 // tick on low prices (e.g. 1.35 -> 1.36 is 0.01) and 1% covers one tick
-// on higher prices (e.g. 3.75 -> 3.79). Anything larger is a real move
-// and the user must re-tap the new price.
-const SCRAPED_FRESH_MAX_AGE_SEC = 60;
-const scrapedPriceTolerance = (scraped) => Math.max(0.02, 0.01 * scraped);
-
-// Port of the frontend's matching logic (src/scraped.ts:
-// normaliseTeamName / matchKeyFor / findSnapshotForEvent) — same
-// normalisation, same two match rules (matchKey slug, or team names in
-// either order), so backend and frontend agree on which snapshot
-// belongs to an event.
-const normaliseTeamName = (name) => String(name || '')
-  .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
-const slugTeam = (name) => normaliseTeamName(name).replace(/ /g, '-');
-const matchKeyFor = (home, away) => `${slugTeam(home)}-vs-${slugTeam(away)}`;
-
-function findScrapedRowForEvent(home, away) {
-  const rows = db.prepare('SELECT * FROM scraped_rates').all();
-  const h = normaliseTeamName(home);
-  const a = normaliseTeamName(away);
-  const key = matchKeyFor(home, away);
-  for (const row of rows) {
-    if (row.match_key === key) return row;
-    const sh = normaliseTeamName(row.home);
-    const sa = normaliseTeamName(row.away);
-    if (!sh || !sa) continue;
-    if ((sh === h && sa === a) || (sh === a && sa === h)) return row;
-  }
-  return null;
-}
-
+// on higher prices (e.g. 3.75 -> 3.79). Fancy prices are runs lines, so
+// the same formula covers one line tick (156 -> 157). Anything larger
+// is a real move and the user must re-tap the new price.
 const rateUnavailable = () => new exchange.HttpError(409,
   'Live rates unavailable — betting paused for this match', 'RATE_UNAVAILABLE');
 const rateMismatch = () => new exchange.HttpError(409,
@@ -1883,33 +1828,43 @@ const rateMismatch = () => new exchange.HttpError(409,
 // requested price matches the fresh scraped Match Odds price for this
 // selection: back offers compare against the scraped BACK price, lay
 // offers against the scraped LAY price. A missing/stale snapshot, a
-// missing or suspended selection, or a null price all reject as
-// unavailable — never as a match.
+// missing, suspended or ball-running selection, or a null price all
+// reject as unavailable — never as a match. (B-4: ballRunning is
+// treated exactly like suspended.)
 function validateOfferAgainstScraped(ev, selection, side, odds) {
-  const row = findScrapedRowForEvent(ev.home, ev.away);
-  if (!row) throw rateUnavailable();
-  const ageSec = (Date.now() - new Date(row.received_at).getTime()) / 1000;
-  if (!Number.isFinite(ageSec) || ageSec < 0 || ageSec > SCRAPED_FRESH_MAX_AGE_SEC) {
-    throw rateUnavailable();
-  }
-  let data;
-  try { data = JSON.parse(row.snapshot); } catch { throw rateUnavailable(); }
-  const sels = data && data.matchOdds && Array.isArray(data.matchOdds.selections)
-    ? data.matchOdds.selections : null;
-  if (!sels) throw rateUnavailable();
-  const sel = sels.find((s) => s && typeof s.team === 'string'
-    && normaliseTeamName(s.team) === normaliseTeamName(selection));
-  if (!sel || sel.suspended) throw rateUnavailable();
-  const ref = side === 'back' ? (sel.back && sel.back.price) : (sel.lay && sel.lay.price);
-  if (typeof ref !== 'number' || !Number.isFinite(ref)) throw rateUnavailable();
-  if (Math.abs(odds - ref) > scrapedPriceTolerance(ref)) throw rateMismatch();
+  const ref = exchange.scrapedMatchOddsPrice(db, ev, selection, side);
+  if (ref === null) throw rateUnavailable();
+  if (Math.abs(odds - ref) > exchange.scrapedPriceTolerance(ref)) throw rateMismatch();
 }
 
-// ---- betting exchange (back/lay, Match Winner market only — ----------
+// Fancy offers (B-5): the requested price must match the fresh scraped
+// No/Yes price of the named fancy row — 'no' against row.no.price,
+// 'yes' against row.yes.price. A missing/stale snapshot, a missing row,
+// a null price, or a ball-running row reject as unavailable; a price
+// outside one tick rejects as a mismatch; a SETTLED row (result !==
+// null) rejects with its own code — the market is over.
+function validateFancyOfferAgainstScraped(ev, selection, side, odds) {
+  const found = exchange.scrapedFancyRow(db, ev, selection, side);
+  if (!found) throw rateUnavailable();
+  if (found.settled) {
+    throw new exchange.HttpError(409,
+      'This fancy market is settled — betting is closed', 'FANCY_SETTLED');
+  }
+  if (found.ballRunning) throw rateUnavailable();
+  if (found.price === null) throw rateUnavailable();
+  if (Math.abs(odds - found.price) > exchange.scrapedPriceTolerance(found.price)) {
+    throw rateMismatch();
+  }
+}
+
+// ---- betting exchange (back/lay, Match Winner + Fancy markets — ------
 // server/exchange.js). Users offer prices to each other; escrow is
-// locked at placement (back: stake, lay: liability) and matched pairs
-// settle from the same event result as the bookmaker bets above. Two
-// disclosed internal bots keep the book liquid (is_bot accounts).
+// locked at placement (back: stake, lay: liability, fancy: stake 1:1)
+// and matched pairs settle from the same event result as the bookmaker
+// bets above (Match Winner) or from the scraped fancy row's result
+// (Fancy, settled on snapshot ingest). Two disclosed internal bots keep
+// the book liquid (is_bot accounts) — priced from the fresh scraped
+// snapshot only (B-3).
 route('POST', '/exchange/offer', async (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   const b = await readBody(req);
@@ -1917,7 +1872,12 @@ route('POST', '/exchange/offer', async (req, res) => {
     // Input checks first (same 400s/404 as before — exchange.js).
     const v = exchange.validateOfferInput(db, user, b);
     // Then the fail-closed scraped-rate check (409s) — route layer only.
-    validateOfferAgainstScraped(v.ev, v.selection, v.side, v.odds);
+    // Fancy offers validate against the scraped fancy row (B-5).
+    if (v.market === 'Fancy') {
+      validateFancyOfferAgainstScraped(v.ev, v.selection, v.side, v.odds);
+    } else {
+      validateOfferAgainstScraped(v.ev, v.selection, v.side, v.odds);
+    }
     const { offer, pairs } = exchange.createOffer(db, changeBalance, user, b);
     const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
     return send(res, 201, {
@@ -1930,6 +1890,17 @@ route('POST', '/exchange/offer', async (req, res) => {
     }
     throw err;
   }
+});
+
+// Per-selection profit/loss for the logged-in user (B-8): what the user
+// stands to win/lose if each selection wins, computed server-side from
+// open bookmaker bets + matched exchange pairs (at PAIR odds) +
+// unmatched escrow reported separately. Optional ?eventId= filters to
+// one event (the Market page). Never includes another user's data.
+route('GET', '/exchange/positions', (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const eventId = queryParams(req).get('eventId') || undefined;
+  return send(res, 200, exchange.positionsForUser(db, user.id, eventId));
 });
 
 route('GET', '/exchange/book/:eventId', (req, res, params) => {
@@ -2016,78 +1987,34 @@ const pruneScraped = () => {
   db.prepare('DELETE FROM scraped_rates WHERE updated_at < ?').run(cutoff);
 };
 
-// ---- multi-sport live feed (GET /sports/live-all) ----------------------
-// The scraper does not send a sport field yet (a later scraper update
-// will); until then the sport is inferred from the stored snapshot only —
-// nothing is invented, only what the scraper stored is served.
-// Heuristic, in order (documented so the frontend can rely on it):
-//  1. data.sport, when present and one of cricket|football|tennis|other,
-//     is trusted as-is.
-//  2. Tennis: player names are stored "Surname, Firstname" ("Rencheli, A").
-//     A comma in BOTH names is a strong signal; one comma plus a
-//     tennis-like league/title (ATP/WTA/Challenger/ITF/Open/tennis) is
-//     enough.
-//  3. Football: league/title matches a known football competition
-//     (Serie A/B, Premier League, La Liga, Bundesliga, Ligue 1, Champions
-//     League, Europa League, FA Cup) or either side is a known football
-//     club (short list below — e.g. AC Milan makes Cagliari vs AC Milan
-//     football).
-//  4. Cricket: league/title mentions a cricket format/competition
-//     (Test/ODI/T20/IPL/BBL/PSL/Hundred/Shield/Championship/Trophy/Cup)
-//     or either side is a known cricket team (national sides + common
-//     domestic/franchise sides).
-//  5. Anything ambiguous defaults to 'other' rather than guessing wrong
-//     (e.g. a "Cup" league with no recognisable team is not forced into
-//     cricket). The two known live cases are covered explicitly by the
-//     lists above: New Zealand vs India -> cricket, Cagliari vs AC Milan
-//     -> football.
-const SPORTS = ['cricket', 'football', 'tennis', 'other'];
-const FOOTBALL_CLUBS = [
-  'ac milan', 'inter', 'juventus', 'napoli', 'roma', 'lazio', 'atalanta',
-  'cagliari', 'real madrid', 'barcelona', 'atletico madrid', 'sevilla',
-  'valencia', 'manchester united', 'manchester city', 'liverpool',
-  'arsenal', 'chelsea', 'tottenham', 'bayern munich',
-  'borussia dortmund', 'paris saint-germain', 'psg', 'ajax', 'porto',
-  'benfica', 'celtic', 'rangers',
-];
-const CRICKET_TEAMS = [
-  'new zealand', 'india', 'australia', 'england', 'pakistan',
-  'south africa', 'bangladesh', 'sri lanka', 'west indies', 'zimbabwe',
-  'ireland', 'afghanistan', 'netherlands', 'scotland', 'nepal', 'usa',
-  'mumbai indians', 'chennai super kings', 'royal challengers bengaluru',
-  'kolkata knight riders', 'delhi capitals', 'punjab kings',
-  'rajasthan royals', 'sunrisers hyderabad', 'lucknow super giants',
-  'gujarat titans', 'abu dhabi knight riders', 'mi emirates',
-  'desert vipers', 'sharjah warriors', 'dubai capitals',
-  'gulf giants', 'lahore qalandars', 'karachi kings',
-  'islamabad united', 'peshawar zalmi', 'quetta gladiators',
-  'multan sultans',
-];
-const hasCommaName = (name) => typeof name === 'string' && name.includes(',');
-const nameMatches = (name, list) => {
-  const n = String(name || '').trim().toLowerCase();
-  return list.some((t) => n === t || n.includes(t) || t.includes(n) && n.length > 3);
-};
-const inferSport = (snapshot) => {
-  const d = snapshot || {};
-  if (SPORTS.includes(d.sport)) return d.sport;
-  const home = String(d.home || '');
-  const away = String(d.away || '');
-  const league = String(d.league || '');
-  const title = String(d.title || '');
-  const leagueTitle = `${league} ${title}`;
-  // Tennis: "Surname, Firstname" player names.
-  const commas = (hasCommaName(home) ? 1 : 0) + (hasCommaName(away) ? 1 : 0);
-  if (commas >= 2) return 'tennis';
-  if (commas === 1 && /atp|wta|challenger|\bitf\b|tennis|grand slam|\bopen\b/i.test(leagueTitle)) return 'tennis';
-  // Football: known competition or known club.
-  if (/serie\s*[ab]?|premier league|la liga|bundesliga|ligue\s*1|champions league|europa|fa cup|copa del rey|eredivisie|primeira liga/i.test(leagueTitle)) return 'football';
-  if (nameMatches(home, FOOTBALL_CLUBS) || nameMatches(away, FOOTBALL_CLUBS)) return 'football';
-  // Cricket: known format/competition or known team.
-  if (/trophy|\bcup\b|\btest\b|\bodi\b|t20|ipl|\bbbl\b|\bpsl\b|hundred|shield|championship|super smash|big bash/i.test(leagueTitle)) return 'cricket';
-  if (nameMatches(home, CRICKET_TEAMS) || nameMatches(away, CRICKET_TEAMS)) return 'cricket';
-  return 'other';
-};
+// ---- cricket-only live feed (GET /sports/live-all) -------------------
+// Cricket ONLY (rebuild B-10): the multi-sport inference (inferSport,
+// FOOTBALL_CLUBS, CRICKET_TEAMS) was deleted. A row is listed only when
+// ALL of these hold (B-6/B-7, checked at READ time — ingest is unchanged):
+//   * the snapshot's own data.sport is 'cricket' (a missing/ambiguous
+//     sport is dropped, never guessed);
+//   * the snapshot is FRESH (ageSec <= 60 — a stale feed is not live);
+//   * the match is a TODAY (Asia/Karachi date) Crex match whose status
+//     is 'live' — scraped-only rows get no free LIVE badge.
+// Rows are sorted freshest first. No auth (public read, same as
+// GET /api/scraped-rates). Only serves what the scraper stored — no
+// invented odds, scores or matches.
+function liveEventForScrapedRow(row) {
+  const h = exchange.normaliseTeamName(row.home);
+  const a = exchange.normaliseTeamName(row.away);
+  if (!h || !a) return null;
+  const events = db.prepare(
+    "SELECT * FROM events WHERE id LIKE 'cbz-%' AND status = 'live'",
+  ).all();
+  for (const ev of events) {
+    const eh = exchange.normaliseTeamName(ev.home);
+    const ea = exchange.normaliseTeamName(ev.away);
+    if ((eh === h && ea === a) || (eh === a && ea === h)) {
+      return isTodayPkt(ev.start_time) ? ev : null;
+    }
+  }
+  return null;
+}
 
 const liveAllRow = (r) => {
   const base = scrapedRow(r);
@@ -2097,7 +2024,7 @@ const liveAllRow = (r) => {
     home: base.home,
     away: base.away,
     title: typeof data.title === 'string' && data.title ? data.title : null,
-    sport: inferSport(data),
+    sport: 'cricket',
     league: typeof data.league === 'string' && data.league ? data.league : null,
     venue: typeof data.venue === 'string' && data.venue ? data.venue : null,
     receivedAt: base.receivedAt,
@@ -2106,7 +2033,6 @@ const liveAllRow = (r) => {
     data,
   };
 };
-const SPORT_ORDER = { cricket: 0, football: 1, tennis: 2, other: 3 };
 
 route('POST', '/api/scraped-rates', async (req, res) => {
   if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
@@ -2133,6 +2059,14 @@ route('POST', '/api/scraped-rates', async (req, res) => {
               ON CONFLICT(match_key) DO UPDATE SET home=excluded.home, away=excluded.away,
                 snapshot=excluded.snapshot, received_at=excluded.received_at, updated_at=excluded.updated_at`)
     .run(matchKey, b.home.trim(), b.away.trim(), snapshot, now, now);
+  // Fancy settle sweep (B-5): a fresh snapshot that marks a fancy row
+  // settled (result !== null) closes the open fancy bets on that row.
+  // Never throws — a sweep failure must not break snapshot ingest.
+  try {
+    exchange.settleFancyFromSnapshot(db, changeBalance, b);
+  } catch (err) {
+    console.error('[scraped-rates] fancy settle sweep failed:', err.message);
+  }
   // Live push: the moment a snapshot lands, stream it to every connected
   // WebSocket client (the React market page updates in ~1s instead of
   // waiting for its 30s poll). Only the real scraped snapshot is sent.
@@ -2159,17 +2093,24 @@ route('GET', '/api/scraped-rates/:key', (req, res, params) => {
   return send(res, 200, scrapedRow(row));
 });
 
-// Public multi-sport live feed: latest scraped snapshot per match, with
-// an inferred sport per match (see inferSport above). Same 2h lazy prune
-// as GET /api/scraped-rates. Sorted cricket first, then football, tennis,
-// other; freshest first within a sport. No auth (public read, same as
-// GET /api/scraped-rates). Only serves what the scraper stored — no
-// invented odds, scores or matches.
+// Public cricket-only live feed: latest scraped snapshot per match,
+// gated (B-6/B-7) to fresh snapshots of today-PKT live Crex matches.
+// Same 2h lazy prune as GET /api/scraped-rates. Sorted freshest first.
+// No auth (public read, same as GET /api/scraped-rates).
 route('GET', '/sports/live-all', (req, res) => {
   pruneScraped();
   const rows = db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all();
-  const feed = rows.map(liveAllRow);
-  feed.sort((a, b) => (SPORT_ORDER[a.sport] - SPORT_ORDER[b.sport]) || (a.ageSec - b.ageSec));
+  const feed = [];
+  for (const r of rows) {
+    let data;
+    try { data = JSON.parse(r.snapshot); } catch { continue; }
+    if (!data || data.sport !== 'cricket') continue; // cricket only, never guessed
+    const ageSec = Math.max(0, Math.floor((Date.now() - new Date(r.received_at).getTime()) / 1000));
+    if (ageSec > exchange.SCRAPED_FRESH_MAX_AGE_SEC) continue; // stale feed is not live
+    if (!liveEventForScrapedRow(r)) continue; // not a today-PKT live Crex match
+    feed.push(liveAllRow(r));
+  }
+  feed.sort((a, b) => a.ageSec - b.ageSec);
   return send(res, 200, feed);
 });
 
@@ -2193,72 +2134,11 @@ route('POST', '/sportsbook/callback/open', async (req, res) => {
     note: 'Demo: the real product embeds a third-party sportsbook here. Not connected — use /sports/events + /bets for the learning flow.' });
 });
 
-// ---- casino catalog (frontend endpoints; static mock data, NO game engines)
-const providersFor = (category) => {
-  const counts = {};
-  for (const g of CASINO_GAMES) {
-    if (!category || category === 'casino' || g.category === category) {
-      counts[g.provider.name] = (counts[g.provider.name] || 0) + 1;
-    }
-  }
-  return Object.entries(counts).map(([title, gameCount]) => ({ title, gameCount }));
-};
-const gamesFor = (pred) => CASINO_GAMES.filter(pred);
+// ---- casino routes DELETED (rebuild B-10, 2026-12-01) ----------------
+// Cricket only: the /casino/*, /multigames/casino/*, /zeus/casino/* and
+// casino opengame mock routes (+ the CASINO_GAMES seed) were removed.
+// The frontend has no casino surface; the backend serves none either.
 
-route('POST', '/casino/provider', async (req, res) => {
-  const b = await readBody(req);
-  return send(res, 200, providersFor(b.name));
-});
-route('POST', '/casino/gamelist', async (req, res) => {
-  const b = await readBody(req);
-  const title = (b.title || 'casino').toLowerCase();
-  return send(res, 200, gamesFor((g) => title === 'casino' ? true : g.category === title));
-});
-route('POST', '/casino/allgameget', async (req, res) => { await readBody(req); return send(res, 200, CASINO_GAMES); });
-route('POST', '/casino/liveCasinolist', async (req, res) => { await readBody(req); return send(res, 200, gamesFor((g) => g.live)); });
-route('POST', '/casino/virtualgamelist', (req, res) => send(res, 200, gamesFor((g) => g.virtual)));
-route('POST', '/casino/searchgame', async (req, res) => {
-  const b = await readBody(req);
-  const q = String(b.name || b.gameName || '').toLowerCase();
-  return send(res, 200, gamesFor((g) => g.name.toLowerCase().includes(q)));
-});
-route('POST', '/casino/eachgameget', async (req, res) => {
-  const b = await readBody(req);
-  return send(res, 200, gamesFor((g) => g.provider.name === String(b.id || '').toLowerCase()));
-});
-route('POST', '/casino/history', (req, res) => send(res, 200, [])); // no real game play exists in the demo
-route('GET', '/casino/getJackpot', (req, res) => send(res, 200, { amount: 1250000, currency: 'DEMO', virtual: true, mocked: true }));
-route('GET', '/casino/getMessage', (req, res) => send(res, 200, []));
-route('POST', '/casino/isReadMessage', (req, res) => send(res, 200, { success: true, mocked: true }));
-
-const openGameMock = async (req, res) => {
-  await readBody(req);
-  return send(res, 200, { mocked: true, url: null,
-    note: 'Demo: real game providers/engines are NOT included. This endpoint only shows the expected response shape.' });
-};
-route('POST', '/riseup/opengame', openGameMock);
-route('POST', '/loginx_pragmatic/opengame', openGameMock);
-route('POST', '/multigames/casino/opengame', openGameMock);
-route('POST', '/multigames/casino/gamelist', async (req, res) => { await readBody(req); return send(res, 200, CASINO_GAMES); });
-route('POST', '/multigames/casino/provider', async (req, res) => { await readBody(req); return send(res, 200, providersFor()); });
-route('POST', '/multigames/casino/liveCasinolist', (req, res) => send(res, 200, gamesFor((g) => g.live)));
-route('POST', '/multigames/casino/virtualgamelist', (req, res) => send(res, 200, gamesFor((g) => g.virtual)));
-route('POST', '/multigames/casino/searchgame', async (req, res) => {
-  const b = await readBody(req);
-  const q = String(b.gameName || b.name || '').toLowerCase();
-  return send(res, 200, gamesFor((g) => g.name.toLowerCase().includes(q)));
-});
-route('POST', '/multigames/casino/history', (req, res) => send(res, 200, []));
-route('POST', '/zeus/casino/list', (req, res) => send(res, 200, CASINO_GAMES));
-route('POST', '/zeus/casino/liveCasinolist', (req, res) => send(res, 200, gamesFor((g) => g.live)));
-route('POST', '/zeus/casino/virtualgamelist', (req, res) => send(res, 200, gamesFor((g) => g.virtual)));
-route('POST', '/zeus/casino/providergame', (req, res) => send(res, 200, CASINO_GAMES));
-route('POST', '/zeus/casino/getGame', openGameMock);
-route('POST', '/zeus/casino/searchgame', async (req, res) => {
-  const b = await readBody(req);
-  const q = String(b.gameName || b.name || '').toLowerCase();
-  return send(res, 200, gamesFor((g) => g.name.toLowerCase().includes(q)));
-});
 
 // ---- dashboard extras (frontend endpoints)
 route('GET', '/dashboard/selectCategory', (req, res) => send(res, 200, CATEGORIES));
@@ -2282,9 +2162,8 @@ route('POST', '/dashboard/favoriteSet', async (req, res) => {
 route('POST', '/dashboard/favoriteGet', async (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   await readBody(req);
-  const rows = db.prepare('SELECT game_id FROM favorites WHERE user_id = ?').all(user.id);
-  const favs = new Set(rows.map((r) => r.game_id));
-  return send(res, 200, gamesFor((g) => favs.has(g.gameid)));
+  // No casino games exist any more (B-10): favourites resolve to nothing.
+  return send(res, 200, []);
 });
 route('GET', '/dashboard/get-ranking', (req, res) => send(res, 200, RANKING));
 route('GET', '/dashboard/get-monthlyranking', (req, res) => send(res, 200, RANKING));
@@ -2342,4 +2221,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, realdata, inferSport, livePush };
+module.exports = { server, realdata, livePush };

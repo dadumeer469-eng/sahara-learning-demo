@@ -34,7 +34,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
       n1: 0, oi: '1', or: 0, q: 'S1',
       res: state === 'Complete' ? status : null,
       a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: state === 'Preview' ? Date.now() + 3600e3 : Date.now() - 3600e3, v: 'V1',
+      t: 'T20', ti: Date.now(), v: 'V1',
     },
   },
   mapping: {
@@ -55,13 +55,46 @@ before(async () => {
 });
 after(() => server.close());
 
-const call = async (method, p, body, auth) => {
+const call = async (method, p, body, auth, key) => {
   const res = await fetch(base + p, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+    headers: {
+      'Content-Type': 'application/json',
+      ...(auth ? { Authorization: auth } : {}),
+      ...(key ? { 'X-Scraper-Key': key } : {}),
+    },
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: res.status, data: await res.json().catch(() => ({})) };
+};
+// POST /bets is deleted (rebuild B-1): tests that need a bets-table row
+// insert it directly (the row + the stake debit), which is what the old
+// route did before returning. Exchange offers are placed over HTTP.
+const insertBet = (userId, eventId, market, selection, odds, stake) => {
+  const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
+  const potentialReturn = Math.round(stake * odds * 100) / 100;
+  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(betId, userId, eventId, market, selection, odds, stake, potentialReturn, 'open', new Date().toISOString());
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+  changeBalance(user, -stake, 'bet_stake', `Bet ${betId} on ${eventId} (${selection})`);
+  return betId;
+};
+const seedScraped = async (aBack, aLay, bBack, bLay) => {
+  const r = await call('POST', '/api/scraped-rates', {
+    source: 'wbhbhks5x3.xyz',
+    matchKey: 'real-alpha-vs-real-beta',
+    home: 'Real Alpha',
+    away: 'Real Beta',
+    matchOdds: {
+      matched: null, matchedValue: null,
+      selections: [
+        { team: 'Real Alpha', back: { price: aBack, amount: null }, lay: { price: aLay, amount: null }, suspended: false },
+        { team: 'Real Beta', back: { price: bBack, amount: null }, lay: { price: bLay, amount: null }, suspended: false },
+      ],
+    },
+  }, null, 'sahara-demo-scraper-key');
+  assert.equal(r.status, 200, `seed scraped: ${JSON.stringify(r.data)}`);
 };
 
 test('public self-registration is disabled (403)', async () => {
@@ -119,37 +152,66 @@ test('events list exposes only REAL matches (ingested via the feed path)', async
   assert.ok(r.data[0].markets[0].selections.length >= 2);
 });
 
-test('place bet debits stake; a real Complete result settles the win', async () => {
+// POST /bets is deleted (rebuild B-1): betting is exchange-only now.
+// The old bookmaker path placed bets at model odds with no scraped-rate
+// validation. This test covers the same end-to-end shape on the new
+// path: an exchange back offer, matched by a layer, settles the win on
+// a real Complete result.
+test('exchange offer locks escrow; a matched pair settles the win on a real Complete result', async () => {
+  await seedScraped(1.9, 1.9, 1.9, 1.9);
   const events = (await call('GET', '/sports/events')).data;
   const ev = events.find((e) => e.id === 'cbz-880001');
-  const sel = ev.markets[0].selections[0]; // 'Real Alpha' @ 1.90
-  const bet = await call('POST', '/bets', { eventId: ev.id, market: ev.markets[0].name, selection: sel.name, stake: 500 }, token);
-  assert.equal(bet.status, 201);
-  assert.equal(bet.data.balance, 5500);
+  const back = await call('POST', '/exchange/offer',
+    { eventId: ev.id, selection: 'Real Alpha', side: 'back', odds: 1.9, stake: 500 }, token);
+  assert.equal(back.status, 201);
+  assert.equal(back.data.balance, 5500);
+  assert.equal(back.data.offer.escrowLocked, 500);
+  // A counterparty lays at the same price -> matched pair, pot 500 + 450 = 950.
+  const other = await call('POST', '/admin/users',
+    { email: 'layer@example.com', password: 'secret123', initialBalance: 5000 }, adminToken);
+  assert.equal(other.status, 201);
+  const layerLogin = await call('POST', '/auth/login', { email: 'layer@example.com', password: 'secret123' });
+  const lay = await call('POST', '/exchange/offer',
+    { eventId: ev.id, selection: 'Real Alpha', side: 'lay', odds: 1.9, stake: 500 }, layerLogin.data.accessToken);
+  assert.equal(lay.status, 201);
+  assert.equal(lay.data.matchedPairs, 1);
   // The feed reports the match Complete with Alpha the winner -> settle.
   ingest(fakeRealPayload({ matchId: 880001, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
-  const bets = await call('GET', '/bets', null, token);
-  const mine = bets.data.find((b) => b.id === bet.data.bet.id);
-  assert.equal(mine.status, 'won');
+  const mine = (await call('GET', '/exchange/my-offers', null, token)).data;
+  assert.equal(mine[0].status, 'settled');
   const wallet = await call('GET', '/wallet', null, token);
-  assert.equal(wallet.data.balance, 5500 + Math.round(500 * sel.odds));
+  assert.equal(wallet.data.balance, 5500 + 950); // 5500 after the stake, +950 pot
+  const layerWallet = await call('GET', '/wallet', null, layerLogin.data.accessToken);
+  assert.equal(layerWallet.data.balance, 4550); // 5000 - 450 liability, lost the pair
 });
 
-test('bet above balance is rejected', async () => {
+// POST /bets is gone: any attempt returns 404, while GET /bets (read-only
+// history) still works.
+test('POST /bets is removed (404); GET /bets history still works', async () => {
+  const gone = await call('POST', '/bets',
+    { eventId: 'cbz-880001', market: 'Match Winner', selection: 'Real Alpha', stake: 10 }, token);
+  assert.equal(gone.status, 404);
+  const learner = db.prepare('SELECT id FROM users WHERE email = ?').get('learner@example.com');
+  const betId = insertBet(learner.id, 'cbz-880001', 'Match Winner', 'Real Alpha', 1.9, 100);
+  const bets = await call('GET', '/bets', null, token);
+  assert.ok(bets.data.some((b) => b.id === betId && b.status === 'open'));
+});
+
+test('offer above balance is rejected', async () => {
   ingest(fakeRealPayload({ matchId: 880002, state: 'Preview', status: 'Match starts soon' }));
   const events = (await call('GET', '/sports/events')).data;
   const ev = events.find((e) => e.status === 'upcoming');
-  const r = await call('POST', '/bets', {
-    eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 99999999,
+  const r = await call('POST', '/exchange/offer', {
+    eventId: ev.id, selection: ev.markets[0].selections[0].name, side: 'back', odds: 1.9, stake: 99999999,
   }, token);
   assert.equal(r.status, 400);
 });
 
-test('casino catalog + providers respond in frontend shapes', async () => {
-  const providers = await call('POST', '/casino/provider', { name: 'casino' });
-  assert.ok(Array.isArray(providers.data) && providers.data[0].gameCount >= 1);
-  const games = await call('POST', '/casino/gamelist', { title: 'casino' });
-  assert.ok(games.data.length >= 5 && games.data[0].gameid);
+test('casino routes are gone (cricket only, rebuild B-10)', async () => {
+  assert.equal((await call('POST', '/casino/provider', { name: 'casino' })).status, 404);
+  assert.equal((await call('POST', '/casino/gamelist', { title: 'casino' })).status, 404);
+  assert.equal((await call('POST', '/casino/allgameget', {})).status, 404);
+  assert.equal((await call('GET', '/casino/getJackpot')).status, 404);
 });
 
 // The seeded demo logins are REMOVED (2026-12-01): demo@, agent@ and
@@ -287,10 +349,8 @@ test('delete refuses a user with open bets, and deletes a clean user', async () 
   const uid = created.data.user.id;
   const login = await call('POST', '/auth/login', { email: 'bettor@example.com', password: 'secret123' });
   const ev = (await call('GET', '/sports/events')).data.find((e) => e.id === 'cbz-880003');
-  const bet = await call('POST', '/bets',
-    { eventId: ev.id, market: ev.markets[0].name, selection: ev.markets[0].selections[0].name, stake: 100 },
-    login.data.accessToken);
-  assert.equal(bet.status, 201);
+  const betId = insertBet(uid, ev.id, ev.markets[0].name,
+    ev.markets[0].selections[0].name, ev.markets[0].selections[0].odds, 100);
   const refused = await call('DELETE', `/admin/users/${uid}`, null, adminToken);
   assert.equal(refused.status, 400);
   // Settle the bet by reporting the match Complete, then deletion works.

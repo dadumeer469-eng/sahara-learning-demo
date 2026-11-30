@@ -1,18 +1,55 @@
 'use strict';
-// Tests for GET /sports/live-all: latest scraped snapshot per match with
-// an inferred sport, sorted cricket -> football -> tennis -> other,
-// freshest first within a sport. Same 2h lazy prune as
-// GET /api/scraped-rates. Seeded the same way as tests/scraped.test.js
-// (POST /api/scraped-rates with the test scraper key).
+// Tests for GET /sports/live-all (rebuild B-6/B-7/B-10): cricket only,
+// latest scraped snapshot per match, freshest first. A row appears ONLY
+// when a FRESH snapshot (ageSec <= 60) exists AND a matching Crex match
+// is live today (Asia/Karachi date) — scraped-only rows, non-live
+// matches, non-today matches and stale snapshots are all dropped.
+// Same 2h lazy prune as GET /api/scraped-rates.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const crypto = require('node:crypto');
 
 process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-live-all-test-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
-const { server, inferSport } = require('../server/index');
+const { server } = require('../server/index');
+const { db } = require('../server/db');
+const { settleEvent, settleEventVoid } = require('../server/settle');
+const { ingestPayload } = require('../server/realdata');
+
+function changeBalance(user, amount, type, note) {
+  const balanceAfter = user.balance + amount;
+  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
+  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
+  return balanceAfter;
+}
+const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload);
+// Fabricated Crex payload (same shape as tests/realdata.test.js).
+const fakePayload = ({ matchId, state, status, t1 = 'New Zealand', t2 = 'India', ti = Date.now() }) => ({
+  topMatches: {
+    [String(matchId)]: {
+      b: 'T1', c: 'T2', d: state === 'Complete' ? 2 : 1, e: '1', f: 0, fo: 'T20',
+      g: '', h: '', i: '', j: null, k: null, l: null, m: null,
+      n: state === 'Preview' ? 0 : state === 'In Progress' ? 4 : 8,
+      n1: 0, oi: '1', or: 0, q: 'S1',
+      res: state === 'Complete' ? status : null,
+      a: state === 'Complete' ? '' : '&21test',
+      t: 'T20', ti, v: 'V1',
+    },
+  },
+  mapping: {
+    t: [
+      { f_key: 'T1', n: t1, sn: 'NZ' },
+      { f_key: 'T2', n: t2, sn: 'IND' },
+    ],
+    s: [{ f_key: 'S1', n: 'Fabricated Series (test)', sn: 'FAB' }],
+    v: [{ f_key: 'V1', n: 'Test Oval, Testville' }],
+    p: [], u: [],
+  },
+});
 
 let base;
 before(async () => {
@@ -41,6 +78,7 @@ const sampleSnapshot = (overrides = {}) => ({
   title: 'New Zealand vs India',
   league: 'India tour of New Zealand 2026',
   venue: 'Eden Park',
+  sport: 'cricket',
   matchOdds: {
     matched: 'PTE1,000,000',
     matchedValue: 1000000,
@@ -59,7 +97,9 @@ const post = async (snap) => {
   return r;
 };
 
-test('GET /sports/live-all returns rows with all required fields incl. sport + matchOdds + data', async () => {
+test('GET /sports/live-all returns rows with all required fields (cricket only)', async () => {
+  // The row appears only because the matching Crex match is live today.
+  ingest(fakePayload({ matchId: 880001, state: 'In Progress', status: 'New Zealand innings in progress' }));
   await post(sampleSnapshot());
   const r = await call('GET', '/sports/live-all');
   assert.equal(r.status, 200);
@@ -74,6 +114,7 @@ test('GET /sports/live-all returns rows with all required fields incl. sport + m
   assert.equal(mine.title, 'New Zealand vs India');
   assert.equal(mine.league, 'India tour of New Zealand 2026');
   assert.equal(mine.venue, 'Eden Park');
+  assert.equal(mine.sport, 'cricket');
   assert.equal(typeof mine.receivedAt, 'string');
   assert.equal(typeof mine.ageSec, 'number');
   assert.ok(mine.ageSec >= 0 && mine.ageSec < 60);
@@ -85,55 +126,80 @@ test('GET /sports/live-all returns rows with all required fields incl. sport + m
   assert.equal(mine.data.league, 'India tour of New Zealand 2026');
 });
 
-test('sport inference: cricket, football, tennis, and trusted data.sport', async () => {
+test('non-cricket snapshots are dropped (cricket only, B-10)', async () => {
   await post(sampleSnapshot({
     matchKey: 'cagliari-vs-ac-milan', home: 'Cagliari', away: 'AC Milan',
     title: 'Cagliari vs AC Milan', league: 'Serie A', venue: 'Unipol Domus',
+    sport: 'football',
   }));
   await post(sampleSnapshot({
     matchKey: 'rencheli-vs-villarreal', home: 'Rencheli, A', away: 'Villarreal, Dulce Maria',
     title: 'Rencheli, A vs Villarreal, Dulce Maria', league: 'ITF W15', venue: null,
-  }));
-  // data.sport is trusted even when the names look nothing like tennis.
-  await post(sampleSnapshot({
-    matchKey: 'alpha-vs-beta', home: 'Team Alpha', away: 'Team Beta',
-    title: 'Team Alpha vs Team Beta', league: 'Some League', venue: null,
     sport: 'tennis',
   }));
-
   const r = await call('GET', '/sports/live-all');
   assert.equal(r.status, 200);
-  const byKey = Object.fromEntries(r.data.map((s) => [s.matchKey, s]));
-  assert.equal(byKey['new-zealand-vs-india'].sport, 'cricket');
-  assert.equal(byKey['cagliari-vs-ac-milan'].sport, 'football');
-  assert.equal(byKey['rencheli-vs-villarreal'].sport, 'tennis');
-  assert.equal(byKey['alpha-vs-beta'].sport, 'tennis');
-
-  // Same expectations directly on the exported pure function.
-  assert.equal(inferSport({ home: 'New Zealand', away: 'India', league: 'India tour of New Zealand 2026' }), 'cricket');
-  assert.equal(inferSport({ home: 'Cagliari', away: 'AC Milan', league: 'Serie A' }), 'football');
-  assert.equal(inferSport({ home: 'Rencheli, A', away: 'Villarreal, Dulce Maria', league: 'ITF W15' }), 'tennis');
-  assert.equal(inferSport({ home: 'Team Alpha', away: 'Team Beta', sport: 'tennis' }), 'tennis');
-  assert.equal(inferSport({ home: 'Unknown FC', away: 'Mystery United', league: 'Friendly' }), 'other');
+  assert.equal(r.data.find((s) => s.matchKey === 'cagliari-vs-ac-milan'), undefined);
+  assert.equal(r.data.find((s) => s.matchKey === 'rencheli-vs-villarreal'), undefined);
+  assert.ok(r.data.every((s) => s.sport === 'cricket'));
 });
 
-test('feed is sorted cricket first, then football, tennis, other; freshest first within a sport', async () => {
+test('feed is sorted freshest first', async () => {
+  // A second live cricket match, posted after NZ-India, must sort first.
+  ingest(fakePayload({ matchId: 880002, state: 'In Progress', status: 'Real Alpha innings in progress',
+    t1: 'Real Alpha', t2: 'Real Beta' }));
+  await post(sampleSnapshot({
+    matchKey: 'real-alpha-vs-real-beta', home: 'Real Alpha', away: 'Real Beta',
+    title: 'Real Alpha vs Real Beta', league: 'Fabricated Series (test)', venue: 'Test Oval',
+  }));
   const r = await call('GET', '/sports/live-all');
   assert.equal(r.status, 200);
-  const order = { cricket: 0, football: 1, tennis: 2, other: 3 };
-  const sports = r.data.map((s) => s.sport);
-  const sorted = [...sports].sort((a, b) => order[a] - order[b]);
-  assert.deepEqual(sports, sorted, `sports out of order: ${sports.join(',')}`);
-  // Within one sport, ageSec never decreases going down the list.
+  assert.ok(r.data.length >= 2);
   for (let i = 1; i < r.data.length; i++) {
-    if (r.data[i].sport === r.data[i - 1].sport) {
-      assert.ok(r.data[i].ageSec >= r.data[i - 1].ageSec, 'not freshest-first within a sport');
-    }
+    assert.ok(r.data[i].ageSec >= r.data[i - 1].ageSec, 'not freshest-first');
   }
 });
 
+test('drops rows whose Crex match is not live', async () => {
+  ingest(fakePayload({ matchId: 880003, state: 'Preview', status: 'Match starts soon',
+    t1: 'Preview Alpha', t2: 'Preview Beta' }));
+  await post(sampleSnapshot({
+    matchKey: 'preview-alpha-vs-preview-beta', home: 'Preview Alpha', away: 'Preview Beta',
+    title: 'Preview Alpha vs Preview Beta', league: 'Fabricated Series (test)', venue: 'Test Oval',
+  }));
+  const r = await call('GET', '/sports/live-all');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.find((s) => s.matchKey === 'preview-alpha-vs-preview-beta'), undefined);
+});
+
+test('drops rows whose match is not today (PKT date)', async () => {
+  ingest(fakePayload({ matchId: 880004, state: 'In Progress', status: 'Old Alpha innings in progress',
+    t1: 'Old Alpha', t2: 'Old Beta', ti: Date.now() - 86400000 }));
+  await post(sampleSnapshot({
+    matchKey: 'old-alpha-vs-old-beta', home: 'Old Alpha', away: 'Old Beta',
+    title: 'Old Alpha vs Old Beta', league: 'Fabricated Series (test)', venue: 'Test Oval',
+  }));
+  const r = await call('GET', '/sports/live-all');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.find((s) => s.matchKey === 'old-alpha-vs-old-beta'), undefined);
+});
+
+test('drops stale snapshots (ageSec > 60)', async () => {
+  await post(sampleSnapshot({
+    matchKey: 'stale-fresh-vs-team', home: 'Stale Fresh', away: 'Team',
+    title: 'Stale Fresh vs Team', league: 'Friendly',
+  }));
+  const old = new Date(Date.now() - 120 * 1000).toISOString();
+  db.prepare('UPDATE scraped_rates SET received_at = ?, updated_at = ? WHERE match_key = ?')
+    .run(old, old, 'stale-fresh-vs-team');
+  const r = await call('GET', '/sports/live-all');
+  assert.equal(r.status, 200);
+  assert.equal(r.data.find((s) => s.matchKey === 'stale-fresh-vs-team'), undefined);
+  // A fresh row survives the same GET.
+  assert.ok(r.data.find((s) => s.matchKey === 'new-zealand-vs-india'));
+});
+
 test('GET /sports/live-all prunes snapshots older than ~2h', async () => {
-  const { db } = require('../server/db');
   await post(sampleSnapshot({
     matchKey: 'stale-live-all-vs-team', home: 'Stale Live All', away: 'Team',
     title: 'Stale Live All vs Team', league: 'Friendly',
