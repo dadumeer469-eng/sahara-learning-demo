@@ -29,7 +29,7 @@ function send(res, status, body) {
   res.writeHead(status, {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Scraper-Key',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   });
   res.end(data);
@@ -555,6 +555,69 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
   const winner = homeScore > awayScore ? ev.home : homeScore < awayScore ? ev.away : 'Draw';
   const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled, demo: true });
+});
+
+// ---- scraped reference-market rates (Puppeteer scraper ingest) --------
+// The reference exchange (wbhbhks5x3.xyz) is blocked from cloud IPs, so
+// the Puppeteer scraper runs on the owner's PC, where the site loads, and
+// PUSHES each changed full-market snapshot here. The frontend reads the
+// latest snapshot per match from the GET routes below. Exact JSON shape:
+// SCRAPED_MARKET_SHAPE.md at the repo root.
+//
+// POST is guarded by a shared secret (header X-Scraper-Key, env
+// SCRAPER_KEY, default 'sahara-demo-scraper-key'). This is a learning
+// demo, not a hardened API — the key only keeps random POSTs out. Only
+// the latest snapshot per match is stored (upsert by match_key).
+const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
+const scrapedRow = (r) => {
+  const data = JSON.parse(r.snapshot);
+  const receivedMs = new Date(r.received_at).getTime();
+  return {
+    matchKey: r.match_key, home: r.home, away: r.away,
+    receivedAt: r.received_at,
+    ageSec: Math.max(0, Math.floor((Date.now() - receivedMs) / 1000)),
+    data,
+  };
+};
+
+route('POST', '/api/scraped-rates', async (req, res) => {
+  if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
+    return send(res, 401, { error: 'missing or wrong X-Scraper-Key' });
+  }
+  const b = await readBody(req);
+  if (!b || typeof b !== 'object' || Array.isArray(b)) {
+    return send(res, 400, { error: 'snapshot body must be a JSON object' });
+  }
+  const matchKey = String(b.matchKey || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{2,119}$/.test(matchKey)) {
+    return send(res, 400, { error: 'matchKey is required (slug like home-vs-away)' });
+  }
+  if (typeof b.home !== 'string' || !b.home.trim() || typeof b.away !== 'string' || !b.away.trim()) {
+    return send(res, 400, { error: 'home and away team names are required' });
+  }
+  const snapshot = JSON.stringify(b);
+  if (snapshot.length > 200000) {
+    return send(res, 400, { error: 'snapshot too large (max 200 KB)' });
+  }
+  const now = nowIso();
+  db.prepare(`INSERT INTO scraped_rates (match_key, home, away, snapshot, received_at, updated_at)
+              VALUES (?,?,?,?,?,?)
+              ON CONFLICT(match_key) DO UPDATE SET home=excluded.home, away=excluded.away,
+                snapshot=excluded.snapshot, received_at=excluded.received_at, updated_at=excluded.updated_at`)
+    .run(matchKey, b.home.trim(), b.away.trim(), snapshot, now, now);
+  return send(res, 200, { ok: true, matchKey, receivedAt: now });
+});
+
+route('GET', '/api/scraped-rates', (req, res) => {
+  const rows = db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all();
+  return send(res, 200, rows.map(scrapedRow));
+});
+
+route('GET', '/api/scraped-rates/:key', (req, res, params) => {
+  const row = db.prepare('SELECT * FROM scraped_rates WHERE match_key = ?')
+    .get(String(params.key || '').toLowerCase());
+  if (!row) return send(res, 404, { error: 'no scraped snapshot for this match' });
+  return send(res, 200, scrapedRow(row));
 });
 
 // ---- LIVE cricket — REAL matches only (Crex feed, see realdata.js)

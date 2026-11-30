@@ -55,6 +55,22 @@ CREATE TABLE IF NOT EXISTS favorites (
   user_id TEXT NOT NULL, game_id TEXT NOT NULL,
   PRIMARY KEY (user_id, game_id)
 );
+-- ------------------------------------------------------------ scraped rates
+-- Full-market snapshots pushed by the Puppeteer scraper running on the
+-- owner's PC (the reference exchange is blocked from cloud IPs, so the
+-- scraper runs where the site loads). One row per match, keyed by the
+-- normalised "home-vs-away" slug the scraper sends (e.g.
+-- "abu-dhabi-knight-riders-vs-mi-emirates" — the reference site has no
+-- cbz ids). Only the LATEST snapshot per match is kept; the frontend
+-- reads it via GET /api/scraped-rates (see SCRAPED_MARKET_SHAPE.md).
+CREATE TABLE IF NOT EXISTS scraped_rates (
+  match_key TEXT PRIMARY KEY,
+  home TEXT,
+  away TEXT,
+  snapshot TEXT NOT NULL,                        -- full market JSON
+  received_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
 -- ------------------------------------------------------------ exchange
 -- Betfair-style back/lay exchange (Match Winner market only — see
 -- server/exchange.js). An "offer" is a resting back or lay order; the

@@ -1,0 +1,151 @@
+# Scraped Market Shape — the exact JSON the Puppeteer scraper sends
+
+The reference exchange (wbhbhks5x3.xyz) is blocked from cloud IPs, so a
+Puppeteer scraper runs on the owner's PC, reads the reference market page
+every second, and PUSHES each changed full-market snapshot to this backend
+(`POST /api/scraped-rates`). The frontend reads the latest snapshot per
+match from `GET /api/scraped-rates` / `GET /api/scraped-rates/:key`.
+
+This file is the contract. Field names, types and meanings below are
+exact — the scraper (`scraper/server.js`) and the backend
+(`backend/server/index.js`, `backend/server/db.js`) both follow it, and the
+frontend must consume exactly this shape.
+
+## Endpoints
+
+| Method | Route | Auth | Response |
+| --- | --- | --- | --- |
+| `POST` | `/api/scraped-rates` | Header `X-Scraper-Key: <SCRAPER_KEY>` (env `SCRAPER_KEY`, default `sahara-demo-scraper-key`) | `{ ok: true, matchKey, receivedAt }` |
+| `GET` | `/api/scraped-rates` | none | Array of snapshot objects (latest per match, newest first) |
+| `GET` | `/api/scraped-rates/:key` | none | One snapshot object, or 404 `{ error }` |
+
+`POST` errors: 401 wrong/missing key, 400 bad `matchKey` / missing team
+names / snapshot over 200 KB. `POST` upserts: only the LATEST snapshot
+per match is stored.
+
+## Snapshot object (GET response item)
+
+```jsonc
+{
+  "matchKey": "abu-dhabi-knight-riders-vs-mi-emirates", // string, slug: slug(home)-vs-slug(away)
+  "home": "Abu Dhabi Knight Riders",                    // string, first Match Odds row
+  "away": "MI Emirates",                                // string, second Match Odds row
+  "receivedAt": "2026-11-30T15:30:00.000Z",             // ISO string, backend receipt time
+  "ageSec": 12,                                         // integer >= 0, seconds since receivedAt
+  "data": { /* the full market snapshot, see below */ }
+}
+```
+
+## `data` — the full market snapshot (what the scraper sends as the POST body)
+
+```jsonc
+{
+  "source": "wbhbhks5x3.xyz",                 // string, always this value
+  "matchKey": "abu-dhabi-knight-riders-vs-mi-emirates",
+  "home": "Abu Dhabi Knight Riders",
+  "away": "MI Emirates",
+  "title": "Abu Dhabi Knight Riders vs MI Emirates", // string | null
+  "league": "International League T20 2026",  // string | null (best-effort, may be null)
+  "venue": "Zayed Cricket Stadium",           // string | null (best-effort, may be null)
+
+  "score": {
+    "home": { "team": "Abu Dhabi Knight Riders", "short": "ADKR", "runs": 112, "wickets": 5, "overs": "16.0", "oversTotal": 20 },
+    "away": { "team": "MI Emirates", "short": "MIE", "runs": 0, "wickets": 0, "overs": "0.0", "oversTotal": 20 },
+    "statusText": "Abu Dhabi Knight Riders are 112 for 5, from 16.0 overs" // string | null
+  },
+  // score.home / score.away are null when the score header could not be parsed.
+  // "short" is the score-header code (ADKR/MIE) or null; "oversTotal" is the
+  // innings total overs (20 for T20) or null.
+
+  "winProbability": [                          // array, may be [] if the bar is missing
+    { "team": "MI Emirates", "pct": 73 },      // pct: integer 0..100
+    { "team": "Abu Dhabi Knight Riders", "pct": 27 }
+  ],
+
+  "ballByBall": [                              // array, newest over first, may be []
+    { "over": 16, "balls": ["4", "1", "0", "6", "1", "1"] },
+    { "over": 15, "balls": ["6", "0"] }
+    // balls: strings — "0".."6", "W" (wicket), "wd" / "nb" (extras).
+    // An over in progress has fewer than 6 balls.
+  ],
+
+  "matchOdds": {
+    "matched": "PTE45,454,309.56",             // string | null, exactly as displayed
+    "matchedValue": 45454309.56,               // number | null (matched parsed, "PTE" stripped)
+    "selections": [                            // array, usually 2 rows (T20: no Draw row)
+      {
+        "team": "Abu Dhabi Knight Riders",
+        "back": { "price": 3.75, "amount": "18,633" }, // amount: raw string as displayed ("3.15M" style) | null
+        "lay": { "price": 3.85, "amount": "650" },
+        "suspended": false
+      },
+      {
+        "team": "MI Emirates",
+        "back": { "price": 1.35, "amount": "3.15M" },
+        "lay": { "price": 1.36, "amount": "50,955" },
+        "suspended": false
+      }
+      // price: number | null. When a side is suspended, back AND lay are
+      // null and suspended is true.
+    ]
+  },
+
+  "bookmaker": {
+    "title": "Bookmaker Market | Zero Commission", // string | null, the heading line
+    "selections": [
+      { "team": "Abu Dhabi Knight Riders", "back": null, "lay": null, "suspended": true },
+      { "team": "MI Emirates", "back": { "price": 32.5, "amount": null }, "lay": { "price": 34, "amount": null }, "suspended": false }
+      // Bookmaker prices have NO amounts on the reference page, so amount
+      // is always null here. (A later screenshot of the same match showed
+      // 34.5 / 36 — prices move; the shape is unchanged.)
+    ]
+  },
+
+  "fancy": [                                   // array, EVERY row on the page, may be []
+    { "name": "20 Over ADKR", "no": { "price": 156, "amount": "100" }, "yes": { "price": 157, "amount": "100" }, "result": null },
+    { "name": "17 Over ADKR", "no": { "price": 118, "amount": "100" }, "yes": { "price": 119, "amount": "100" }, "result": null },
+    { "name": "16.3 Over ADKR", "no": { "price": 116, "amount": "100" }, "yes": { "price": 117, "amount": "100" }, "result": null },
+    { "name": "6th Wkt ADKR Run Bhav", "no": { "price": 109, "amount": "14" }, "yes": { "price": 109, "amount": "9" }, "result": null },
+    { "name": "Moeen Ali Run Bhav", "no": { "price": 44, "amount": "15" }, "yes": { "price": 44, "amount": "10" }, "result": null },
+    { "name": "A Russell Run Bhav", "no": { "price": 8, "amount": "12" }, "yes": { "price": 8, "amount": "8" }, "result": null },
+    { "name": "6th Wkt Caught Out ADKR @ 1", "no": { "price": 1, "amount": "45" }, "yes": { "price": 1, "amount": "30" }, "result": null },
+    { "name": "18th Over Runs Only ADKR", "no": { "price": 11, "amount": "115" }, "yes": { "price": 11, "amount": "85" }, "result": null },
+    { "name": "LAMBI TOTAL ODD ADKR", "no": { "price": 1, "amount": "102" }, "yes": { "price": 1, "amount": "98" }, "result": null }
+    // price: number | null (null when the row is settled and shows "—").
+    // amount: raw string as displayed | null. result: string | null —
+    // set when the row is settled, e.g. "Over 1.5 (actual 3)".
+  ],
+
+  "sectionsFound": {                           // which sections the scraper actually found
+    "score": true, "winProbability": true, "ballByBall": true,
+    "matchOdds": true, "bookmaker": true, "fancy": true
+  },
+  "notes": [],                                  // string[] — parse warnings, e.g. a heading not found
+
+  // Back-compat shape for the old /api/get-live-rate consumers:
+  "match": {
+    "teams": ["Abu Dhabi Knight Riders", "MI Emirates"],
+    "back": [3.75, 1.35],                       // back prices in team order (null when suspended)
+    "lay": [3.85, 1.36]
+  },
+  "matched": "PTE45,454,309.56",
+  "updatedAt": "2026-11-30T15:30:00.000Z"       // ISO string, scraper snapshot time
+}
+```
+
+## Frontend notes
+
+- **Matching to our matches:** the reference has no `cbz-*` ids. Match a
+  scraped snapshot to one of our events by team names — normalise both
+  sides (lowercase, strip punctuation) and compare against the event's
+  `home`/`away`. `matchKey` is the same slug on both sides.
+- **Freshness:** use `ageSec`. The scraper pushes on change (≤ every 2s),
+  so a healthy snapshot is a few seconds old. If `ageSec` is large (or the
+  list is empty), the scraper is off — fall back to our own model odds and
+  show the market as usual; never show a stale scraped price as live.
+- **Missing sections:** any section may be absent (`sectionsFound` tells
+  you which). Render only what is present; never invent a missing price.
+- **Suspended:** `suspended: true` means the reference shows "Suspend" —
+  render the cells as Suspend, never as a price.
+- **Amounts are display strings** (`"18,633"`, `"3.15M"`). Show them
+  as-is; do not reformat them into a different unit.
