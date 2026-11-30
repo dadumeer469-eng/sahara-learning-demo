@@ -580,6 +580,18 @@ const scrapedRow = (r) => {
   };
 };
 
+// Drop snapshots older than ~2h (finished matches) so the list only shows
+// matches the scraper is still feeding. Called lazily on every GET — no
+// timer needed. The cutoff is computed in JS as ISO text so the TEXT
+// comparison against updated_at (also ISO) is correct. The scraper also
+// re-pushes an unchanged snapshot every 10 min (heartbeat), so a long
+// match whose odds do not move is not pruned by mistake.
+const SCRAPED_PRUNE_MS = 2 * 3600 * 1000;
+const pruneScraped = () => {
+  const cutoff = new Date(Date.now() - SCRAPED_PRUNE_MS).toISOString();
+  db.prepare('DELETE FROM scraped_rates WHERE updated_at < ?').run(cutoff);
+};
+
 route('POST', '/api/scraped-rates', async (req, res) => {
   if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
     return send(res, 401, { error: 'missing or wrong X-Scraper-Key' });
@@ -609,11 +621,13 @@ route('POST', '/api/scraped-rates', async (req, res) => {
 });
 
 route('GET', '/api/scraped-rates', (req, res) => {
+  pruneScraped();
   const rows = db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all();
   return send(res, 200, rows.map(scrapedRow));
 });
 
 route('GET', '/api/scraped-rates/:key', (req, res, params) => {
+  pruneScraped();
   const row = db.prepare('SELECT * FROM scraped_rates WHERE match_key = ?')
     .get(String(params.key || '').toLowerCase());
   if (!row) return send(res, 404, { error: 'no scraped snapshot for this match' });

@@ -23,6 +23,17 @@ frontend must consume exactly this shape.
 names / snapshot over 200 KB. `POST` upserts: only the LATEST snapshot
 per match is stored.
 
+## Multi-match (scraper v3)
+
+The scraper now covers **all live matches**, not just one: it reads the
+reference site's In-Play list every ~30s, opens one tab per live match,
+and pushes one snapshot per match. The per-match snapshot shape above
+is unchanged — `GET /api/scraped-rates` simply returns one item per live
+match (newest first). Snapshots older than ~2h are pruned from the list
+(finished matches drop off); the scraper re-pushes an unchanged snapshot
+every 10 min (heartbeat) so a long match whose odds do not move is not
+pruned by mistake. `ageSec` still tells you how fresh each item is.
+
 ## Snapshot object (GET response item)
 
 ```jsonc

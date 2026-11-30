@@ -143,3 +143,25 @@ test('GET an unknown match key is 404', async () => {
   const r = await call('GET', '/api/scraped-rates/nonexistent-vs-team');
   assert.equal(r.status, 404);
 });
+
+test('GET list prunes snapshots older than ~2h (finished matches drop off)', async () => {
+  const { db } = require('../server/db');
+  const stale = sampleSnapshot({
+    matchKey: 'stale-match-vs-team', home: 'Stale Match', away: 'Team',
+    title: 'Stale Match vs Team',
+  });
+  const posted = await call('POST', '/api/scraped-rates', stale, 'test-scraper-key');
+  assert.equal(posted.status, 200);
+  // Backdate the row 3 hours so the lazy prune treats it as finished.
+  const old = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
+  db.prepare('UPDATE scraped_rates SET received_at = ?, updated_at = ? WHERE match_key = ?')
+    .run(old, old, 'stale-match-vs-team');
+  const list = await call('GET', '/api/scraped-rates');
+  assert.equal(list.status, 200);
+  assert.equal(list.data.find((s) => s.matchKey === 'stale-match-vs-team'), undefined);
+  const one = await call('GET', '/api/scraped-rates/stale-match-vs-team');
+  assert.equal(one.status, 404);
+  // A fresh row survives the same GET (prune only drops old rows).
+  const fresh = await call('GET', '/api/scraped-rates/abu-dhabi-knight-riders-vs-mi-emirates');
+  assert.equal(fresh.status, 200);
+});
