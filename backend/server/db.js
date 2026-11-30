@@ -1,13 +1,37 @@
 'use strict';
-// SQLite storage via node:sqlite (built in, zero dependencies).
+// Storage: libSQL (SQLite-compatible) via a synchronous facade.
+// - Local mode (default, and what tests use): a local libSQL file — same
+//   behaviour as the old node:sqlite file, same on-disk format.
+// - Turso mode: set TURSO_DATABASE_URL (+ TURSO_AUTH_TOKEN) and the same
+//   code talks to the hosted Turso database, so users, bets and admin data
+//   survive Railway restarts (the old local file was wiped on restart).
+// The facade (server/dbFacade.js + server/dbWorker.js) keeps the
+// node:sqlite call shape — db.prepare().get/.all/.run, db.exec — so NO
+// other server file changes. The worker thread owns the real
+// @libsql/client; the main thread blocks synchronously on each call,
+// which preserves the single-threaded read-modify-write safety the money
+// flows rely on (there are no explicit transactions anywhere in the code).
 // ALL money in this demo is VIRTUAL PLAY CREDITS. There is no real-money
 // table, no payment data, and nothing here can touch an external account.
-const { DatabaseSync } = require('node:sqlite');
 const path = require('node:path');
 const { hashPassword } = require('./auth');
+const { createSyncDb } = require('./dbFacade');
 
-const DB_PATH = process.env.SAHARA_DB || path.join(__dirname, '..', 'sahara-demo.db');
-const db = new DatabaseSync(DB_PATH);
+const TURSO_URL = process.env.TURSO_DATABASE_URL || '';
+const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
+let db;
+let dbMode;
+if (TURSO_URL) {
+  // Remote Turso database (libsql://... or https://...).
+  db = createSyncDb({ url: TURSO_URL, authToken: TURSO_TOKEN || undefined });
+  dbMode = 'turso';
+} else {
+  // Local libSQL file (default sahara-demo.db; tests override via SAHARA_DB).
+  const DB_PATH = process.env.SAHARA_DB || path.join(__dirname, '..', 'sahara-demo.db');
+  db = createSyncDb({ url: 'file:' + DB_PATH });
+  dbMode = 'local';
+}
+db.init(); // blocks until the worker has a live connection (fail fast)
 
 db.exec(`
 CREATE TABLE IF NOT EXISTS users (
@@ -87,7 +111,7 @@ CREATE TABLE IF NOT EXISTS exchange_offers (
   event_id TEXT NOT NULL,
   market TEXT NOT NULL DEFAULT 'Match Winner', -- 'Match Winner' | 'Fancy'
   selection TEXT NOT NULL,
-  side TEXT NOT NULL,                          -- back | lay (Match Winner); no | yes (Fancy)
+  side TEXT NOT NULL,                          -- back | lay (Match Winner), no | yes (Fancy)
   odds REAL NOT NULL,                          -- requested odds (Fancy: the scraped No/Yes price)
   stake INTEGER NOT NULL,                      -- backer-stake capacity
   escrow_locked INTEGER NOT NULL,              -- credits locked at placement
@@ -104,11 +128,11 @@ CREATE TABLE IF NOT EXISTS exchange_pairs (
   selection TEXT NOT NULL,
   backer_offer_id TEXT NOT NULL,
   layer_offer_id TEXT NOT NULL,
-  backer_id TEXT NOT NULL,                     -- Match Winner: the backer; Fancy: the 'yes' side
-  layer_id TEXT NOT NULL,                      -- Match Winner: the layer; Fancy: the 'no' side
+  backer_id TEXT NOT NULL,                     -- Match Winner: the backer, Fancy: the 'yes' side
+  layer_id TEXT NOT NULL,                      -- Match Winner: the layer, Fancy: the 'no' side
   odds REAL NOT NULL,                          -- matched odds (resting offer's price)
   stake INTEGER NOT NULL,                      -- matched backer stake
-  liability INTEGER NOT NULL,                  -- round(stake * (odds - 1)); Fancy: = stake (1:1)
+  liability INTEGER NOT NULL,                  -- round(stake * (odds - 1)), Fancy: = stake (1:1)
   status TEXT NOT NULL DEFAULT 'open',         -- open | settled | refunded
   winner TEXT,                                 -- 'backer' | 'layer' | 'void' (NULL = settled before B-8)
   created_at TEXT NOT NULL,
@@ -157,12 +181,12 @@ CREATE TABLE IF NOT EXISTS promo_grants (
 -- ------------------------------------------------------------ agent hierarchy
 -- Master-admin system (see MASTER_ADMIN_RESEARCH.md §13). Roles:
 -- 'admin' = master admin (top), 'agent' = agent, 'user' = player.
--- Every agent and player has exactly one parent (users.parent_id);
+-- Every agent and player has exactly one parent (users.parent_id),
 -- the master admin's parent is NULL. credit_limit = max credits the
--- account may hold/extend down the tree; commission_pct = the account's
+-- account may hold/extend down the tree, commission_pct = the account's
 -- commission rate (a child can never exceed its parent's rate).
 -- commission_entries is the commission ledger: 'commission' rows are
--- posted when a weekly settlement is generated; 'reversal' rows are
+-- posted when a weekly settlement is generated, 'reversal' rows are
 -- posted when a settled bet is later corrected (history is never
 -- edited — a correction posts a reversing entry). settlements stores
 -- one generated statement per agent per ISO week.
@@ -192,83 +216,40 @@ CREATE TABLE IF NOT EXISTS settlements (
 );
 `);
 
-// Migration for DBs created before the simulated live-cricket engine:
-// add the live_state column if it is missing.
-const eventCols = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
-if (!eventCols.includes('live_state')) {
-  db.exec('ALTER TABLE events ADD COLUMN live_state TEXT');
-}
-
-// Migration: agent hierarchy columns (MASTER_ADMIN_RESEARCH.md §13).
-const hierCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-if (!hierCols.includes('parent_id')) {
-  db.exec('ALTER TABLE users ADD COLUMN parent_id TEXT');
-}
-if (!hierCols.includes('credit_limit')) {
-  db.exec('ALTER TABLE users ADD COLUMN credit_limit INTEGER NOT NULL DEFAULT 0');
-}
-if (!hierCols.includes('commission_pct')) {
-  db.exec('ALTER TABLE users ADD COLUMN commission_pct REAL NOT NULL DEFAULT 0');
-}
-if (!hierCols.includes('max_win')) {
-  db.exec('ALTER TABLE users ADD COLUMN max_win INTEGER');
-}
-
-// Migration: users.is_bot flags the two internal exchange liquidity bots
-// (see server/exchange.js). Bots are NOT people: they exist only so the
-// demo exchange book is not empty, they never log in (random password),
-// and they are excluded from rankings / user-facing lists.
-const userCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-if (!userCols.includes('is_bot')) {
-  db.exec('ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0');
-}
-
-// Migration (2026-12-01, rebuild B-5/B-8): exchange market + pair winner.
-//   exchange_offers.market / exchange_pairs.market — 'Match Winner' or
-//   'Fancy' (fancy offers, B-5). exchange_pairs.winner — which side of a
-//   settled pair won ('backer' | 'layer' | 'void'), so the positions
-//   endpoint can report exact realised P/L for settled pairs.
-const offerCols = db.prepare('PRAGMA table_info(exchange_offers)').all().map((c) => c.name);
-if (!offerCols.includes('market')) {
-  db.exec("ALTER TABLE exchange_offers ADD COLUMN market TEXT NOT NULL DEFAULT 'Match Winner'");
-}
-const pairCols = db.prepare('PRAGMA table_info(exchange_pairs)').all().map((c) => c.name);
-if (!pairCols.includes('market')) {
-  db.exec("ALTER TABLE exchange_pairs ADD COLUMN market TEXT NOT NULL DEFAULT 'Match Winner'");
-}
-if (!pairCols.includes('winner')) {
-  db.exec('ALTER TABLE exchange_pairs ADD COLUMN winner TEXT');
-}
-
-// Migration: users.role — 'user' (default) or 'admin'. The admin panel
-// (GET /admin/*, POST /admin/topup — see server/index.js requireAdmin)
-// requires role 'admin'; the role is enforced server-side from this column,
-// never from anything the client claims.
-if (!userCols.includes('role')) {
-  db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
-}
-
-// Migration: users.blocked — 0 (default, account usable) or 1 (blocked by
-// the admin). A blocked user cannot log in (POST /auth/login returns 403)
-// and any existing token stops working (requireUser in server/index.js
-// rejects blocked accounts). Public self-registration is disabled —
-// accounts are created by the admin only (POST /admin/users).
-const blockedCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-if (!blockedCols.includes('blocked')) {
-  db.exec('ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0');
-}
-
-// Migration: per-user admin limits (admin panel) — max_stake (NULL = no
-// per-user cap), vip flag and a short free-text tag.
-const limitCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
-if (!limitCols.includes('max_stake')) {
-  db.exec('ALTER TABLE users ADD COLUMN max_stake INTEGER');
-}
-if (!limitCols.includes('vip')) {
-  db.exec('ALTER TABLE users ADD COLUMN vip INTEGER NOT NULL DEFAULT 0');
-}
-if (!limitCols.includes('tag')) {
-  db.exec('ALTER TABLE users ADD COLUMN tag TEXT');
+// Versioned migrations (Turso migration, 2026-12-01).
+// The old code probed columns with `PRAGMA table_info(...)`; PRAGMA does
+// not travel reliably over the libSQL remote protocol, so migrations are
+// now tracked in a _migrations table instead. Each entry is applied once,
+// in order. A database created by the old code may already have a column
+// (its PRAGMA probe applied the ALTER); that case surfaces as a
+// "duplicate column" error, which is treated as "already applied" —
+// nothing is ever dropped or re-applied.
+db.exec('CREATE TABLE IF NOT EXISTS _migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+const MIGRATIONS = [
+  { id: 'events.live_state', sql: 'ALTER TABLE events ADD COLUMN live_state TEXT' },
+  { id: 'users.parent_id', sql: 'ALTER TABLE users ADD COLUMN parent_id TEXT' },
+  { id: 'users.credit_limit', sql: 'ALTER TABLE users ADD COLUMN credit_limit INTEGER NOT NULL DEFAULT 0' },
+  { id: 'users.commission_pct', sql: 'ALTER TABLE users ADD COLUMN commission_pct REAL NOT NULL DEFAULT 0' },
+  { id: 'users.max_win', sql: 'ALTER TABLE users ADD COLUMN max_win INTEGER' },
+  { id: 'users.is_bot', sql: 'ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0' },
+  { id: 'exchange_offers.market', sql: "ALTER TABLE exchange_offers ADD COLUMN market TEXT NOT NULL DEFAULT 'Match Winner'" },
+  { id: 'exchange_pairs.market', sql: "ALTER TABLE exchange_pairs ADD COLUMN market TEXT NOT NULL DEFAULT 'Match Winner'" },
+  { id: 'exchange_pairs.winner', sql: 'ALTER TABLE exchange_pairs ADD COLUMN winner TEXT' },
+  { id: 'users.role', sql: "ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'" },
+  { id: 'users.blocked', sql: 'ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0' },
+  { id: 'users.max_stake', sql: 'ALTER TABLE users ADD COLUMN max_stake INTEGER' },
+  { id: 'users.vip', sql: 'ALTER TABLE users ADD COLUMN vip INTEGER NOT NULL DEFAULT 0' },
+  { id: 'users.tag', sql: 'ALTER TABLE users ADD COLUMN tag TEXT' },
+];
+for (const m of MIGRATIONS) {
+  if (db.prepare('SELECT id FROM _migrations WHERE id = ?').get(m.id)) continue;
+  try {
+    db.exec(m.sql);
+  } catch (err) {
+    const msg = String(err && err.message ? err.message : err);
+    if (!/duplicate column/i.test(msg)) throw err;
+  }
+  db.prepare('INSERT OR IGNORE INTO _migrations (id, applied_at) VALUES (?, ?)').run(m.id, new Date().toISOString());
 }
 
 // Default admin settings (INSERT OR IGNORE so existing values survive).
@@ -355,4 +336,6 @@ for (const demoEmail of ['demo@sahara.local', 'agent@sahara.local', 'player@saha
   db.prepare('DELETE FROM users WHERE email = ?').run(demoEmail);
 }
 
-module.exports = { db };
+function closeDb() { db.close(); }
+
+module.exports = { db, dbMode, closeDb };

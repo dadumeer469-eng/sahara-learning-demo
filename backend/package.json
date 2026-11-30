@@ -7,11 +7,12 @@
   "private": true,
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test tests/api.test.js tests/realdata.test.js tests/exchange.test.js tests/positions.test.js tests/scraped.test.js tests/scraped-bet-validation.test.js tests/live-all.test.js tests/livepush.test.js tests/admin.test.js tests/agent.test.js tests/admin-payments-roles.test.js"
+    "test": "node --test tests/api.test.js tests/realdata.test.js tests/exchange.test.js tests/positions.test.js tests/scraped.test.js tests/scraped-bet-validation.test.js tests/live-all.test.js tests/livepush.test.js tests/admin.test.js tests/agent.test.js tests/admin-payments-roles.test.js tests/turso.test.js"
   },
   "type": "commonjs",
   "version": "0.1.0",
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "ws": "^8.23.1"
   }
 }
