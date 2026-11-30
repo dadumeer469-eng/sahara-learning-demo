@@ -94,6 +94,69 @@ function changeBalance(user, amount, type, note) {
   return balanceAfter;
 }
 
+// ---- admin settings + audit log (see server/db.js) ----------------------
+// commission_pct is a stored setting only — the exchange stays
+// commission-free as documented; the frontend displays it.
+const SETTING_DEFAULTS = {
+  commission_pct: 0, min_stake: 10, max_stake: 100000,
+  site_max_stake: 100000, maintenance_mode: 0, announcement: '',
+};
+function getSetting(key) {
+  try {
+    const row = db.prepare('SELECT value FROM admin_settings WHERE key = ?').get(key);
+    if (!row) return SETTING_DEFAULTS[key];
+    if (key === 'announcement') return row.value;
+    const n = Number(row.value);
+    return Number.isFinite(n) ? n : SETTING_DEFAULTS[key];
+  } catch { return SETTING_DEFAULTS[key]; }
+}
+function getSettings() {
+  return {
+    commissionPct: getSetting('commission_pct'),
+    minStake: getSetting('min_stake'),
+    maxStake: getSetting('max_stake'),
+    siteMaxStake: getSetting('site_max_stake'),
+    maintenanceMode: getSetting('maintenance_mode') === 1,
+    announcement: getSetting('announcement') || '',
+  };
+}
+// Audit log: best-effort, never throws — a logging failure must never
+// break the admin action it records.
+function logAdmin(admin, action, detail) {
+  try {
+    db.prepare('INSERT INTO admin_audit_log (id, admin_id, admin_email, action, detail, created_at) VALUES (?,?,?,?,?,?)')
+      .run(id('audit'), admin ? admin.id : null, admin ? admin.email : null, action,
+        typeof detail === 'string' ? detail : JSON.stringify(detail ?? ''), nowIso());
+  } catch { /* audit logging must never break the action */ }
+}
+
+// Stake/maintenance enforcement for POST /bets (the exchange enforces
+// the same rules inside server/exchange.js). Returns an {status, error}
+// to send, or null when the stake is allowed.
+function stakeLimitError(user, stakeInt) {
+  const s = getSettings();
+  if (s.maintenanceMode) return { status: 503, error: 'Site is in maintenance mode (demo)' };
+  if (stakeInt < s.minStake) return { status: 400, error: `stake must be at least ${s.minStake} virtual credits` };
+  if (stakeInt > s.maxStake) return { status: 400, error: `stake must be at most ${s.maxStake} virtual credits` };
+  if (user.max_stake != null && stakeInt > user.max_stake) {
+    return { status: 400, error: `stake exceeds your per-account limit of ${user.max_stake} virtual credits` };
+  }
+  return null;
+}
+
+const adminUserRow = (u) => ({
+  id: u.id, email: u.email, username: u.username,
+  balance: u.balance, role: u.role || 'user', blocked: Boolean(u.blocked),
+  createdAt: u.created_at,
+  maxStake: u.max_stake ?? null, vip: Boolean(u.vip), tag: u.tag ?? null,
+});
+const adminBetRow = (r) => ({
+  ...betRow(r), userEmail: r.user_email || null,
+  eventLabel: (r.home && r.away) ? `${r.home} vs ${r.away}` : r.event_id,
+  league: r.league || null,
+});
+const queryParams = (req) => new URL(req.url, 'http://localhost').searchParams;
+
 const eventRow = (r) => {
   const row = {
     id: r.id, sport: r.sport, league: r.league, home: r.home, away: r.away,
@@ -313,6 +376,7 @@ route('POST', '/admin/topup', async (req, res) => {
     return send(res, 400, { error: 'amount must be 1..100000 virtual credits' });
   }
   const balance = changeBalance(target, amount, 'topup', 'Admin demo top-up of play credits (no real payment)');
+  logAdmin(admin, 'topup', `${target.email} +${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -346,6 +410,7 @@ route('POST', '/admin/users', async (req, res) => {
   if (initialBalance > 0) {
     recordTxn(user.id, 'bonus', initialBalance, initialBalance, 'Initial play credits set by admin');
   }
+  logAdmin(admin, 'user.create', `${email} (initial ${initialBalance})`);
   const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
   return send(res, 201, { user: publicUser(fresh) });
 });
@@ -364,6 +429,7 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
     return send(res, 403, { error: 'the admin account and internal bot accounts cannot be blocked (demo)' });
   }
   db.prepare('UPDATE users SET blocked = ? WHERE id = ?').run(b.blocked ? 1 : 0, target.id);
+  logAdmin(admin, b.blocked ? 'user.block' : 'user.unblock', target.email);
   const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
   return send(res, 200, { user: publicUser(fresh) });
 });
@@ -386,6 +452,7 @@ route('POST', '/admin/deduct', async (req, res) => {
     return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
   }
   const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits (demo)');
+  logAdmin(admin, 'deduct', `${target.email} -${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -420,7 +487,494 @@ route('DELETE', '/admin/users/:id', async (req, res, params) => {
     return send(res, 400, { error: 'cannot delete a user with open exchange offers or matched pairs (demo)' });
   }
   db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
+  logAdmin(admin, 'user.delete', target.email);
   return send(res, 200, { success: true });
+});
+
+// ---- NEW ADMIN PANEL endpoints (overview, limits, void, markets,
+//      exposure, top-up requests, promotions, reports, settings, audit)
+//      All admin-only (requireAdmin) except GET /api/settings (public)
+//      and POST /wallet/topup-request (logged-in user, not admin).
+
+// Public settings — the frontend reads limits/maintenance/announcement
+// without logging in. Same shape as GET /admin/settings.
+route('GET', '/api/settings', (req, res) => send(res, 200, getSettings()));
+
+// User-side entry point for a demo top-up: the user asks, the admin
+// approves (POST /admin/topup-requests/:id/approve) or rejects it.
+route('POST', '/wallet/topup-request', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  if (user.role === 'admin') {
+    return send(res, 403, { error: 'admins do not request demo top-ups' });
+  }
+  const b = await readBody(req);
+  const amount = b.amount;
+  if (!Number.isInteger(amount) || amount < 1 || amount > 100000) {
+    return send(res, 400, { error: 'amount must be an integer 1..100000 virtual credits' });
+  }
+  const pending = db.prepare("SELECT id FROM topup_requests WHERE user_id = ? AND status = 'pending'").get(user.id);
+  if (pending) {
+    return send(res, 400, { error: 'you already have a pending top-up request (demo)' });
+  }
+  const request = {
+    id: id('topup-req'), user_id: user.id, amount,
+    status: 'pending', note: typeof b.note === 'string' ? b.note.slice(0, 200) : null,
+    created_at: nowIso(), decided_at: null, decided_by: null,
+  };
+  db.prepare(`INSERT INTO topup_requests (id, user_id, amount, status, note, created_at, decided_at, decided_by)
+              VALUES (?,?,?,?,?,?,?,?)`)
+    .run(request.id, request.user_id, request.amount, request.status, request.note,
+      request.created_at, request.decided_at, request.decided_by);
+  return send(res, 201, { request: topupRequestRow(request, user.email) });
+});
+
+const topupRequestRow = (r, email) => ({
+  id: r.id, userId: r.user_id, userEmail: email || null, amount: r.amount,
+  status: r.status, note: r.note || null, createdAt: r.created_at,
+  decidedAt: r.decided_at || null, decidedBy: r.decided_by || null,
+});
+const promoRow = (r) => ({
+  id: r.id, title: r.title, description: r.description || null,
+  bonusAmount: r.bonus_amount, active: Boolean(r.active),
+  createdAt: r.created_at, createdBy: r.created_by || null,
+});
+
+// GGR (bookmaker only): stakes minus wins. Ledger amounts are SIGNED
+// (bet_stake is negative, bet_win positive), so stakes-minus-wins is
+// -SUM(bet_stake) - SUM(bet_win).
+const ggrSql = (where) => `SELECT COALESCE(-SUM(CASE WHEN type = 'bet_stake' THEN amount END), 0)
+  - COALESCE(SUM(CASE WHEN type = 'bet_win' THEN amount END), 0) AS ggr
+  FROM transactions ${where}`;
+
+route('GET', '/admin/overview', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const totalUsers = db.prepare('SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0').get().c;
+  const activeToday = db.prepare(`
+    SELECT COUNT(*) c FROM (
+      SELECT user_id FROM bets WHERE date(created_at) = date('now')
+      UNION SELECT user_id FROM transactions WHERE date(created_at) = date('now')
+    )`).get().c;
+  const turnover = db.prepare('SELECT COALESCE(SUM(stake), 0) s FROM bets').get().s
+    + db.prepare('SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs').get().s;
+  const turnoverToday = db.prepare("SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE date(created_at) = date('now')").get().s
+    + db.prepare("SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs WHERE date(created_at) = date('now')").get().s;
+  const openBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE status = 'open'").get().c;
+  const openExposure = db.prepare("SELECT COALESCE(SUM(potential_return - stake), 0) s FROM bets WHERE status = 'open'").get().s
+    + db.prepare("SELECT COALESCE(SUM(liability), 0) s FROM exchange_pairs WHERE status = 'open'").get().s;
+  const ggr = db.prepare(ggrSql('')).get().ggr;
+  const ggrToday = db.prepare(ggrSql("WHERE date(created_at) = date('now')")).get().ggr;
+  const eventCounts = { live: 0, upcoming: 0, finished: 0 };
+  for (const r of db.prepare("SELECT status, COUNT(*) c FROM events WHERE id LIKE 'cbz-%' GROUP BY status").all()) {
+    if (r.status in eventCounts) eventCounts[r.status] = r.c;
+  }
+  const txns = db.prepare(`SELECT t.*, u.email AS user_email FROM transactions t
+                            LEFT JOIN users u ON u.id = t.user_id
+                            ORDER BY t.created_at DESC LIMIT 10`).all();
+  const audits = db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT 10').all();
+  const recentActivity = [
+    ...txns.map((t) => ({
+      id: t.id, kind: 'txn',
+      text: `${t.user_email || 'unknown'}: ${t.type} ${t.amount}`,
+      createdAt: t.created_at,
+    })),
+    ...audits.map((a) => ({
+      id: a.id, kind: 'audit',
+      text: `${a.admin_email || 'admin'}: ${a.action}${a.detail ? ` — ${a.detail}` : ''}`,
+      createdAt: a.created_at,
+    })),
+  ].sort((x, y) => (x.createdAt < y.createdAt ? 1 : x.createdAt > y.createdAt ? -1 : 0)).slice(0, 10);
+  return send(res, 200, {
+    totalUsers, activeToday, turnover, turnoverToday, openBets, openExposure,
+    ggr, ggrToday,
+    liveEvents: eventCounts.live, upcomingEvents: eventCounts.upcoming, finishedEvents: eventCounts.finished,
+    recentActivity,
+  });
+});
+
+route('GET', '/admin/users/:id', (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  if (!target || target.is_bot) return send(res, 404, { error: 'user not found' });
+  const bets = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
+                            FROM bets b LEFT JOIN users u ON u.id = b.user_id
+                            LEFT JOIN events e ON e.id = b.event_id
+                            WHERE b.user_id = ? ORDER BY b.created_at DESC LIMIT 100`).all(target.id);
+  const txns = db.prepare('SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(target.id);
+  const exp = db.prepare(`SELECT COALESCE(SUM(stake), 0) AS openStake, COUNT(*) AS openBets,
+                           COALESCE(SUM(potential_return), 0) AS maxPayout
+                           FROM bets WHERE user_id = ? AND status = 'open'`).get(target.id);
+  const escrowHeld = db.prepare(`SELECT COALESCE(SUM(escrow_held), 0) s FROM exchange_offers
+                                  WHERE user_id = ? AND status IN ('open', 'partially_matched')`).get(target.id).s;
+  return send(res, 200, {
+    user: adminUserRow(target),
+    bets: bets.map(adminBetRow),
+    transactions: txns.map(txnRow),
+    exposure: { openStake: exp.openStake, openBets: exp.openBets, maxPayout: exp.maxPayout, escrowHeld },
+  });
+});
+
+route('PATCH', '/admin/users/:id/limits', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'user not found' });
+  if (target.role === 'admin' || target.is_bot) {
+    return send(res, 403, { error: 'limits cannot be set on the admin account or internal bot accounts (demo)' });
+  }
+  const sets = []; const vals = [];
+  if ('maxStake' in b) {
+    const v = b.maxStake;
+    if (v !== null && (!Number.isInteger(v) || (v !== 0 && (v < 1 || v > 1000000)))) {
+      return send(res, 400, { error: 'maxStake must be null, 0 (no limit) or an integer 1..1000000' });
+    }
+    sets.push('max_stake = ?'); vals.push(v === null || v === 0 ? null : v);
+  }
+  if ('vip' in b) {
+    if (typeof b.vip !== 'boolean') return send(res, 400, { error: 'vip must be a boolean' });
+    sets.push('vip = ?'); vals.push(b.vip ? 1 : 0);
+  }
+  if ('tag' in b) {
+    const v = b.tag;
+    if (v !== null && (typeof v !== 'string' || v.length > 30)) {
+      return send(res, 400, { error: 'tag must be null or a string of at most 30 characters' });
+    }
+    sets.push('tag = ?'); vals.push(v);
+  }
+  if (!sets.length) return send(res, 400, { error: 'nothing to update — send maxStake, vip or tag' });
+  db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, target.id);
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+  logAdmin(admin, 'user.limits', `${fresh.email} maxStake=${fresh.max_stake ?? 'none'} vip=${Boolean(fresh.vip)} tag=${fresh.tag ?? ''}`);
+  return send(res, 200, { user: adminUserRow(fresh) });
+});
+
+route('POST', '/admin/bets/:id/void', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
+  if (!reason || reason.length > 200) {
+    return send(res, 400, { error: 'reason is required (1..200 characters)' });
+  }
+  const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
+  if (!bet) return send(res, 404, { error: 'bet not found' });
+  if (bet.status !== 'open') {
+    return send(res, 400, { error: `only open bets can be voided (this bet is ${bet.status})` });
+  }
+  const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
+  if (owner) {
+    changeBalance(owner, bet.stake, 'refund', `Bet ${bet.id} voided by admin: ${reason}`);
+  }
+  db.prepare("UPDATE bets SET status = 'void', settled_at = ? WHERE id = ?").run(nowIso(), bet.id);
+  const fresh = db.prepare('SELECT * FROM bets WHERE id = ?').get(bet.id);
+  logAdmin(admin, 'bet.void', `${bet.id} refunded ${bet.stake} — ${reason}`);
+  return send(res, 200, { bet: betRow(fresh), refunded: bet.stake });
+});
+
+route('GET', '/admin/events', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const status = queryParams(req).get('status');
+  const rows = (status === 'live' || status === 'upcoming' || status === 'finished')
+    ? db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' AND status = ? ORDER BY start_time").all(status)
+    : db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
+  return send(res, 200, rows.map((r) => {
+    let markets = [];
+    try { markets = JSON.parse(r.markets); } catch { markets = []; }
+    return {
+      id: r.id, home: r.home, away: r.away, league: r.league || null,
+      status: r.status, startTime: r.start_time,
+      markets: markets.map((m) => ({
+        name: m.name, kind: m.kind || null, status: m.status,
+        selections: Array.isArray(m.selections) ? m.selections.length : 0,
+      })),
+    };
+  }));
+});
+
+const marketToggle = (toStatus) => async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  await readBody(req);
+  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(String(params.id || ''));
+  if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
+  let markets;
+  try { markets = JSON.parse(ev.markets); } catch { markets = []; }
+  const mkt = markets.find((m) => m.name === params.marketName);
+  if (!mkt) return send(res, 404, { error: 'market not found for this event' });
+  if (toStatus === 'open' && mkt.status === 'settled') {
+    return send(res, 400, { error: 'a settled market cannot be resumed (demo)' });
+  }
+  mkt.status = toStatus;
+  db.prepare('UPDATE events SET markets = ? WHERE id = ?').run(JSON.stringify(markets), ev.id);
+  logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${mkt.name}`);
+  return send(res, 200, { eventId: ev.id, market: mkt.name, status: mkt.status });
+};
+route('POST', '/admin/events/:id/markets/:marketName/suspend', marketToggle('suspended'));
+route('POST', '/admin/events/:id/markets/:marketName/resume', marketToggle('open'));
+
+route('POST', '/admin/events/:id/settle', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(String(params.id || ''));
+  if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
+  if (ev.status === 'finished') return send(res, 400, { error: 'event already finished (demo)' });
+  if (b.void === true) {
+    const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
+    const settled = settleEventVoid(db, changeBalance, ev, { reason });
+    logAdmin(admin, 'event.settle.void', `${ev.id} — ${reason || 'no result'}`);
+    return send(res, 200, { eventId: ev.id, settledBets: settled });
+  }
+  const winner = typeof b.winner === 'string' ? b.winner.trim() : '';
+  if (!winner) return send(res, 400, { error: 'winner is required (or void: true)' });
+  const homeScore = Number.isFinite(Number(b.homeScore)) ? Number(b.homeScore) : undefined;
+  const awayScore = Number.isFinite(Number(b.awayScore)) ? Number(b.awayScore) : undefined;
+  const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
+  logAdmin(admin, 'event.settle', `${ev.id} winner=${winner}`);
+  return send(res, 200, { eventId: ev.id, winner, settledBets: settled });
+});
+
+route('GET', '/admin/exposure', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const events = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
+  const perEvent = events.map((ev) => {
+    const bets = db.prepare(`SELECT COUNT(*) AS openBets, COALESCE(SUM(stake), 0) AS staked,
+                              COALESCE(SUM(potential_return - stake), 0) AS maxPayout
+                              FROM bets WHERE event_id = ? AND status = 'open'`).get(ev.id);
+    const pairLiability = db.prepare(`SELECT COALESCE(SUM(liability), 0) s FROM exchange_pairs
+                                       WHERE event_id = ? AND status = 'open'`).get(ev.id).s;
+    return {
+      eventId: ev.id, label: `${ev.home} vs ${ev.away}`, league: ev.league || null,
+      status: ev.status, openBets: bets.openBets, staked: bets.staked,
+      maxPayout: bets.maxPayout, pairLiability,
+      exposure: bets.maxPayout + pairLiability,
+    };
+  });
+  // Top backers: open bookmaker stakes + open exchange pairs (backer
+  // risks the stake, layer risks the liability). Exposure here is the
+  // potential profit at risk: bets (potential_return - stake), pairs
+  // backer liability / layer stake. Bots excluded.
+  const backers = new Map();
+  const add = (email, stake, exposure) => {
+    if (!email) return;
+    const cur = backers.get(email) || { email, openStake: 0, exposure: 0 };
+    cur.openStake += stake; cur.exposure += exposure;
+    backers.set(email, cur);
+  };
+  for (const r of db.prepare(`SELECT b.stake, b.potential_return, u.email FROM bets b
+                               JOIN users u ON u.id = b.user_id
+                               WHERE b.status = 'open' AND COALESCE(u.is_bot, 0) = 0`).all()) {
+    add(r.email, r.stake, r.potential_return - r.stake);
+  }
+  for (const r of db.prepare(`SELECT p.stake, p.liability, ub.email AS backer_email, ul.email AS layer_email,
+                               ub.is_bot AS backer_bot, ul.is_bot AS layer_bot
+                               FROM exchange_pairs p
+                               LEFT JOIN users ub ON ub.id = p.backer_id
+                               LEFT JOIN users ul ON ul.id = p.layer_id
+                               WHERE p.status = 'open'`).all()) {
+    if (!r.backer_bot) add(r.backer_email, r.stake, r.liability);
+    if (!r.layer_bot) add(r.layer_email, r.liability, r.stake);
+  }
+  const topBackers = [...backers.values()].sort((a, b) => b.openStake - a.openStake).slice(0, 10);
+  return send(res, 200, {
+    totalExposure: perEvent.reduce((s, e) => s + e.exposure, 0),
+    perEvent, topBackers,
+  });
+});
+
+route('GET', '/admin/topup-requests', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const status = queryParams(req).get('status');
+  const rows = (status === 'pending' || status === 'approved' || status === 'rejected')
+    ? db.prepare(`SELECT t.*, u.email AS user_email FROM topup_requests t
+                   LEFT JOIN users u ON u.id = t.user_id WHERE t.status = ? ORDER BY t.created_at DESC`).all(status)
+    : db.prepare(`SELECT t.*, u.email AS user_email FROM topup_requests t
+                   LEFT JOIN users u ON u.id = t.user_id ORDER BY t.created_at DESC`).all();
+  return send(res, 200, rows.map((r) => topupRequestRow(r, r.user_email)));
+});
+
+route('POST', '/admin/topup-requests/:id/approve', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  await readBody(req);
+  const request = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(String(params.id || ''));
+  if (!request) return send(res, 404, { error: 'top-up request not found' });
+  if (request.status !== 'pending') {
+    return send(res, 400, { error: `only pending requests can be approved (this one is ${request.status})` });
+  }
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(request.user_id);
+  if (!target) return send(res, 400, { error: 'user not found' });
+  const balance = changeBalance(target, request.amount, 'topup', 'Approved demo top-up request');
+  db.prepare('UPDATE topup_requests SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?')
+    .run('approved', nowIso(), admin.email, request.id);
+  const fresh = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(request.id);
+  logAdmin(admin, 'topup.approve', `${target.email} +${request.amount}`);
+  return send(res, 200, { request: topupRequestRow(fresh, target.email), balance });
+});
+
+route('POST', '/admin/topup-requests/:id/reject', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  if (b.note !== undefined && (typeof b.note !== 'string' || b.note.length > 200)) {
+    return send(res, 400, { error: 'note must be a string of at most 200 characters' });
+  }
+  const request = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(String(params.id || ''));
+  if (!request) return send(res, 404, { error: 'top-up request not found' });
+  if (request.status !== 'pending') {
+    return send(res, 400, { error: `only pending requests can be rejected (this one is ${request.status})` });
+  }
+  db.prepare('UPDATE topup_requests SET status = ?, note = ?, decided_at = ?, decided_by = ? WHERE id = ?')
+    .run('rejected', typeof b.note === 'string' ? b.note : request.note, nowIso(), admin.email, request.id);
+  const fresh = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(request.id);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(request.user_id);
+  logAdmin(admin, 'topup.reject', `${target ? target.email : request.user_id} ${request.amount}`);
+  return send(res, 200, { request: topupRequestRow(fresh, target ? target.email : null) });
+});
+
+route('GET', '/admin/promotions', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const rows = db.prepare('SELECT * FROM promotions ORDER BY created_at DESC').all();
+  return send(res, 200, rows.map(promoRow));
+});
+
+route('POST', '/admin/promotions', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const title = typeof b.title === 'string' ? b.title.trim() : '';
+  if (!title || title.length > 80) {
+    return send(res, 400, { error: 'title is required (1..80 characters)' });
+  }
+  if (b.description !== undefined && (typeof b.description !== 'string' || b.description.length > 300)) {
+    return send(res, 400, { error: 'description must be a string of at most 300 characters' });
+  }
+  if (!Number.isInteger(b.bonusAmount) || b.bonusAmount < 1 || b.bonusAmount > 100000) {
+    return send(res, 400, { error: 'bonusAmount must be an integer 1..100000 virtual credits' });
+  }
+  const promo = {
+    id: id('promo'), title, description: typeof b.description === 'string' ? b.description : null,
+    bonus_amount: b.bonusAmount, active: 1, created_at: nowIso(), created_by: admin.email,
+  };
+  db.prepare(`INSERT INTO promotions (id, title, description, bonus_amount, active, created_at, created_by)
+              VALUES (?,?,?,?,?,?,?)`)
+    .run(promo.id, promo.title, promo.description, promo.bonus_amount, promo.active, promo.created_at, promo.created_by);
+  logAdmin(admin, 'promo.create', `${title} bonus ${b.bonusAmount}`);
+  return send(res, 201, { promotion: promoRow(promo) });
+});
+
+route('PATCH', '/admin/promotions/:id', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  if (typeof b.active !== 'boolean') {
+    return send(res, 400, { error: 'active must be a boolean' });
+  }
+  const promo = db.prepare('SELECT * FROM promotions WHERE id = ?').get(String(params.id || ''));
+  if (!promo) return send(res, 404, { error: 'promotion not found' });
+  db.prepare('UPDATE promotions SET active = ? WHERE id = ?').run(b.active ? 1 : 0, promo.id);
+  const fresh = db.prepare('SELECT * FROM promotions WHERE id = ?').get(promo.id);
+  logAdmin(admin, 'promo.update', `${fresh.title} active=${b.active}`);
+  return send(res, 200, { promotion: promoRow(fresh) });
+});
+
+route('POST', '/admin/promotions/:id/grant', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const promo = db.prepare('SELECT * FROM promotions WHERE id = ?').get(String(params.id || ''));
+  if (!promo) return send(res, 404, { error: 'promotion not found' });
+  if (!promo.active) return send(res, 400, { error: 'promotion is not active (demo)' });
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
+  if (!target || target.is_bot || target.role === 'admin') {
+    return send(res, 400, { error: 'cannot grant a promotion to this user (demo)' });
+  }
+  const already = db.prepare('SELECT 1 FROM promo_grants WHERE promotion_id = ? AND user_id = ?')
+    .get(promo.id, target.id);
+  if (already) return send(res, 400, { error: 'this promotion was already granted to this user (demo)' });
+  const balance = changeBalance(target, promo.bonus_amount, 'bonus', `Promo: ${promo.title}`);
+  db.prepare('INSERT INTO promo_grants (promotion_id, user_id, created_at) VALUES (?,?,?)')
+    .run(promo.id, target.id, nowIso());
+  logAdmin(admin, 'promo.grant', `${promo.title} -> ${target.email} +${promo.bonus_amount}`);
+  return send(res, 200, { userId: target.id, email: target.email, balance });
+});
+
+route('GET', '/admin/reports', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const daysParam = Number(queryParams(req).get('days'));
+  const days = daysParam === 7 || daysParam === 30 || daysParam === 90 ? daysParam : 30;
+  const startDate = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
+  const daily = [];
+  for (let i = days - 1; i >= 0; i -= 1) {
+    daily.push({ date: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10), turnover: 0, ggr: 0, bets: 0 });
+  }
+  const byDate = new Map(daily.map((d) => [d.date, d]));
+  for (const r of db.prepare(`SELECT date(created_at) AS d, COALESCE(SUM(stake), 0) AS s, COUNT(*) AS c
+                               FROM bets WHERE date(created_at) >= ? GROUP BY d`).all(startDate)) {
+    const row = byDate.get(r.d); if (row) { row.turnover += r.s; row.bets += r.c; }
+  }
+  for (const r of db.prepare(`SELECT date(created_at) AS d, COALESCE(SUM(stake), 0) AS s
+                               FROM exchange_pairs WHERE date(created_at) >= ? GROUP BY d`).all(startDate)) {
+    const row = byDate.get(r.d); if (row) row.turnover += r.s;
+  }
+  for (const r of db.prepare(`SELECT date(created_at) AS d,
+                               COALESCE(-SUM(CASE WHEN type = 'bet_stake' THEN amount END), 0)
+                               - COALESCE(SUM(CASE WHEN type = 'bet_win' THEN amount END), 0) AS g
+                               FROM transactions WHERE type IN ('bet_stake', 'bet_win')
+                               AND date(created_at) >= ? GROUP BY d`).all(startDate)) {
+    const row = byDate.get(r.d); if (row) row.ggr = r.g;
+  }
+  const netSql = `SELECT u.email AS email,
+    COALESCE(SUM(CASE WHEN t.type = 'bet_win' THEN t.amount WHEN t.type = 'bet_stake' THEN t.amount ELSE 0 END), 0) AS net
+    FROM transactions t JOIN users u ON u.id = t.user_id
+    WHERE t.type IN ('bet_stake', 'bet_win') AND COALESCE(u.is_bot, 0) = 0
+    AND date(t.created_at) >= ? GROUP BY u.id, u.email`;
+  // Net uses signed ledger amounts (bet_stake negative, bet_win
+  // positive), so net = SUM(bet_win) + SUM(bet_stake) = wins - stakes.
+  const topWinners = db.prepare(`${netSql} HAVING net > 0 ORDER BY net DESC LIMIT 10`).all(startDate)
+    .map((r) => ({ email: r.email, net: r.net }));
+  const topLosers = db.prepare(`${netSql} HAVING net < 0 ORDER BY net ASC LIMIT 10`).all(startDate)
+    .map((r) => ({ email: r.email, net: r.net }));
+  return send(res, 200, { daily, topWinners, topLosers });
+});
+
+const SETTING_VALIDATORS = {
+  commission_pct: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 50,
+  min_stake: (v) => Number.isInteger(v) && v >= 1 && v <= 10000,
+  max_stake: (v) => Number.isInteger(v) && v >= 1 && v <= 1000000,
+  site_max_stake: (v) => Number.isInteger(v) && v >= 1 && v <= 1000000,
+  maintenance_mode: (v) => v === 0 || v === 1 || typeof v === 'boolean',
+  announcement: (v) => typeof v === 'string' && v.length <= 200,
+};
+
+route('GET', '/admin/settings', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  return send(res, 200, getSettings());
+});
+
+route('POST', '/admin/settings', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const key = String(b.key || '');
+  if (!(key in SETTING_VALIDATORS)) {
+    return send(res, 400, { error: 'unknown setting key (demo)' });
+  }
+  if (!SETTING_VALIDATORS[key](b.value)) {
+    return send(res, 400, { error: `invalid value for ${key}` });
+  }
+  const stored = key === 'maintenance_mode' ? (b.value === true || b.value === 1 ? 1 : 0) : b.value;
+  const newMin = key === 'min_stake' ? stored : getSetting('min_stake');
+  const newMax = key === 'max_stake' ? stored : getSetting('max_stake');
+  if (newMin > newMax) {
+    return send(res, 400, { error: 'min_stake must be <= max_stake' });
+  }
+  db.prepare(`INSERT INTO admin_settings (key, value) VALUES (?, ?)
+              ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+    .run(key, String(stored));
+  logAdmin(admin, 'settings.update', `${key}=${stored}`);
+  return send(res, 200, { settings: getSettings() });
+});
+
+route('GET', '/admin/audit-log', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const raw = Number(queryParams(req).get('limit'));
+  const limit = Number.isFinite(raw) ? Math.min(500, Math.max(1, Math.floor(raw))) : 100;
+  const rows = db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT ?').all(limit);
+  return send(res, 200, rows.map((r) => ({
+    id: r.id, adminEmail: r.admin_email || null, action: r.action,
+    detail: r.detail || null, createdAt: r.created_at,
+  })));
 });
 
 // ---- sports events + betting (demo API surface; the frontend opens an
@@ -447,6 +1001,10 @@ route('POST', '/bets', async (req, res) => {
   const b = await readBody(req);
   const { eventId, market = '1X2', selection, stake } = b;
   const stakeInt = Math.floor(Number(stake));
+  // Maintenance blocks new bets before anything else.
+  if (getSetting('maintenance_mode') === 1) {
+    return send(res, 503, { error: 'Site is in maintenance mode (demo)' });
+  }
   const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId || '');
   if (!ev) return send(res, 404, { error: 'event not found' });
   // REAL matches only — simulated/seeded fake events were removed on
@@ -461,15 +1019,18 @@ route('POST', '/bets', async (req, res) => {
     return send(res, 400, { error: 'event is not open for betting (demo)' });
   }
   const markets = JSON.parse(ev.markets);
-  // Match the named market among OPEN markets (settled fancy markets stay
-  // visible in the response but take no bets). No silent fallback to a
-  // different market when a name was given — that would mis-book the bet.
-  const mkt = markets.find((m) => m.name === market && m.status !== 'settled')
-    || (b.market ? null : markets[0]);
+  // Match the named market among markets with status EXACTLY 'open' —
+  // a suspended market takes no bets. No silent fallback to a different
+  // market when a name was given; the unnamed fallback (markets[0])
+  // must itself be open.
+  const mkt = markets.find((m) => m.name === market && m.status === 'open')
+    || (b.market ? null : (markets[0] && markets[0].status === 'open' ? markets[0] : null));
   if (!mkt) return send(res, 400, { error: 'market not available for this event' });
   const sel = mkt.selections.find((s) => s.name === selection);
   if (!sel) return send(res, 400, { error: 'selection not available for this event' });
   if (!stakeInt || stakeInt <= 0) return send(res, 400, { error: 'stake must be a positive number of play credits' });
+  const limitErr = stakeLimitError(user, stakeInt);
+  if (limitErr) return send(res, limitErr.status, { error: limitErr.error });
   if (stakeInt > user.balance) return send(res, 400, { error: 'Insufficient virtual balance — top up demo credits first' });
   const bet = {
     id: id('bet'), user_id: user.id, event_id: ev.id, market: mkt.name, selection: sel.name,

@@ -83,7 +83,37 @@ const freshUser = (db, userId) => db.prepare('SELECT * FROM users WHERE id = ?')
 function matchWinnerMarket(ev) {
   let markets;
   try { markets = JSON.parse(ev.markets); } catch { return null; }
-  return markets.find((m) => m.name === 'Match Winner' && m.status !== 'settled') || null;
+  // Only an exactly-'open' market takes new offers: a 'suspended' (or
+  // 'settled') Match Winner blocks offers and bot liquidity.
+  return markets.find((m) => m.name === 'Match Winner' && m.status === 'open') || null;
+}
+
+// Admin settings read straight from the admin_settings table (same
+// defaults as server/db.js seeds). The exchange module has no access to
+// the HTTP layer's helpers, so this small reader lives here.
+function adminSetting(db, key, def) {
+  try {
+    const row = db.prepare('SELECT value FROM admin_settings WHERE key = ?').get(key);
+    if (!row) return def;
+    const n = Number(row.value);
+    return Number.isFinite(n) ? n : def;
+  } catch { return def; }
+}
+
+// Stake/maintenance enforcement shared by createOffer (users and the
+// liquidity bots — bots are caught by refreshBotLiquidity, so a
+// maintenance window simply leaves the book as it is).
+function enforceStakeLimits(db, user, stake) {
+  if (adminSetting(db, 'maintenance_mode', 0) === 1) {
+    throw new HttpError(503, 'Site is in maintenance mode (demo)');
+  }
+  const min = adminSetting(db, 'min_stake', 10);
+  const max = adminSetting(db, 'max_stake', 100000);
+  if (stake < min) throw new HttpError(400, `stake must be at least ${min} virtual credits`);
+  if (stake > max) throw new HttpError(400, `stake must be at most ${max} virtual credits`);
+  if (user && user.max_stake != null && stake > user.max_stake) {
+    throw new HttpError(400, `stake exceeds your per-account limit of ${user.max_stake} virtual credits`);
+  }
 }
 
 // ------------------------------------------------------------ matching
@@ -167,6 +197,7 @@ function createOffer(db, changeBalance, user, input) {
     throw new HttpError(400, 'odds must be between 1.01 and 1000');
   }
   if (!stake || stake <= 0) throw new HttpError(400, 'stake must be a positive number of play credits');
+  enforceStakeLimits(db, user, stake);
   const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId || '');
   if (!ev) throw new HttpError(404, 'event not found');
   // REAL matches only — same rule as the bookmaker flow.

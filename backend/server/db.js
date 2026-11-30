@@ -111,6 +111,46 @@ CREATE TABLE IF NOT EXISTS exchange_pairs (
   created_at TEXT NOT NULL,
   settled_at TEXT
 );
+-- ------------------------------------------------------------ admin panel
+-- Admin settings (key/value), audit log, demo top-up requests and
+-- promotions. All virtual play credits only — no real money anywhere.
+CREATE TABLE IF NOT EXISTS admin_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS admin_audit_log (
+  id TEXT PRIMARY KEY,
+  admin_id TEXT,
+  admin_email TEXT,
+  action TEXT NOT NULL,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS topup_requests (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',      -- pending | approved | rejected
+  note TEXT,
+  created_at TEXT NOT NULL,
+  decided_at TEXT,
+  decided_by TEXT
+);
+CREATE TABLE IF NOT EXISTS promotions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  description TEXT,
+  bonus_amount INTEGER NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  created_by TEXT
+);
+CREATE TABLE IF NOT EXISTS promo_grants (
+  promotion_id TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (promotion_id, user_id)
+);
 `);
 
 // Migration for DBs created before the simulated live-cricket engine:
@@ -145,6 +185,30 @@ if (!userCols.includes('role')) {
 const blockedCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
 if (!blockedCols.includes('blocked')) {
   db.exec('ALTER TABLE users ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0');
+}
+
+// Migration: per-user admin limits (admin panel) — max_stake (NULL = no
+// per-user cap), vip flag and a short free-text tag.
+const limitCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+if (!limitCols.includes('max_stake')) {
+  db.exec('ALTER TABLE users ADD COLUMN max_stake INTEGER');
+}
+if (!limitCols.includes('vip')) {
+  db.exec('ALTER TABLE users ADD COLUMN vip INTEGER NOT NULL DEFAULT 0');
+}
+if (!limitCols.includes('tag')) {
+  db.exec('ALTER TABLE users ADD COLUMN tag TEXT');
+}
+
+// Default admin settings (INSERT OR IGNORE so existing values survive).
+// commission_pct is stored only — the exchange stays commission-free as
+// documented; the frontend displays it. min/max stake bound POST /bets
+// and exchange offers; maintenance_mode blocks new bets/offers.
+for (const [k, v] of [
+  ['commission_pct', '0'], ['min_stake', '10'], ['max_stake', '100000'],
+  ['site_max_stake', '100000'], ['maintenance_mode', '0'], ['announcement', ''],
+]) {
+  db.prepare('INSERT OR IGNORE INTO admin_settings (key, value) VALUES (?, ?)').run(k, v);
 }
 
 // NOTE (2026-11-30, Meer's order): the hand-seeded fake fixtures are no
