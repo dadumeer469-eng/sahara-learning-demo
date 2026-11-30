@@ -1,0 +1,74 @@
+[
+ {
+  "start_pkt": "2026-11-30T14:30:00+05:00",
+  "format": "T20",
+  "series": "Indian Softball Cricket League 2026",
+  "desc": "18th Match, Group B",
+  "team1": "UP Kings",
+  "team2": "Bihar Rising",
+  "state": "Preview"
+ },
+ {
+  "start_pkt": "2026-11-30T16:00:00+05:00",
+  "format": "T20",
+  "series": "Syed Mushtaq Ali Trophy Elite 2026",
+  "desc": "4th Match, Super League, Group A",
+  "team1": "Baroda",
+  "team2": "Delhi",
+  "state": "Preview"
+ },
+ {
+  "start_pkt": "2026-11-30T16:30:00+05:00",
+  "format": "T20",
+  "series": "Indian Softball Cricket League 2026",
+  "desc": "19th Match, Group B",
+  "team1": "JK Northern Warriors",
+  "team2": "Haryana Phoenix",
+  "state": "Preview"
+ },
+ {
+  "start_pkt": "2026-11-30T18:30:00+05:00",
+  "format": "T20",
+  "series": "Indian Softball Cricket League 2026",
+  "desc": "20th Match, Group B",
+  "team1": "Chandigarh Royal Strikers",
+  "team2": "Telangana Singhams",
+  "state": "Preview"
+ },
+ {
+  "start_pkt": "2026-11-30T18:30:00+05:00",
+  "format": "T20",
+  "series": "Indian Softball Cricket League 2026",
+  "desc": "21st Match, Group B",
+  "team1": "Andaman Admirals",
+  "team2": "JK Northern Warriors",
+  "state": "Preview"
+ },
+ {
+  "start_pkt": "2026-11-30T19:30:00+05:00",
+  "format": "T20",
+  "series": "ILT20 026",
+  "desc": "13th Match",
+  "team1": "Abu Dhabi Knight Riders",
+  "team2": "MI Emirates",
+  "state": "Preview"
+ },
+ {
+  "start_pkt": "2026-12-01T13:00:00+05:00",
+  "format": "ODI",
+  "series": "England Lions tour of South Africa, 2026",
+  "desc": "1st Unofficial ODI",
+  "team1": "South Africa A",
+  "team2": "England Lions",
+  "state": "Preview"
+ },
+ {
+  "start_pkt": "2026-12-01T13:10:00+05:00",
+  "format": "T20",
+  "series": "WBBL 2026",
+  "desc": "Knockout",
+  "team1": "Melbourne Renegades Women",
+  "team2": "Brisbane Heat Women",
+  "state": "Preview"
+ }
+]

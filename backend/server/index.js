@@ -1,0 +1,536 @@
+'use strict';
+// ===========================================================================
+// SAHARA LEARNING BACKEND — demo/teaching server for the sahara-frontend UI.
+//
+// *** VIRTUAL PLAY CREDITS ONLY. NO REAL MONEY. ***
+// There are deliberately NO payment gateways, NO real deposit/withdraw,
+// NO crypto rails and NO links to real betting services in this codebase.
+// The "wallet" is an integer of fake credits in a local SQLite file.
+//
+// Zero external dependencies: node:http + node:sqlite + node:crypto.
+// Run:  npm start        (PORT env, default 4000)
+// ===========================================================================
+const http = require('node:http');
+const crypto = require('node:crypto');
+const { db } = require('./db');
+const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
+const { CASINO_GAMES, PROMOTIONS, CATEGORIES, RANKING } = require('./seed');
+const { settleEvent, settleEventVoid, settleLineBets } = require('./settle');
+const { createRealDataPoller } = require('./realdata');
+const exchange = require('./exchange');
+
+const PORT = process.env.PORT || 4000;
+const id = (p) => `${p}-${crypto.randomUUID().slice(0, 8)}`;
+const nowIso = () => new Date().toISOString();
+
+// ---------------------------------------------------------------- helpers
+function send(res, status, body) {
+  const data = JSON.stringify(body);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+  });
+  res.end(data);
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      try { resolve(raw ? JSON.parse(raw) : {}); } catch { resolve({}); } // multipart etc. -> {}
+    });
+    req.on('error', () => resolve({}));
+  });
+}
+
+function publicUser(u) {
+  return {
+    id: u.id, email: u.email, username: u.username,
+    firstname: u.firstname, lastname: u.lastname,
+    displayName: `${u.firstname || ''} ${u.lastname || ''}`.trim() || u.username,
+    country: u.country, currency: u.currency, role: 'user',
+    balance: u.balance, // virtual play credits
+    isVirtualAccount: true,
+    createdAt: u.created_at,
+  };
+}
+
+function getUser(req) {
+  const payload = verifyToken(req.headers.authorization);
+  if (!payload) return null;
+  return db.prepare('SELECT * FROM users WHERE id = ?').get(payload.sub) || null;
+}
+
+function requireUser(req, res) {
+  const user = getUser(req);
+  if (!user) { send(res, 401, { error: 'Unauthorized — login required (demo auth)' }); return null; }
+  return user;
+}
+
+function recordTxn(userId, type, amount, balanceAfter, note) {
+  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(id('txn'), userId, type, amount, balanceAfter, note, nowIso());
+}
+
+function changeBalance(user, amount, type, note) {
+  const balanceAfter = user.balance + amount;
+  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
+  recordTxn(user.id, type, amount, balanceAfter, note);
+  return balanceAfter;
+}
+
+const eventRow = (r) => {
+  const row = {
+    id: r.id, sport: r.sport, league: r.league, home: r.home, away: r.away,
+    startTime: r.start_time, status: r.status,
+    result: r.result ? JSON.parse(r.result) : null,
+    markets: JSON.parse(r.markets),
+  };
+  if (r.live_state) {
+    const st = JSON.parse(r.live_state);
+    if (st.real) {
+      // REAL match (Cricbuzz feed, see realdata.js): cricket innings-array
+      // score + the feed's own status text. Clearly flagged real.
+      row.real = true;
+      row.simulated = false;
+      row.live = r.status === 'live';
+      row.score = st.score;
+      row.statusText = st.statusText;
+      row.matchFormat = st.matchFormat;
+      row.matchDesc = st.matchDesc;
+      row.venue = st.venue;
+    } else {
+      // Simulated live-cricket matches carry a live score snapshot (live.js).
+      row.live = r.status === 'live';
+      row.simulated = true;
+      row.score = st;
+    }
+  }
+  return row;
+};
+
+// Real cricket data poller (Cricbuzz unofficial JSON — see realdata.js).
+// Polls every 30 s (the feed's own CDN cache floor), upserts real
+// fixtures/live scores/results into the events table (ids "cbz-*"),
+// prices them with our own demo odds model and settles finished matches
+// through the same shared settlement logic.
+// Started only when this file is run as the server; SAHARA_REAL=0 disables.
+//
+// NOTE (2026-11-30, Meer's direct order): the simulated live-cricket
+// engine and the hand-seeded fake fixtures were REMOVED. Only real
+// matches are served — "jo match real me chal rahi hai wahi chale,
+// fake koi bhi nhi."
+const realdata = createRealDataPoller({
+  db, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+  // After every successful feed ingest, the exchange's two disclosed
+  // liquidity bots re-post their standing offers around the fresh model
+  // odds (server/exchange.js). Demo liquidity only — play credits.
+  onPoll: () => exchange.refreshBotLiquidity(db, changeBalance),
+});
+const betRow = (r) => ({
+  id: r.id, eventId: r.event_id, market: r.market, selection: r.selection,
+  odds: r.odds, stake: r.stake, potentialReturn: r.potential_return,
+  status: r.status, createdAt: r.created_at, settledAt: r.settled_at,
+  currency: 'DEMO', virtual: true,
+});
+const txnRow = (r) => ({
+  id: r.id, type: r.type, amount: r.amount, balanceAfter: r.balance_after,
+  note: r.note, dueDate: r.created_at, createdAt: r.created_at,
+  status: 'completed', currency: 'DEMO', virtual: true,
+});
+
+// ---------------------------------------------------------------- routes
+const routes = [];
+const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
+
+// ---- health / info
+route('GET', '/', (req, res) => send(res, 200, {
+  name: 'sahara-learning-backend', demo: true, virtualCreditsOnly: true,
+  note: 'Learning demo. All balances are fake play credits. No real money, no payments.',
+  realData: realdata.status(),
+  exchange: { market: 'Match Winner', note: 'Back/lay exchange between users, play credits in escrow; two disclosed bot accounts (is_bot) provide demo liquidity.' },
+}));
+
+// ---- auth (frontend: /auth/login, /auth/register, /auth/me, /auth/logout)
+route('POST', '/auth/register', async (req, res) => {
+  const b = await readBody(req);
+  const { email, password, firstname = '', lastname = '', username = '', country = '', currency = 'DEMO' } = b;
+  if (!email || !password) return send(res, 400, { error: 'email and password are required' });
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+    return send(res, 400, { error: 'An account with this email already exists (demo)' });
+  }
+  const user = {
+    id: id('user'), email, username: username || String(email).split('@')[0],
+    firstname, lastname, country, currency, balance: 5000, created_at: nowIso(),
+  };
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(user.id, user.email, user.username, user.firstname, user.lastname, user.country, user.currency,
+      hashPassword(password), user.balance, user.created_at);
+  recordTxn(user.id, 'bonus', 5000, 5000, 'Welcome play credits (virtual, demo only)');
+  return send(res, 201, { accessToken: signToken(user), user: publicUser(user) });
+});
+
+route('POST', '/auth/login', async (req, res) => {
+  const b = await readBody(req);
+  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(b.email || '');
+  if (!user || !verifyPassword(b.password || '', user.password_hash)) {
+    return send(res, 401, { error: 'Invalid email or password (demo auth)' });
+  }
+  return send(res, 200, { accessToken: signToken(user), user: publicUser(user) });
+});
+
+route('GET', '/auth/me', (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  return send(res, 200, { user: publicUser(user) });
+});
+
+route('POST', '/auth/logout', (req, res) => send(res, 200, { success: true, note: 'Demo JWT is stateless; the frontend discards the token.' }));
+
+// ---- profile (frontend: PUT /users/:id, POST /users/categories)
+route('PUT', '/users/:userId', async (req, res, params) => {
+  const user = requireUser(req, res); if (!user) return;
+  if (params.userId !== user.id) return send(res, 403, { error: 'Can only update your own demo profile' });
+  const b = await readBody(req); // frontend sends multipart; demo accepts JSON fields, ignores uploads
+  const fields = ['firstname', 'lastname', 'username', 'country'];
+  const sets = fields.filter((f) => typeof b[f] === 'string');
+  if (sets.length) {
+    db.prepare(`UPDATE users SET ${sets.map((f) => `${f} = ?`).join(', ')} WHERE id = ?`)
+      .run(...sets.map((f) => b[f]), user.id);
+  }
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  return send(res, 200, { user: publicUser(fresh) });
+});
+
+route('POST', '/users/categories', (req, res) => send(res, 200, CATEGORIES));
+
+// ---- wallet (VIRTUAL play credits only) + frontend transactions endpoint
+route('GET', '/wallet', (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  return send(res, 200, { balance: user.balance, currency: 'DEMO', virtual: true,
+    note: 'Play credits only — not real money, cannot be withdrawn.' });
+});
+
+route('POST', '/wallet/topup', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  const amount = Math.floor(Number(b.amount));
+  if (!amount || amount <= 0 || amount > 100000) {
+    return send(res, 400, { error: 'amount must be 1..100000 virtual credits' });
+  }
+  const balance = changeBalance(user, amount, 'topup', 'Demo top-up of play credits (no real payment)');
+  return send(res, 200, { balance, currency: 'DEMO', virtual: true });
+});
+
+const myTransactions = (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const rows = db.prepare('SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC').all(user.id);
+  return send(res, 200, rows.map(txnRow));
+};
+route('GET', '/wallet/transactions', myTransactions);
+route('POST', '/users/getTransaction', myTransactions); // exact frontend endpoint
+
+route('POST', '/users/mailsend', async (req, res) => {
+  await readBody(req);
+  return send(res, 200, { success: true, mocked: true, note: 'Demo: no email is actually sent.' });
+});
+
+// ---- sports events + betting (demo API surface; the frontend opens an
+//      external sportsbook via /sportsbook/callback/open, mocked below)
+route('GET', '/sports/events', (req, res) => {
+  // REAL matches only (ids "cbz-*", from the Cricbuzz feed). Simulated and
+  // hand-seeded fake fixtures were removed on Meer's order (2026-11-30)
+  // and are filtered out here even if stale rows linger in the DB.
+  const rows = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
+  return send(res, 200, rows.map(eventRow));
+});
+
+route('GET', '/sports/events/:eventId', (req, res, params) => {
+  if (!params.eventId.startsWith('cbz-')) {
+    return send(res, 404, { error: 'event not found (only real matches are served)' });
+  }
+  const row = db.prepare('SELECT * FROM events WHERE id = ?').get(params.eventId);
+  if (!row) return send(res, 404, { error: 'event not found' });
+  return send(res, 200, eventRow(row));
+});
+
+route('POST', '/bets', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  const { eventId, market = '1X2', selection, stake } = b;
+  const stakeInt = Math.floor(Number(stake));
+  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId || '');
+  if (!ev) return send(res, 404, { error: 'event not found' });
+  // REAL matches only — simulated/seeded fake events were removed on
+  // Meer's order (2026-11-30) and can no longer take bets.
+  if (!ev.id.startsWith('cbz-')) {
+    return send(res, 400, { error: 'only real matches are open for betting (demo)' });
+  }
+  // Bets are accepted on upcoming events AND on live (in-play) real
+  // matches. Odds are locked at placement time.
+  if (ev.status === 'finished') return send(res, 400, { error: 'event already finished (demo)' });
+  if (ev.status !== 'upcoming' && ev.status !== 'live') {
+    return send(res, 400, { error: 'event is not open for betting (demo)' });
+  }
+  const markets = JSON.parse(ev.markets);
+  // Match the named market among OPEN markets (settled fancy markets stay
+  // visible in the response but take no bets). No silent fallback to a
+  // different market when a name was given — that would mis-book the bet.
+  const mkt = markets.find((m) => m.name === market && m.status !== 'settled')
+    || (b.market ? null : markets[0]);
+  if (!mkt) return send(res, 400, { error: 'market not available for this event' });
+  const sel = mkt.selections.find((s) => s.name === selection);
+  if (!sel) return send(res, 400, { error: 'selection not available for this event' });
+  if (!stakeInt || stakeInt <= 0) return send(res, 400, { error: 'stake must be a positive number of play credits' });
+  if (stakeInt > user.balance) return send(res, 400, { error: 'Insufficient virtual balance — top up demo credits first' });
+  const bet = {
+    id: id('bet'), user_id: user.id, event_id: ev.id, market: mkt.name, selection: sel.name,
+    odds: sel.odds, stake: stakeInt, potential_return: Math.round(stakeInt * sel.odds * 100) / 100,
+    status: 'open', created_at: nowIso(), settled_at: null,
+  };
+  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(bet.id, bet.user_id, bet.event_id, bet.market, bet.selection, bet.odds, bet.stake, bet.potential_return, bet.status, bet.created_at);
+  const balance = changeBalance(user, -stakeInt, 'bet_stake', `Bet ${bet.id} on ${ev.home} vs ${ev.away} (${sel.name})`);
+  return send(res, 201, { bet: betRow(bet), balance, currency: 'DEMO', virtual: true });
+});
+
+route('GET', '/bets', (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const rows = db.prepare('SELECT * FROM bets WHERE user_id = ? ORDER BY created_at DESC').all(user.id);
+  return send(res, 200, rows.map(betRow));
+});
+
+// ---- betting exchange (back/lay, Match Winner market only — ----------
+// server/exchange.js). Users offer prices to each other; escrow is
+// locked at placement (back: stake, lay: liability) and matched pairs
+// settle from the same event result as the bookmaker bets above. Two
+// disclosed internal bots keep the book liquid (is_bot accounts).
+route('POST', '/exchange/offer', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  try {
+    const { offer, pairs } = exchange.createOffer(db, changeBalance, user, b);
+    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+    return send(res, 201, {
+      offer, matchedPairs: pairs.length, pairs,
+      balance: fresh.balance, currency: 'DEMO', virtual: true,
+    });
+  } catch (err) {
+    if (err instanceof exchange.HttpError) return send(res, err.status, { error: err.message });
+    throw err;
+  }
+});
+
+route('GET', '/exchange/book/:eventId', (req, res, params) => {
+  if (!params.eventId.startsWith('cbz-')) {
+    return send(res, 404, { error: 'event not found (exchange covers real matches only)' });
+  }
+  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(params.eventId);
+  if (!ev) return send(res, 404, { error: 'event not found' });
+  return send(res, 200, exchange.bookForEvent(db, ev));
+});
+
+route('GET', '/exchange/my-offers', (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  return send(res, 200, exchange.listMyOffers(db, user.id));
+});
+
+route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
+  const user = requireUser(req, res); if (!user) return;
+  await readBody(req);
+  try {
+    const result = exchange.cancelOffer(db, changeBalance, user, params.offerId);
+    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+    return send(res, 200, { ...result, balance: fresh.balance, currency: 'DEMO', virtual: true });
+  } catch (err) {
+    if (err instanceof exchange.HttpError) return send(res, err.status, { error: err.message });
+    throw err;
+  }
+});
+
+// Demo settlement override: post a final score for a REAL match, open
+// bets on it settle. (Normal settlement is automatic from the feed —
+// see realdata.js. Fake/seeded events no longer exist to settle.)
+route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
+  const b = await readBody(req);
+  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(params.eventId);
+  if (!ev) return send(res, 404, { error: 'event not found' });
+  if (!ev.id.startsWith('cbz-')) {
+    return send(res, 400, { error: 'only real matches can be settled (demo)' });
+  }
+  if (ev.status === 'finished') return send(res, 400, { error: 'event already settled' });
+  const homeScore = Number(b.homeScore); const awayScore = Number(b.awayScore);
+  if (Number.isNaN(homeScore) || Number.isNaN(awayScore)) {
+    return send(res, 400, { error: 'homeScore and awayScore are required (demo result)' });
+  }
+  const winner = homeScore > awayScore ? ev.home : homeScore < awayScore ? ev.away : 'Draw';
+  const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
+  return send(res, 200, { eventId: ev.id, winner, settledBets: settled, demo: true });
+});
+
+// ---- LIVE cricket — REAL matches only (Cricbuzz feed, see realdata.js)
+// Returns the first currently-live real match, or { live: null } when no
+// real match is in progress. (The simulated live match that used to live
+// here was removed on Meer's order, 2026-11-30 — empty is correct when
+// nothing real is on.)
+route('GET', '/sports/live', (req, res) => {
+  const row = db.prepare("SELECT * FROM events WHERE status = 'live' AND id LIKE 'cbz-%'").get();
+  if (!row) {
+    return send(res, 200, { live: null,
+      note: 'No real match is live right now (demo).' });
+  }
+  return send(res, 200, eventRow(row));
+});
+
+route('POST', '/sportsbook/callback/open', async (req, res) => {
+  await readBody(req);
+  return send(res, 200, { mocked: true, url: null,
+    note: 'Demo: the real product embeds a third-party sportsbook here. Not connected — use /sports/events + /bets for the learning flow.' });
+});
+
+// ---- casino catalog (frontend endpoints; static mock data, NO game engines)
+const providersFor = (category) => {
+  const counts = {};
+  for (const g of CASINO_GAMES) {
+    if (!category || category === 'casino' || g.category === category) {
+      counts[g.provider.name] = (counts[g.provider.name] || 0) + 1;
+    }
+  }
+  return Object.entries(counts).map(([title, gameCount]) => ({ title, gameCount }));
+};
+const gamesFor = (pred) => CASINO_GAMES.filter(pred);
+
+route('POST', '/casino/provider', async (req, res) => {
+  const b = await readBody(req);
+  return send(res, 200, providersFor(b.name));
+});
+route('POST', '/casino/gamelist', async (req, res) => {
+  const b = await readBody(req);
+  const title = (b.title || 'casino').toLowerCase();
+  return send(res, 200, gamesFor((g) => title === 'casino' ? true : g.category === title));
+});
+route('POST', '/casino/allgameget', async (req, res) => { await readBody(req); return send(res, 200, CASINO_GAMES); });
+route('POST', '/casino/liveCasinolist', async (req, res) => { await readBody(req); return send(res, 200, gamesFor((g) => g.live)); });
+route('POST', '/casino/virtualgamelist', (req, res) => send(res, 200, gamesFor((g) => g.virtual)));
+route('POST', '/casino/searchgame', async (req, res) => {
+  const b = await readBody(req);
+  const q = String(b.name || b.gameName || '').toLowerCase();
+  return send(res, 200, gamesFor((g) => g.name.toLowerCase().includes(q)));
+});
+route('POST', '/casino/eachgameget', async (req, res) => {
+  const b = await readBody(req);
+  return send(res, 200, gamesFor((g) => g.provider.name === String(b.id || '').toLowerCase()));
+});
+route('POST', '/casino/history', (req, res) => send(res, 200, [])); // no real game play exists in the demo
+route('GET', '/casino/getJackpot', (req, res) => send(res, 200, { amount: 1250000, currency: 'DEMO', virtual: true, mocked: true }));
+route('GET', '/casino/getMessage', (req, res) => send(res, 200, []));
+route('POST', '/casino/isReadMessage', (req, res) => send(res, 200, { success: true, mocked: true }));
+
+const openGameMock = async (req, res) => {
+  await readBody(req);
+  return send(res, 200, { mocked: true, url: null,
+    note: 'Demo: real game providers/engines are NOT included. This endpoint only shows the expected response shape.' });
+};
+route('POST', '/riseup/opengame', openGameMock);
+route('POST', '/loginx_pragmatic/opengame', openGameMock);
+route('POST', '/multigames/casino/opengame', openGameMock);
+route('POST', '/multigames/casino/gamelist', async (req, res) => { await readBody(req); return send(res, 200, CASINO_GAMES); });
+route('POST', '/multigames/casino/provider', async (req, res) => { await readBody(req); return send(res, 200, providersFor()); });
+route('POST', '/multigames/casino/liveCasinolist', (req, res) => send(res, 200, gamesFor((g) => g.live)));
+route('POST', '/multigames/casino/virtualgamelist', (req, res) => send(res, 200, gamesFor((g) => g.virtual)));
+route('POST', '/multigames/casino/searchgame', async (req, res) => {
+  const b = await readBody(req);
+  const q = String(b.gameName || b.name || '').toLowerCase();
+  return send(res, 200, gamesFor((g) => g.name.toLowerCase().includes(q)));
+});
+route('POST', '/multigames/casino/history', (req, res) => send(res, 200, []));
+route('POST', '/zeus/casino/list', (req, res) => send(res, 200, CASINO_GAMES));
+route('POST', '/zeus/casino/liveCasinolist', (req, res) => send(res, 200, gamesFor((g) => g.live)));
+route('POST', '/zeus/casino/virtualgamelist', (req, res) => send(res, 200, gamesFor((g) => g.virtual)));
+route('POST', '/zeus/casino/providergame', (req, res) => send(res, 200, CASINO_GAMES));
+route('POST', '/zeus/casino/getGame', openGameMock);
+route('POST', '/zeus/casino/searchgame', async (req, res) => {
+  const b = await readBody(req);
+  const q = String(b.gameName || b.name || '').toLowerCase();
+  return send(res, 200, gamesFor((g) => g.name.toLowerCase().includes(q)));
+});
+
+// ---- dashboard extras (frontend endpoints)
+route('GET', '/dashboard/selectCategory', (req, res) => send(res, 200, CATEGORIES));
+route('POST', '/dashboard/setFreeBonus', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  const value = Math.max(0, Math.floor(Number(b.value) || 0));
+  db.prepare('UPDATE users SET free_bonus = ? WHERE id = ?').run(value, user.id);
+  return send(res, 200, { value, currency: 'DEMO', virtual: true });
+});
+route('GET', '/dashboard/getFreeBonus', (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  return send(res, 200, { value: user.free_bonus, currency: 'DEMO', virtual: true });
+});
+route('POST', '/dashboard/favoriteSet', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  db.prepare('INSERT OR IGNORE INTO favorites (user_id, game_id) VALUES (?,?)').run(user.id, String(b.gameId));
+  return send(res, 200, { success: true });
+});
+route('POST', '/dashboard/favoriteGet', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  await readBody(req);
+  const rows = db.prepare('SELECT game_id FROM favorites WHERE user_id = ?').all(user.id);
+  const favs = new Set(rows.map((r) => r.game_id));
+  return send(res, 200, gamesFor((g) => favs.has(g.gameid)));
+});
+route('GET', '/dashboard/get-ranking', (req, res) => send(res, 200, RANKING));
+route('GET', '/dashboard/get-monthlyranking', (req, res) => send(res, 200, RANKING));
+route('POST', '/dashboard/get-recentlygames', async (req, res) => { await readBody(req); return send(res, 200, []); });
+
+// ---- promotions (static mock; demo API surface)
+route('GET', '/promotions', (req, res) => send(res, 200, PROMOTIONS));
+
+// ---------------------------------------------------------------- server
+function matchRoute(method, pathname) {
+  for (const r of routes) {
+    if (r.method !== method) continue;
+    const pat = r.pattern.split('/').filter(Boolean);
+    const seg = pathname.split('/').filter(Boolean);
+    if (pat.length !== seg.length) continue;
+    const params = {};
+    let ok = true;
+    for (let i = 0; i < pat.length; i += 1) {
+      if (pat[i].startsWith(':')) params[pat[i].slice(1)] = decodeURIComponent(seg[i]);
+      else if (pat[i] !== seg[i]) { ok = false; break; }
+    }
+    if (ok) return { handler: r.handler, params };
+  }
+  return null;
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    if (req.method === 'OPTIONS') return send(res, 204, {});
+    const { pathname } = new URL(req.url, 'http://localhost');
+    const m = matchRoute(req.method, pathname);
+    if (!m) return send(res, 404, { error: `No demo route for ${req.method} ${pathname}` });
+    return await m.handler(req, res, m.params);
+  } catch (err) {
+    return send(res, 500, { error: `Demo server error: ${err.message}` });
+  }
+});
+
+if (require.main === module) {
+  server.listen(PORT, () => {
+    console.log(`Sahara LEARNING backend (virtual credits only) listening on http://localhost:${PORT}`);
+    if (process.env.SAHARA_REAL !== '0') {
+      realdata.start();
+      console.log('Real cricket data poller started (Cricbuzz unofficial JSON, 30s poll, demo odds model).');
+    }
+  });
+}
+
+module.exports = { server, realdata };

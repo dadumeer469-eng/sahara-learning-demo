@@ -1,0 +1,1 @@
+{"description":"LEARNING DEMO backend for the Sahara frontend — virtual play credits only, no real money, no payments.","engines":{"node":">=22"},"name":"sahara-learning-backend","private":true,"scripts":{"start":"node server/index.js","test":"node --test tests/api.test.js tests/realdata.test.js tests/exchange.test.js"},"type":"commonjs","version":"0.1.0"}

@@ -1,0 +1,783 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SAHARA — Live Matches (Learning Demo)</title>
+<style>
+  :root{
+    --bg:#0b0e13; --panel:#141a24; --panel2:#1a2231; --line:#26314a;
+    --gold:#f5c542; --gold2:#d4a017; --text:#eef1f6; --muted:#93a0b4;
+    --green:#2ecc71; --red:#e74c3c; --blue:#3d7bfd;
+  }
+  *{box-sizing:border-box; margin:0; padding:0;}
+  body{background:var(--bg); color:var(--text); font-family:'Segoe UI',system-ui,Arial,sans-serif; padding-bottom:120px;}
+  a{color:var(--gold);}
+  /* ---------- header ---------- */
+  header{position:sticky; top:0; z-index:50; background:linear-gradient(180deg,#10151f,#0b0e13); border-bottom:2px solid var(--gold2); padding:10px 16px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between;}
+  .brand{font-size:22px; font-weight:800; letter-spacing:2px; color:var(--gold);}
+  .brand small{display:block; font-size:10px; letter-spacing:1px; color:var(--muted); font-weight:600;}
+  .live-dot{display:inline-block; width:10px; height:10px; border-radius:50%; background:#ff3b30; margin-right:6px; animation:pulse 1.2s infinite;}
+  @keyframes pulse{0%{box-shadow:0 0 0 0 rgba(255,59,48,.6);}70%{box-shadow:0 0 0 9px rgba(255,59,48,0);}100%{box-shadow:0 0 0 0 rgba(255,59,48,0);}}
+  .wallet{display:flex; align-items:center; gap:10px; flex-wrap:wrap;}
+  .balance{background:var(--panel2); border:1px solid var(--gold2); border-radius:8px; padding:6px 14px; font-weight:700; color:var(--gold); font-size:15px;}
+  .balance span{color:var(--muted); font-weight:600; font-size:11px; display:block;}
+  .who{font-size:13px; color:var(--muted);}
+  button{cursor:pointer; border:none; border-radius:8px; font-weight:700;}
+  .btn-gold{background:linear-gradient(180deg,var(--gold),var(--gold2)); color:#191104; padding:9px 16px;}
+  .btn-ghost{background:transparent; border:1px solid var(--line); color:var(--muted); padding:8px 12px;}
+  .login-form{display:flex; gap:6px; flex-wrap:wrap; align-items:center;}
+  .login-form input{background:var(--panel2); border:1px solid var(--line); color:var(--text); border-radius:8px; padding:9px 10px; font-size:13px; width:170px;}
+  .hint{font-size:11px; color:var(--muted); width:100%;}
+  /* ---------- layout ---------- */
+  main{max-width:1060px; margin:0 auto; padding:16px 12px;}
+  h2.section{font-size:17px; letter-spacing:1px; margin:20px 0 10px; color:var(--text); display:flex; align-items:center; gap:8px;}
+  h2.section .tag{font-size:10px; background:#ff3b30; color:#fff; padding:2px 8px; border-radius:20px; letter-spacing:1px;}
+  .updated{font-size:12px; color:var(--muted); margin-left:auto; font-weight:400; letter-spacing:0;}
+  .card{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:14px 16px; margin-bottom:14px; box-shadow:0 4px 18px rgba(0,0,0,.35);}
+  .card.live{border-color:var(--gold2);}
+  .match-head{display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between;}
+  .league{font-size:12px; color:var(--muted); text-transform:uppercase; letter-spacing:1px;}
+  .badge{font-size:10px; font-weight:800; padding:3px 9px; border-radius:20px; letter-spacing:.5px;}
+  .badge.sim{background:#23395e; color:#9fc0ff; border:1px solid var(--blue);}
+  .badge.real{background:#3a2f05; color:var(--gold); border:1px solid var(--gold2);}
+  .teams{font-size:19px; font-weight:800; margin:6px 0 2px;}
+  .teams .vs{color:var(--gold); font-size:13px; margin:0 6px;}
+  .scoreline{font-size:15px; margin-top:6px; line-height:1.55;}
+  .scoreline b{color:var(--gold);}
+  .status-text{color:#ffd97a; font-size:14px; margin-top:4px; font-style:italic;}
+  .meta{font-size:12.5px; color:var(--muted); margin-top:6px; line-height:1.6;}
+  .meta b{color:var(--text);}
+  .balls{display:flex; gap:5px; flex-wrap:wrap; margin-top:6px;}
+  .ball{min-width:26px; height:26px; padding:0 5px; border-radius:50%; background:var(--panel2); border:1px solid var(--line); display:inline-flex; align-items:center; justify-content:center; font-size:12px; font-weight:700;}
+  .ball.big{background:var(--gold2); color:#191104;}
+  .ball.wkt{background:var(--red); color:#fff;}
+  /* ---------- odds / markets ---------- */
+  .market-sec{margin-top:12px; border-top:1px dashed var(--line); padding-top:8px;}
+  .market-head{display:flex; align-items:center; gap:8px; cursor:pointer; user-select:none; padding:2px 0;}
+  .market-name{font-size:11.5px; color:var(--text); text-transform:uppercase; letter-spacing:1px; font-weight:700;}
+  .market-head .chev{margin-left:auto; color:var(--muted); font-size:12px; transition:transform .2s;}
+  .market-sec.closed-sec .market-body{display:none;}
+  .market-sec.closed-sec .chev{transform:rotate(-90deg);}
+  .line-chip{font-size:10.5px; font-weight:800; background:var(--panel2); border:1px solid var(--gold2); color:var(--gold); border-radius:20px; padding:2px 9px;}
+  .settled-chip{font-size:10px; font-weight:800; background:#333; color:#ccc; border:1px solid #555; border-radius:20px; padding:2px 9px; letter-spacing:.5px;}
+  .open-chip{font-size:10px; font-weight:800; background:#14532d; color:#7dffa8; border:1px solid var(--green); border-radius:20px; padding:2px 9px; letter-spacing:.5px;}
+  .settled-info{font-size:13px; color:var(--muted); background:var(--panel2); border:1px dashed var(--line); border-radius:10px; padding:8px 12px; margin-top:2px;}
+  .settled-info b{color:var(--gold);}
+  .trend{font-size:11px; font-weight:800; margin-left:5px;}
+  .trend.u{color:var(--green);} .trend.d{color:var(--red);}
+  .odds-row{display:flex; gap:8px; flex-wrap:wrap;}
+  .odd-btn{flex:1 1 120px; background:var(--panel2); border:1px solid var(--line); border-radius:10px; padding:9px 10px; color:var(--text); display:flex; justify-content:space-between; align-items:center; transition:background .3s,border-color .3s;}
+  .odd-btn .sel{font-size:13px; font-weight:600; text-align:left;}
+  .odd-btn .price{font-size:16px; font-weight:800; color:var(--gold);}
+  .odd-btn:hover{border-color:var(--gold2);}
+  .odd-btn.selected{border-color:var(--gold); background:#3a2f05;}
+  .odd-btn.up{animation:flashUp .9s;}
+  .odd-btn.down{animation:flashDown .9s;}
+  @keyframes flashUp{0%,60%{background:#14532d; border-color:var(--green);}100%{}}
+  @keyframes flashDown{0%,60%{background:#5a1710; border-color:var(--red);}100%{}}
+  /* ---------- exchange (Betfair-style ladder) ---------- */
+  .xchg{margin-top:12px; border:1px solid #35507a; border-radius:12px; background:#101623; padding:10px 12px 12px;}
+  .xchg-head{display:flex; align-items:center; gap:8px; flex-wrap:wrap;}
+  .xchg-title{font-size:12px; font-weight:800; letter-spacing:1px; color:#cfe1ff;}
+  .xchg-title .ex-tag{background:#1d4ed8; color:#fff; font-size:9.5px; padding:2px 7px; border-radius:4px; letter-spacing:.5px;}
+  .matched-chip{margin-left:auto; font-size:11px; font-weight:700; color:var(--gold); background:var(--panel2); border:1px solid var(--gold2); border-radius:20px; padding:2px 10px;}
+  .ladder-head,.ladder-row{display:grid; grid-template-columns:minmax(110px,1.4fr) repeat(6,1fr); gap:4px; align-items:stretch;}
+  .ladder-head{margin-top:8px; font-size:10px; font-weight:800; letter-spacing:.5px; color:var(--muted); text-align:center;}
+  .ladder-head .lh-back{grid-column:2 / 5; color:#9fc0ff;}
+  .ladder-head .lh-lay{grid-column:5 / 8; color:#ffb3c8;}
+  .ladder-row{margin-top:4px;}
+  .xsel-name{display:flex; flex-direction:column; justify-content:center; padding:2px 6px; font-size:13.5px; font-weight:700; line-height:1.25;}
+  .xsel-name .xvol{font-size:10.5px; color:var(--muted); font-weight:600;}
+  .xbox{border-radius:6px; min-height:44px; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:3px 2px; border:1px solid transparent; text-align:center;}
+  .xbox .xo{font-size:15px; font-weight:800; line-height:1.1;}
+  .xbox .xa{font-size:10.5px; font-weight:600; opacity:.75; line-height:1.1;}
+  .xbox.back{background:#7fb3e8; color:#0d1522; cursor:pointer;}
+  .xbox.back:hover{background:#a6d8ff;}
+  .xbox.lay{background:#f0a6bd; color:#260d16; cursor:pointer;}
+  .xbox.lay:hover{background:#fac9d7;}
+  .xbox.empty{background:var(--panel2); border:1px dashed #22304a; cursor:default;}
+  .xbox.changed{animation:xPulse .9s;}
+  @keyframes xPulse{0%,60%{box-shadow:0 0 0 3px var(--gold);}100%{box-shadow:0 0 0 0 transparent;}}
+  .xchg-note{font-size:11px; color:var(--muted); margin-top:8px;}
+  .side-tag{font-size:10.5px; font-weight:800; padding:2px 9px; border-radius:4px; letter-spacing:.5px; text-transform:uppercase;}
+  .side-tag.back{background:#1d4ed8; color:#eaf3ff;}
+  .side-tag.lay{background:#be2a55; color:#ffe3ec;}
+  /* ---------- exchange slip ---------- */
+  #xslip{position:fixed; right:14px; bottom:14px; width:330px; max-width:calc(100vw - 28px); background:var(--panel); border:2px solid #1d4ed8; border-radius:14px; padding:14px 16px; z-index:61; box-shadow:0 10px 40px rgba(0,0,0,.6); display:none;}
+  #xslip.open{display:block;}
+  #xslip.laymode{border-color:#be2a55;}
+  #xslip h3{color:#cfe1ff; font-size:15px; letter-spacing:1px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;}
+  #xslip .row{font-size:13.5px; margin:5px 0; display:flex; justify-content:space-between; gap:8px;}
+  #xslip .row b{color:var(--gold); text-align:right;}
+  #xslip label{font-size:11.5px; color:var(--muted); display:block; margin-top:8px;}
+  #xslip input{width:100%; background:var(--panel2); border:1px solid var(--line); color:var(--text); border-radius:8px; padding:10px; font-size:15px; margin:4px 0 2px;}
+  #xslip .place{width:100%; padding:12px; font-size:15px; margin-top:10px; background:linear-gradient(180deg,#4d8dff,#1d4ed8); color:#fff;}
+  #xslip.laymode .place{background:linear-gradient(180deg,#e7547f,#be2a55);}
+  #xslipMsg{font-size:13px; margin-top:8px; min-height:16px; line-height:1.45;}
+  .liab{color:#ff9db8; font-weight:700;}
+  .st.matched{background:#3a2f05; color:var(--gold); border:1px solid var(--gold2);}
+  .st.partially_matched,.st.partial{background:#4a3205; color:#ffd97a;}
+  .st.cancelled{background:#333; color:#ccc;}
+  .cancel-btn{padding:4px 10px; font-size:11.5px;}
+  #offersMsg{font-size:13px; min-height:16px; margin-bottom:4px;}
+  @media (max-width:640px){ .ladder-head,.ladder-row{grid-template-columns:minmax(84px,1.2fr) repeat(6,1fr);} .xbox .xo{font-size:13px;} .xsel-name{font-size:12px;} }
+  /* ---------- bet slip ---------- */
+  #slip{position:fixed; right:14px; bottom:14px; width:320px; max-width:calc(100vw - 28px); background:var(--panel); border:2px solid var(--gold2); border-radius:14px; padding:14px 16px; z-index:60; box-shadow:0 10px 40px rgba(0,0,0,.6); display:none;}
+  #slip.open{display:block;}
+  #slip h3{color:var(--gold); font-size:15px; letter-spacing:1px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;}
+  #slip .row{font-size:13.5px; margin:5px 0; display:flex; justify-content:space-between;}
+  #slip .row b{color:var(--gold);}
+  #slip input{width:100%; background:var(--panel2); border:1px solid var(--line); color:var(--text); border-radius:8px; padding:10px; font-size:15px; margin:8px 0;}
+  #slip .place{width:100%; padding:12px; font-size:15px;}
+  #slipMsg{font-size:13px; margin-top:8px; min-height:16px;}
+  .ok{color:var(--green);} .err{color:var(--red);}
+  /* ---------- my bets ---------- */
+  .bet-item{display:flex; flex-wrap:wrap; gap:6px 14px; font-size:13.5px; padding:9px 0; border-bottom:1px solid var(--line);}
+  .bet-item:last-child{border-bottom:none;}
+  .st{font-size:11px; font-weight:800; padding:2px 9px; border-radius:20px; text-transform:uppercase;}
+  .st.open{background:#23395e; color:#9fc0ff;} .st.won{background:#14532d; color:#7dffa8;} .st.lost{background:#5a1710; color:#ff9d8f;} .st.void,.st.refunded{background:#333; color:#ccc;}
+  .empty{color:var(--muted); font-size:13.5px; padding:8px 0;}
+  #offline{display:none; background:#5a1710; border:1px solid var(--red); color:#ffd7d2; border-radius:10px; padding:10px 14px; font-size:13.5px; margin-bottom:12px;}
+  .start-time{font-size:12.5px; color:var(--muted);}
+  @media (max-width:640px){ .teams{font-size:16px;} #slip{right:8px; bottom:8px;} }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">SAHARA<small>LEARNING DEMO · PLAY CREDITS ONLY · NO REAL MONEY</small></div>
+  <div class="wallet" id="walletArea">
+    <span class="who"><span class="live-dot"></span>LIVE PAGE</span>
+    <!-- login form or balance injected here -->
+  </div>
+</header>
+
+<main>
+  <div id="offline">⚠️ Backend not reachable — demo server (port 4000) se rabta nahi ho raha. Page khud dobara koshish kar raha hai…</div>
+
+  <h2 class="section"><span class="live-dot"></span>LIVE MATCHES <span class="tag">LIVE</span> <span class="updated" id="updatedLabel">connecting…</span></h2>
+  <div id="liveList"><div class="empty">Loading live matches…</div></div>
+
+  <h2 class="section">UPCOMING MATCHES</h2>
+  <div id="upcomingList"><div class="empty">Loading…</div></div>
+
+  <h2 class="section">MY BETS</h2>
+  <div class="card" id="myBets"><div class="empty">Login karne ke baad aap ki bets yahan nazar aayengi.</div></div>
+
+  <h2 class="section">MY EXCHANGE OFFERS</h2>
+  <div class="card" id="myOffers"><div class="empty">Login karne ke baad aap ki exchange offers yahan nazar aayengi.</div></div>
+</main>
+
+<!-- bet slip -->
+<div id="slip">
+  <h3>BET SLIP <button class="btn-ghost" id="slipClose" style="padding:2px 9px;">✕</button></h3>
+  <div class="row"><span id="slipMatch">—</span></div>
+  <div class="row"><span>Selection</span><b id="slipSel">—</b></div>
+  <div class="row"><span>Odds</span><b id="slipOdds">—</b></div>
+  <input type="number" id="slipStake" min="1" step="1" value="100" placeholder="Stake (play credits)">
+  <div class="row"><span>Potential return</span><b id="slipReturn">—</b></div>
+  <button class="btn-gold place" id="slipPlace">PLACE BET</button>
+  <div id="slipMsg"></div>
+</div>
+
+<!-- exchange slip -->
+<div id="xslip">
+  <h3>EXCHANGE SLIP <button class="btn-ghost" id="xslipClose" style="padding:2px 9px;">✕</button></h3>
+  <div class="row"><span id="xslipMatch">—</span></div>
+  <div class="row"><span>Selection</span><b id="xslipSel">—</b></div>
+  <div class="row"><span>Side</span><span id="xslipSide">—</span></div>
+  <label>Odds (apna rate bhi likh sakte hain)</label>
+  <input type="number" id="xslipOdds" min="1.01" step="0.01" value="2.00">
+  <label>Stake (play credits)</label>
+  <input type="number" id="xslipStake" min="1" step="1" value="100">
+  <div class="row"><span id="xslipCalcA">Potential profit</span><b id="xslipCalcAVal">—</b></div>
+  <div class="row"><span id="xslipCalcB">Total return</span><b id="xslipCalcBVal">—</b></div>
+  <button class="place" id="xslipPlace">PLACE OFFER</button>
+  <div id="xslipMsg"></div>
+</div>
+
+<script>
+(function(){
+  "use strict";
+  var API = "http://localhost:4000";
+  var TOKEN_KEY = "accessToken"; // template (src/auth/context/jwt) uses this exact key
+  var token = localStorage.getItem(TOKEN_KEY) || null;
+  var me = null;
+  var eventsById = {};
+  var prevOdds = {};   // key -> last odds, for flash animation
+  var slip = null;     // {eventId, market, selection, odds, matchLabel}
+  var booksById = {};  // eventId -> GET /exchange/book/:eventId response
+  var prevBest = {};   // evId|sel|side -> best odds last poll (ladder flash)
+  var xslip = null;    // {eventId, selection, side, odds, matchLabel}
+  var lastOk = 0;
+  var offline = false;
+
+  function $(id){ return document.getElementById(id); }
+  // SCOPE (Meer, 2026-11-30): ONLY real matches may be shown. Any event flagged
+  // simulated:true is hidden completely — no exceptions, no filler.
+  function isReal(ev){
+    if (!ev || ev.simulated === true) return false;
+    return ev.real === true || ev.simulated === false;
+  }
+  function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+  function fmt(n){ return (Math.round(Number(n)*100)/100).toLocaleString("en-US"); }
+  function fmtOdds(o){ return Number(o).toFixed(2); }
+
+  function api(path, opts){
+    opts = opts || {};
+    var headers = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = "Bearer " + token;
+    return fetch(API + path, { method: opts.method || "GET", headers: headers, body: opts.body ? JSON.stringify(opts.body) : undefined })
+      .then(function(r){ return r.json().catch(function(){ return {}; }).then(function(j){ return { status: r.status, body: j }; }); });
+  }
+
+  /* ---------------- wallet / auth ---------------- */
+  function renderWallet(){
+    var w = $("walletArea");
+    if (token && me){
+      w.innerHTML = '<span class="who">👤 ' + esc(me.displayName || me.username || me.email) + '</span>' +
+        '<div class="balance"><span>PLAY CREDITS</span>' + fmt(me.balance) + '</div>' +
+        '<button class="btn-ghost" id="logoutBtn">Logout</button>';
+      $("logoutBtn").onclick = function(){ token = null; me = null; localStorage.removeItem(TOKEN_KEY); renderWallet(); refreshBets(); refreshOffers(); };
+    } else {
+      w.innerHTML =
+        '<form class="login-form" id="loginForm">' +
+        '<input type="email" id="liEmail" placeholder="Email" value="demo@sahara.local" required>' +
+        '<input type="password" id="liPass" placeholder="Password" value="demo1234" required>' +
+        '<button class="btn-gold" type="submit">LOGIN</button>' +
+        '<span class="hint">Demo account: demo@sahara.local / demo1234</span>' +
+        '<span class="hint err" id="loginErr"></span></form>';
+      $("loginForm").onsubmit = function(e){
+        e.preventDefault();
+        api("/auth/login", { method:"POST", body:{ email: $("liEmail").value, password: $("liPass").value } })
+          .then(function(res){
+            if (res.status === 200 && res.body.accessToken){
+              token = res.body.accessToken;
+              localStorage.setItem(TOKEN_KEY, token);
+              me = res.body.user || null;
+              renderWallet(); refreshMe(); refreshBets(); refreshOffers();
+            } else {
+              $("loginErr").textContent = (res.body && res.body.error) || "Login failed";
+            }
+          })
+          .catch(function(){ $("loginErr").textContent = "Backend not reachable"; });
+      };
+    }
+  }
+
+  function refreshMe(){
+    if (!token) return;
+    api("/auth/me").then(function(res){
+      if (res.status === 200 && res.body.user){ me = res.body.user; renderWallet(); }
+      else if (res.status === 401){ token = null; me = null; localStorage.removeItem(TOKEN_KEY); renderWallet(); }
+    }).catch(function(){});
+  }
+
+  /* ---------------- score normalisation ----------------
+     Simulated (server/live.js): score = { innings:<number>, batting, bowling, score:"39/0",
+       runs, wickets, overs:"2.5", runRate, target, requiredRunRate,
+       striker:{name,runs,balls}, nonStriker:{...}, lastBalls:[...], commentary, winner }
+     Real (integration): score carries an innings ARRAY + status text; flags real:true / simulated:false.
+     Render defensively for both. */
+  function inningsRows(ev){
+    var s = ev.score || {};
+    var rows = [];
+    // Real-data shape: score = { team1:[{runs,wickets,overs,isDeclared}...],
+    //                            team2:[...], battingTeam:"India" }
+    if (Array.isArray(s.team1) || Array.isArray(s.team2)){
+      [["team1", ev.home], ["team2", ev.away]].forEach(function(pair){
+        var inns = s[pair[0]];
+        if (!Array.isArray(inns) || !inns.length) return;
+        var segs = inns.map(function(inn){
+          var t = "<b>" + esc(inn.runs) + (inn.wickets != null ? "/" + esc(inn.wickets) : "") + "</b>";
+          if (inn.overs != null) t += " (" + esc(inn.overs) + " ov)";
+          if (inn.isDeclared) t += " dec";
+          return t;
+        });
+        var marker = (s.battingTeam && s.battingTeam === pair[1]) ? " 🏏" : "";
+        rows.push(esc(pair[1]) + marker + ": " + segs.join(" &nbsp;·&nbsp; "));
+      });
+      return rows;
+    }
+    var arr = null;
+    if (Array.isArray(s.innings)) arr = s.innings;
+    else if (Array.isArray(s.inningsDetail)) arr = s.inningsDetail;
+    else if (Array.isArray(s)) arr = s;
+    if (arr){
+      arr.forEach(function(inn, i){
+        if (!inn || typeof inn !== "object") return;
+        var team = inn.team || inn.batting || (i === 0 ? ev.home : ev.away) || ("Innings " + (i+1));
+        var r = (inn.runs != null ? inn.runs : inn.score);
+        var line = esc(team) + ": ";
+        if (r != null) line += "<b>" + esc(r) + (inn.wickets != null ? "/" + esc(inn.wickets) : "") + "</b>";
+        if (inn.overs != null) line += " (" + esc(inn.overs) + " ov)";
+        rows.push(line);
+      });
+      return rows;
+    }
+    // simulated single-object shape
+    if (s.score || s.runs != null){
+      var bat = s.batting || ev.home;
+      var main = esc(bat) + ": <b>" + esc(s.score || ((s.runs||0) + "/" + (s.wickets||0))) + "</b>";
+      if (s.overs != null) main += " (" + esc(s.overs) + " ov)";
+      rows.push(main);
+      if (s.target) rows.push("Target: <b>" + esc(s.target) + "</b>");
+    }
+    return rows;
+  }
+
+  function statusText(ev){
+    var s = ev.score || {};
+    return s.statusText || s.status || ev.statusText || s.commentary || "";
+  }
+
+  function metaHtml(ev){
+    var s = ev.score || {};
+    var parts = [];
+    if (s.runRate != null) parts.push("CRR <b>" + esc(s.runRate) + "</b>");
+    if (s.requiredRunRate != null) parts.push("RRR <b>" + esc(s.requiredRunRate) + "</b>");
+    if (s.striker) parts.push("🏏 <b>" + esc(s.striker.name) + "</b> " + esc(s.striker.runs) + " (" + esc(s.striker.balls) + ")");
+    if (s.nonStriker) parts.push("<b>" + esc(s.nonStriker.name) + "</b> " + esc(s.nonStriker.runs) + " (" + esc(s.nonStriker.balls) + ")");
+    var html = "";
+    if (parts.length) html += '<div class="meta">' + parts.join(" &nbsp;·&nbsp; ") + "</div>";
+    if (Array.isArray(s.lastBalls) && s.lastBalls.length){
+      html += '<div class="balls">' + s.lastBalls.slice(-12).map(function(b){
+        var cls = "ball" + (String(b) === "4" || String(b) === "6" ? " big" : (String(b).toUpperCase() === "W" ? " wkt" : ""));
+        return '<span class="' + cls + '">' + esc(b) + "</span>";
+      }).join("") + "</div>";
+    }
+    return html;
+  }
+
+  /* ---------------- odds + betting (ALL markets) ----------------
+     Market shape (live API): { name, kind, status:"open"|"settled"|..., line?,
+       selections:[{name, odds, prevOdds, trend:"up"|"down"|"same"}],
+       result?:{actual, winningSelection}, settledAt? }
+     Open markets render bettable selection buttons; settled/closed markets
+     render a muted result line and are NOT bettable. Markets that vanish
+     between polls (finished over's fancy) disappear on the next render;
+     new ones (next over) appear automatically. */
+  var collapsedMkts = {}; // evId|idx|name -> true (default: everything open)
+
+  function marketsHtml(ev){
+    var markets = ev.markets || [];
+    if (!markets.length) return "";
+    var open = [], closed = [];
+    markets.forEach(function(m, i){
+      var entry = { m: m, key: ev.id + "|" + i + "|" + m.name };
+      if (m.status && m.status !== "open") closed.push(entry); else open.push(entry);
+    });
+    var html = "";
+    open.forEach(function(e){ html += marketSectionHtml(ev, e.m, e.key, false); });
+    closed.forEach(function(e){ html += marketSectionHtml(ev, e.m, e.key, true); });
+    return html;
+  }
+
+  function marketSectionHtml(ev, m, key, isClosed){
+    var collapsed = !!collapsedMkts[key];
+    var chips = "";
+    if (m.line != null) chips += '<span class="line-chip">LINE ' + esc(m.line) + "</span>";
+    chips += isClosed ? '<span class="settled-chip">SETTLED</span>' : '<span class="open-chip">OPEN</span>';
+    var html = '<div class="market-sec' + (collapsed ? " closed-sec" : "") + '">' +
+      '<div class="market-head" data-mktkey="' + esc(key) + '"><span class="market-name">' + esc(m.name) + "</span>" + chips +
+      '<span class="chev">▾</span></div><div class="market-body">';
+    if (isClosed){
+      var r = m.result || {};
+      var info = "Ye market band/settle ho chuki hai — ab is par bet nahi lag sakti.";
+      if (r.winningSelection) info = "Result: <b>" + esc(r.winningSelection) + "</b>" + (r.actual != null ? " &nbsp;·&nbsp; Actual: <b>" + esc(r.actual) + "</b>" : "");
+      else if (r.actual != null) info = "Actual: <b>" + esc(r.actual) + "</b>";
+      html += '<div class="settled-info">' + info + "</div>";
+    } else {
+      html += '<div class="odds-row">';
+      (m.selections || []).forEach(function(sel){
+        var pkey = ev.id + "|" + m.name + "|" + sel.name;
+        // Trend: prefer the API's own trend field; fall back to prevOdds /
+        // last-poll comparison when the API does not provide one.
+        var trend = sel.trend || null;
+        if (!trend && sel.prevOdds != null && Number(sel.odds) !== Number(sel.prevOdds))
+          trend = Number(sel.odds) > Number(sel.prevOdds) ? "up" : "down";
+        var flash = "";
+        if (trend === "up" || trend === "down") flash = " " + trend;
+        else if (prevOdds[pkey] != null && Number(sel.odds) !== Number(prevOdds[pkey]))
+          flash = Number(sel.odds) > Number(prevOdds[pkey]) ? " up" : " down";
+        prevOdds[pkey] = sel.odds;
+        var arrow = trend === "up" ? '<span class="trend u">▲</span>' : (trend === "down" ? '<span class="trend d">▼</span>' : "");
+        var isSel = slip && slip.eventId === ev.id && slip.market === m.name && slip.selection === sel.name;
+        html += '<button class="odd-btn' + flash + (isSel ? " selected" : "") + '" data-ev="' + esc(ev.id) + '" data-mkt="' + esc(m.name) + '" data-sel="' + esc(sel.name) + '" data-odds="' + esc(sel.odds) + '">' +
+          '<span class="sel">' + esc(sel.name) + '</span><span class="price">' + fmtOdds(sel.odds) + arrow + "</span></button>";
+        if (isSel) slip.odds = sel.odds; // keep slip odds live
+      });
+      html += "</div>";
+    }
+    html += "</div></div>";
+    return html;
+  }
+
+  function bindMarketToggles(){
+    Array.prototype.forEach.call(document.querySelectorAll(".market-head"), function(h){
+      h.onclick = function(){
+        var key = h.getAttribute("data-mktkey");
+        collapsedMkts[key] = !collapsedMkts[key];
+        var sec = h.parentNode;
+        if (sec) sec.classList.toggle("closed-sec", !!collapsedMkts[key]);
+      };
+    });
+  }
+
+  /* ---------------- exchange (Betfair-style back/lay ladder) ----------------
+     Book shape (GET /exchange/book/:eventId):
+       { modelOdds:{sel:odds}, totalMatched,
+         book:{ "<selection>": { availableToBack:[{odds,amount}...<=3],
+                                 availableToLay:[{odds,amount}...<=3],
+                                 totalMatched } } }
+     availableToBack levels come from resting LAY offers (jo abhi back ho sakta
+     hai), availableToLay from resting BACK offers — bilkul Betfair ki tarah.
+     Ladder layout: BACK (blue) boxes mein best price centre ke sab se qareeb,
+     LAY (pink) mein bhi best price centre ke qareeb. */
+  function ladderSlots(levels, side){
+    // returns exactly 3 slots (null = empty box), best price nearest centre
+    var lv = (levels || []).slice(0, 3);
+    var slots = [null, null, null];
+    if (side === "back"){ // lv[0] is best -> rightmost slot
+      lv.forEach(function(l, i){ slots[3 - lv.length + i] = l; });
+    } else {              // lay: lv[0] is best -> leftmost slot
+      lv.forEach(function(l, i){ slots[i] = l; });
+    }
+    return slots;
+  }
+
+  function xboxHtml(ev, selName, side, level, bestOdds){
+    if (!level) return '<div class="xbox ' + side + ' empty"></div>';
+    var bkey = "X|" + ev.id + "|" + selName + "|" + side;
+    var changed = prevBest[bkey] != null && Number(prevBest[bkey]) !== Number(level.odds);
+    return '<button class="xbox ' + side + (changed ? " changed" : "") + '" data-xev="' + esc(ev.id) + '" data-xsel="' + esc(selName) +
+      '" data-xside="' + side + '" data-xodds="' + esc(level.odds) + '" data-xamt="' + esc(level.amount) + '">' +
+      '<span class="xo">' + fmtOdds(level.odds) + '</span><span class="xa">' + fmt(level.amount) + "</span></button>";
+  }
+
+  function exchangeHtml(ev){
+    var bk = booksById[ev.id];
+    var head = '<div class="xchg"><div class="xchg-head"><span class="xchg-title"><span class="ex-tag">EXCHANGE</span> MATCH WINNER</span>';
+    if (!bk){
+      return head + '</div><div class="xchg-note">Exchange book load ho raha hai…</div></div>';
+    }
+    head += '<span class="matched-chip">Matched: ' + fmt(bk.totalMatched || 0) + " coins</span></div>";
+    var book = bk.book || {};
+    var sels = Object.keys(book);
+    if (!sels.length) return head + '<div class="xchg-note">Is match ke liye exchange book abhi khaali hai.</div></div>';
+    var html = head +
+      '<div class="ladder-head"><span></span><span class="lh-back">BACK (Bet For)</span><span class="lh-lay">LAY (Bet Against)</span></div>';
+    sels.forEach(function(selName){
+      var cell = book[selName] || {};
+      var backSlots = ladderSlots(cell.availableToBack, "back");
+      var laySlots = ladderSlots(cell.availableToLay, "lay");
+      // remember best prices for next poll's flash
+      var bb = (cell.availableToBack || [])[0], bl = (cell.availableToLay || [])[0];
+      var backBoxes = backSlots.map(function(l){ return xboxHtml(ev, selName, "back", l); }).join("");
+      var layBoxes = laySlots.map(function(l){ return xboxHtml(ev, selName, "lay", l); }).join("");
+      prevBest["X|" + ev.id + "|" + selName + "|back"] = bb ? bb.odds : null;
+      prevBest["X|" + ev.id + "|" + selName + "|lay"] = bl ? bl.odds : null;
+      html += '<div class="ladder-row"><div class="xsel-name">' + esc(selName) +
+        '<span class="xvol">Matched ' + fmt(cell.totalMatched || 0) + "</span></div>" +
+        backBoxes + layBoxes + "</div>";
+    });
+    html += '<div class="xchg-note">Neelay dabbe = Back (jeet par munafa), Gulabi dabbe = Lay (haar par munafa). Kisi dabbe par click karein — ya slip mein apna rate khud likhein.</div>';
+    html += "</div>";
+    return html;
+  }
+
+  function bindExchangeBoxes(){
+    Array.prototype.forEach.call(document.querySelectorAll(".xbox[data-xev]"), function(box){
+      box.onclick = function(){
+        var ev = eventsById[box.getAttribute("data-xev")];
+        xslip = {
+          eventId: box.getAttribute("data-xev"),
+          selection: box.getAttribute("data-xsel"),
+          side: box.getAttribute("data-xside"),
+          odds: Number(box.getAttribute("data-xodds")),
+          avail: Number(box.getAttribute("data-xamt")) || 0,
+          matchLabel: ev ? (ev.home + " vs " + ev.away) : ""
+        };
+        if (slip){ slip = null; $("slip").classList.remove("open"); }
+        openXSlip();
+        refreshLists(false);
+      };
+    });
+  }
+
+  /* ---------------- exchange slip ---------------- */
+  function openXSlip(){
+    if (!xslip) return;
+    var p = $("xslip");
+    p.classList.add("open");
+    p.classList.toggle("laymode", xslip.side === "lay");
+    $("xslipMatch").textContent = xslip.matchLabel;
+    $("xslipSel").textContent = xslip.selection + " (Match Winner)";
+    $("xslipSide").innerHTML = '<span class="side-tag ' + xslip.side + '">' + (xslip.side === "back" ? "BACK — Bet For" : "LAY — Bet Against") + "</span>";
+    $("xslipOdds").value = Number(xslip.odds).toFixed(2);
+    if (xslip.avail > 0) $("xslipStake").value = Math.max(1, Math.floor(xslip.avail));
+    $("xslipMsg").textContent = "";
+    updateXCalc();
+  }
+  function xOdds(){ return Number($("xslipOdds").value) || 0; }
+  function xStake(){ return Math.floor(Number($("xslipStake").value) || 0); }
+  function updateXCalc(){
+    if (!xslip) return;
+    var odds = xOdds(), stake = xStake();
+    var profit = Math.round(stake * (odds - 1));
+    if (xslip.side === "back"){
+      $("xslipCalcA").textContent = "Potential profit (jeet par)";
+      $("xslipCalcAVal").textContent = stake > 0 && odds > 1 ? "+" + fmt(profit) + " credits" : "—";
+      $("xslipCalcB").textContent = "Total return";
+      $("xslipCalcBVal").textContent = stake > 0 && odds > 1 ? fmt(stake + profit) + " credits" : "—";
+    } else {
+      $("xslipCalcA").innerHTML = '<span class="liab">LIABILITY — Agar ye team jeeti to aap ke coins katega</span>';
+      $("xslipCalcAVal").textContent = stake > 0 && odds > 1 ? fmt(profit) + " credits" : "—";
+      $("xslipCalcB").textContent = "Profit (agar ye team haari)";
+      $("xslipCalcBVal").textContent = stake > 0 && odds > 1 ? "+" + fmt(stake) + " credits" : "—";
+    }
+  }
+  $("xslipOdds").addEventListener("input", updateXCalc);
+  $("xslipStake").addEventListener("input", updateXCalc);
+  $("xslipClose").onclick = function(){ xslip = null; $("xslip").classList.remove("open"); };
+  $("xslipPlace").onclick = function(){
+    var msg = $("xslipMsg");
+    if (!token){ msg.innerHTML = '<span class="err">Pehle login karein (upar demo account diya hai).</span>'; return; }
+    if (!xslip) return;
+    var odds = xOdds(), stake = xStake();
+    if (!(odds >= 1.01)){ msg.innerHTML = '<span class="err">Odds kam az kam 1.01 likhein.</span>'; return; }
+    if (stake <= 0){ msg.innerHTML = '<span class="err">Stake sahi likhein.</span>'; return; }
+    if (xslip.side === "lay" && me && Math.round(stake * (odds - 1)) > Number(me.balance)){
+      msg.innerHTML = '<span class="err">Liability (' + fmt(Math.round(stake * (odds - 1))) + ') aap ke balance se zyada hai.</span>'; return;
+    }
+    $("xslipPlace").disabled = true;
+    api("/exchange/offer", { method: "POST", body: { eventId: xslip.eventId, selection: xslip.selection, side: xslip.side, odds: odds, stake: stake } })
+      .then(function(res){
+        $("xslipPlace").disabled = false;
+        if (res.status === 200 || res.status === 201){
+          var o = (res.body && res.body.offer) || {};
+          var matched = Number(o.sizeMatched != null ? o.sizeMatched : o.matchedStake) || 0;
+          var remain = Number(o.sizeRemaining != null ? o.sizeRemaining : o.unmatchedStake) || 0;
+          var atTxt = "";
+          if (res.body.pairs && res.body.pairs.length && Number(res.body.pairs[0].odds) !== odds)
+            atTxt = " (match rate " + fmtOdds(res.body.pairs[0].odds) + " par hua)";
+          if (matched > 0 && remain > 0)
+            msg.innerHTML = '<span class="ok">⚡ Partial match! ' + fmt(matched) + " coins match ho gaye" + atTxt + ", " + fmt(remain) + " coins baaki book mein khare hain.</span>";
+          else if (matched > 0)
+            msg.innerHTML = '<span class="ok">⚡ Poori match ho gayi! ' + fmt(matched) + " coins @ " + fmtOdds(odds) + atTxt + ".</span>";
+          else
+            msg.innerHTML = '<span class="ok">📌 Offer lag gayi — abhi unmatched hai, book mein khari hai. Koi is rate par raazi hua to khud match ho jayegi.</span>';
+          refreshMe(); refreshOffers(); refreshLists(false);
+        } else {
+          msg.innerHTML = '<span class="err">❌ ' + esc((res.body && res.body.error) || ("Error " + res.status)) + "</span>";
+        }
+      })
+      .catch(function(){ $("xslipPlace").disabled = false; msg.innerHTML = '<span class="err">Backend not reachable</span>'; });
+  };
+
+  /* ---------------- my exchange offers ---------------- */
+  function refreshOffers(){
+    var box = $("myOffers");
+    if (!box) return;
+    if (!token){ box.innerHTML = '<div class="empty">Login karne ke baad aap ki exchange offers yahan nazar aayengi.</div>'; return; }
+    api("/exchange/my-offers").then(function(res){
+      if (res.status !== 200 || !Array.isArray(res.body)){ box.innerHTML = '<div class="empty">Offers load nahi ho sakein.</div>'; return; }
+      if (!res.body.length){ box.innerHTML = '<div class="empty">Abhi koi exchange offer nahi hai. Kisi match ke neele/gulabi dabbe par click karke pehli offer lagayein.</div>'; return; }
+      var html = '<div id="offersMsg"></div>';
+      html += res.body.map(function(o){
+        var label = (o.eventHome || "") + " vs " + (o.eventAway || "");
+        if (!o.eventHome) label = o.eventId;
+        var stRaw = String(o.status || "open").toLowerCase();
+        var stCls = stRaw.replace(/[^a-z_]/g, "");
+        var matched = Number(o.sizeMatched != null ? o.sizeMatched : o.matchedStake) || 0;
+        var remain = Number(o.sizeRemaining != null ? o.sizeRemaining : o.unmatchedStake) || 0;
+        var canCancel = remain > 0 && ["open", "partially_matched", "partial", "unmatched"].indexOf(stRaw) >= 0;
+        return '<div class="bet-item"><span><b>' + esc(label) + '</b></span>' +
+          '<span><span class="side-tag ' + esc(o.side) + '">' + esc(o.side) + "</span></span>" +
+          '<span><b>' + esc(o.selection) + "</b></span>" +
+          '<span>@ ' + fmtOdds(o.odds) + "</span><span>Stake: " + fmt(o.stake) + "</span>" +
+          '<span>Matched: ' + fmt(matched) + " · Baaki: " + fmt(remain) + "</span>" +
+          '<span class="st ' + esc(stCls) + '">' + esc(stRaw.replace(/_/g, " ")) + "</span>" +
+          (canCancel ? '<button class="btn-ghost cancel-btn" data-cancel="' + esc(o.id) + '">Cancel (refund)</button>' : "") +
+          "</div>";
+      }).join("");
+      box.innerHTML = html;
+      Array.prototype.forEach.call(box.querySelectorAll("[data-cancel]"), function(btn){
+        btn.onclick = function(){
+          var oid = btn.getAttribute("data-cancel");
+          btn.disabled = true; btn.textContent = "Cancelling…";
+          api("/exchange/cancel/" + encodeURIComponent(oid), { method: "POST", body: {} })
+            .then(function(r){
+              var m = $("offersMsg");
+              if (r.status === 200){
+                refreshOffers(); refreshMe(); refreshLists(false);
+                setTimeout(function(){ var mm = $("offersMsg"); if (mm) mm.innerHTML = '<span class="ok">✅ Offer cancel ho gayi — unmatched coins balance mein wapas aa gaye.</span>'; }, 60);
+              } else if (m){
+                m.innerHTML = '<span class="err">❌ ' + esc((r.body && r.body.error) || ("Error " + r.status)) + "</span>";
+                btn.disabled = false; btn.textContent = "Cancel (refund)";
+              }
+            })
+            .catch(function(){ var m = $("offersMsg"); if (m) m.innerHTML = '<span class="err">Backend not reachable</span>'; btn.disabled = false; btn.textContent = "Cancel (refund)"; });
+        };
+      });
+    }).catch(function(){ box.innerHTML = '<div class="empty">Backend not reachable.</div>'; });
+  }
+
+  function matchCard(ev, isLive){
+    var badge = '<span class="badge real">REAL MATCH</span>';
+    var rows = isLive ? inningsRows(ev) : [];
+    var st = isLive ? statusText(ev) : "";
+    var html = '<div class="card' + (isLive ? " live" : "") + '">' +
+      '<div class="match-head"><span class="league">' + esc(ev.league || ev.sport || "") + "</span>" + badge + "</div>" +
+      '<div class="teams">' + esc(ev.home) + '<span class="vs">vs</span>' + esc(ev.away) + "</div>";
+    if (rows.length) html += '<div class="scoreline">' + rows.join("<br>") + "</div>";
+    if (st) html += '<div class="status-text">' + esc(st) + "</div>";
+    if (isLive) html += metaHtml(ev);
+    if (!isLive && ev.startTime) html += '<div class="start-time">🕒 ' + esc(new Date(ev.startTime).toLocaleString()) + "</div>";
+    html += exchangeHtml(ev);
+    html += marketsHtml(ev);
+    html += "</div>";
+    return html;
+  }
+
+  function bindOddsButtons(){
+    Array.prototype.forEach.call(document.querySelectorAll(".odd-btn"), function(btn){
+      btn.onclick = function(){
+        var ev = eventsById[btn.getAttribute("data-ev")];
+        slip = {
+          eventId: btn.getAttribute("data-ev"),
+          market: btn.getAttribute("data-mkt"),
+          selection: btn.getAttribute("data-sel"),
+          odds: Number(btn.getAttribute("data-odds")),
+          matchLabel: ev ? (ev.home + " vs " + ev.away) : ""
+        };
+        openSlip();
+        refreshLists(false); // re-render to highlight selection (no odds-flash reset issue: prevOdds kept)
+      };
+    });
+  }
+
+  function openSlip(){
+    if (!slip) return;
+    xslip = null; $("xslip").classList.remove("open");
+    $("slip").classList.add("open");
+    $("slipMatch").textContent = slip.matchLabel;
+    $("slipSel").textContent = slip.selection + " (" + slip.market + ")";
+    $("slipOdds").textContent = fmtOdds(slip.odds);
+    updateReturn();
+    $("slipMsg").textContent = "";
+  }
+  function updateReturn(){
+    if (!slip) return;
+    var stake = Number($("slipStake").value) || 0;
+    $("slipOdds").textContent = fmtOdds(slip.odds);
+    $("slipReturn").textContent = stake > 0 ? fmt(stake * slip.odds) + " credits" : "—";
+  }
+  $("slipStake").addEventListener("input", updateReturn);
+  $("slipClose").onclick = function(){ slip = null; $("slip").classList.remove("open"); refreshLists(false); };
+  $("slipPlace").onclick = function(){
+    var msg = $("slipMsg");
+    if (!token){ msg.innerHTML = '<span class="err">Pehle login karein (upar demo account diya hai).</span>'; return; }
+    if (!slip) return;
+    var stake = Math.floor(Number($("slipStake").value) || 0);
+    if (stake <= 0){ msg.innerHTML = '<span class="err">Stake sahi likhein.</span>'; return; }
+    $("slipPlace").disabled = true;
+    api("/bets", { method: "POST", body: { eventId: slip.eventId, market: slip.market, selection: slip.selection, stake: stake } })
+      .then(function(res){
+        $("slipPlace").disabled = false;
+        if (res.status === 200 || res.status === 201){
+          msg.innerHTML = '<span class="ok">✅ Bet lag gayi! ' + stake + " credits @ " + fmtOdds(slip.odds) + "</span>";
+          refreshMe(); refreshBets();
+        } else {
+          msg.innerHTML = '<span class="err">❌ ' + esc((res.body && res.body.error) || ("Error " + res.status)) + "</span>";
+        }
+      })
+      .catch(function(){ $("slipPlace").disabled = false; msg.innerHTML = '<span class="err">Backend not reachable</span>'; });
+  };
+
+  /* ---------------- lists ---------------- */
+  function refreshLists(bindOnly){
+    return Promise.all([
+      api("/sports/live").catch(function(){ return null; }),
+      api("/sports/events").catch(function(){ return null; })
+    ]).then(function(results){
+      var liveRes = results[0], evRes = results[1];
+      if (!evRes || evRes.status !== 200){ setOffline(true); return; }
+      setOffline(false);
+      lastOk = Date.now();
+      var allEvents = Array.isArray(evRes.body) ? evRes.body : [];
+      var events = allEvents.filter(isReal); // simulated events are dropped entirely
+      eventsById = {};
+      events.forEach(function(ev){ eventsById[ev.id] = ev; });
+      // merge /sports/live (single object or array) into the live set — real only
+      var liveMap = {};
+      events.filter(function(e){ return e.status === "live"; }).forEach(function(e){ liveMap[e.id] = e; });
+      if (liveRes && liveRes.status === 200 && liveRes.body){
+        var extra = Array.isArray(liveRes.body) ? liveRes.body : [liveRes.body];
+        extra.forEach(function(e){ if (e && e.id && isReal(e)){ liveMap[e.id] = e; eventsById[e.id] = e; } });
+      }
+      var live = Object.keys(liveMap).map(function(k){ return liveMap[k]; });
+      var upcoming = events.filter(function(e){ return e.status === "upcoming"; })
+        .sort(function(a, b){ return new Date(a.startTime) - new Date(b.startTime); });
+      // exchange books for every shown match (live + upcoming), then render
+      var shown = live.concat(upcoming);
+      return Promise.all(shown.map(function(ev){
+        return api("/exchange/book/" + encodeURIComponent(ev.id))
+          .then(function(r){ if (r.status === 200 && r.body && r.body.book) booksById[ev.id] = r.body; })
+          .catch(function(){});
+      })).then(function(){
+        $("liveList").innerHTML = live.length ? live.map(function(ev){ return matchCard(ev, true); }).join("") : '<div class="empty" style="font-size:15px;">Abhi koi match live nahi — aane wale matches neeche hain 👇</div>';
+        $("upcomingList").innerHTML = upcoming.length ? upcoming.map(function(ev){ return matchCard(ev, false); }).join("") : '<div class="empty">Abhi koi upcoming real match nahi hai.</div>';
+        bindOddsButtons();
+        bindExchangeBoxes();
+        bindMarketToggles();
+        if (slip && $("slip").classList.contains("open")) updateReturn();
+      });
+    });
+  }
+
+  function refreshBets(){
+    var box = $("myBets");
+    if (!token){ box.innerHTML = '<div class="empty">Login karne ke baad aap ki bets yahan nazar aayengi.</div>'; return; }
+    api("/bets").then(function(res){
+      if (res.status !== 200 || !Array.isArray(res.body)){ box.innerHTML = '<div class="empty">Bets load nahi ho sakein.</div>'; return; }
+      if (!res.body.length){ box.innerHTML = '<div class="empty">Abhi koi bet nahi lagi.</div>'; return; }
+      box.innerHTML = res.body.map(function(b){
+        var ev = eventsById[b.eventId];
+        var label = ev ? (ev.home + " vs " + ev.away) : b.eventId;
+        var st = String(b.status || "open").toLowerCase();
+        return '<div class="bet-item"><span><b>' + esc(label) + '</b></span>' +
+          '<span>' + esc(b.market) + ": <b>" + esc(b.selection) + "</b></span>" +
+          '<span>@ ' + fmtOdds(b.odds) + "</span><span>Stake: " + fmt(b.stake) + "</span>" +
+          '<span>Return: ' + fmt(b.potentialReturn) + '</span><span class="st ' + esc(st) + '">' + esc(st) + "</span></div>";
+      }).join("");
+    }).catch(function(){ box.innerHTML = '<div class="empty">Backend not reachable.</div>'; });
+  }
+
+  function setOffline(v){
+    offline = v;
+    $("offline").style.display = v ? "block" : "none";
+    if (v) $("updatedLabel").textContent = "backend unreachable";
+  }
+
+  /* ---------------- boot + polling ---------------- */
+  setInterval(function(){
+    if (!lastOk) return;
+    var s = Math.floor((Date.now() - lastOk) / 1000);
+    if (!offline) $("updatedLabel").textContent = "updated " + s + "s ago · auto-refresh 5s";
+  }, 1000);
+
+  renderWallet();
+  refreshMe();
+  refreshLists();
+  refreshBets();
+  refreshOffers();
+  setInterval(refreshLists, 5000);
+  setInterval(refreshBets, 5000);
+  setInterval(refreshOffers, 5000);
+  setInterval(refreshMe, 15000);
+})();
+</script>
+</body>
+</html>

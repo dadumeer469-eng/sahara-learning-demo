@@ -1,0 +1,236 @@
+'use strict';
+// Tests for the betting exchange (server/exchange.js) — back/lay offers,
+// escrow, matching (incl. partial fills + price improvement), cancel
+// refunds, settlement (win / lose / void) and the liquidity bots.
+// Everything is virtual play credits; events enter via the same Cricbuzz
+// ingest path as production, driven with fabricated payloads.
+const { test, before, after } = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const crypto = require('node:crypto');
+
+process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-exch-')), 'test.db');
+const { server } = require('../server/index');
+const { db } = require('../server/db');
+const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
+const { ingestPayload } = require('../server/realdata');
+const { refreshBotLiquidity } = require('../server/exchange');
+
+function changeBalance(user, amount, type, note) {
+  const balanceAfter = user.balance + amount;
+  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
+  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
+    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
+  return balanceAfter;
+}
+const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets);
+const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real Beta' }) => ({
+  matches: [{
+    match: {
+      matchInfo: {
+        matchId, seriesId: 1, seriesName: 'Fabricated Series (test)',
+        matchDesc: '1st Match', matchFormat: 'T20',
+        startDate: Date.now() + 3600e3, state, status,
+        team1: { teamId: 11, teamName: t1, teamSName: 'RAL' },
+        team2: { teamId: 22, teamName: t2, teamSName: 'RBE' },
+        venueInfo: { ground: 'Test Oval', city: 'Testville' },
+        currBatTeamId: 11,
+      },
+    },
+  }],
+});
+
+let base;
+const tokens = {};
+before(async () => {
+  await new Promise((r) => server.listen(0, r));
+  base = `http://127.0.0.1:${server.address().port}`;
+  ingest(fakeRealPayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
+  for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
+    const r = await call('POST', '/auth/register', {
+      email: `${name}@example.com`, password: 'secret123', firstname: name.toUpperCase(), lastname: 'Ex',
+      username: `user${name}`, country: 'PK', currency: 'DEMO',
+    });
+    assert.equal(r.status, 201);
+    tokens[name] = r.data.accessToken;
+  }
+});
+after(() => server.close());
+
+const call = async (method, p, body, auth) => {
+  const res = await fetch(base + p, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, data: await res.json().catch(() => ({})) };
+};
+const wallet = async (t) => (await call('GET', '/wallet', null, t)).data.balance;
+const EV = 'cbz-990001';
+
+test('back offer locks stake as escrow and rests in the book', async () => {
+  const r = await call('POST', '/exchange/offer',
+    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 500 }, tokens.a);
+  assert.equal(r.status, 201);
+  assert.equal(r.data.balance, 4500);
+  assert.equal(r.data.offer.escrowLocked, 500);
+  assert.equal(r.data.offer.escrowHeld, 500);
+  assert.equal(r.data.offer.sizeMatched, 0);
+  assert.equal(r.data.offer.sizeRemaining, 500);
+  assert.equal(r.data.offer.status, 'open');
+  assert.equal(r.data.matchedPairs, 0);
+  const book = await call('GET', `/exchange/book/${EV}`);
+  assert.equal(book.data.totalMatched, 0);
+  assert.deepEqual(book.data.book['Real Alpha'].availableToLay, [{ odds: 2.0, amount: 500 }]);
+  assert.deepEqual(book.data.book['Real Alpha'].availableToBack, []);
+});
+
+test('lay offer locks liability and fully matches the resting back at its price', async () => {
+  const r = await call('POST', '/exchange/offer',
+    { eventId: EV, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 500 }, tokens.b);
+  assert.equal(r.status, 201);
+  // liability = round(500 * (2.0 - 1)) = 500
+  assert.equal(r.data.offer.escrowLocked, 500);
+  assert.equal(r.data.balance, 4500);
+  assert.equal(r.data.matchedPairs, 1);
+  assert.equal(r.data.offer.status, 'matched');
+  assert.equal(r.data.offer.sizeMatched, 500);
+  const pair = db.prepare('SELECT * FROM exchange_pairs WHERE event_id = ?').get(EV);
+  assert.equal(pair.odds, 2.0);
+  assert.equal(pair.stake, 500);
+  assert.equal(pair.liability, 500);
+  const book = await call('GET', `/exchange/book/${EV}`);
+  assert.equal(book.data.totalMatched, 500);
+  assert.equal(book.data.book['Real Alpha'].totalMatched, 500);
+});
+
+test('price improvement: taker lay matched at resting back odds, excess liability refunded', async () => {
+  // C rests a back at 1.8; D lays at 2.0 and is matched at 1.8.
+  const c = await call('POST', '/exchange/offer',
+    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 1.8, stake: 300 }, tokens.c);
+  assert.equal(c.data.balance, 4700);
+  const d = await call('POST', '/exchange/offer',
+    { eventId: EV, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 300 }, tokens.d);
+  assert.equal(d.data.matchedPairs, 1);
+  // D reserved round(300*1.0)=300 liability, pair needs round(300*0.8)=240 -> 60 refunded.
+  assert.equal(d.data.balance, 5000 - 300 + 60);
+  const pair = db.prepare(
+    "SELECT * FROM exchange_pairs WHERE event_id = ? AND backer_id = (SELECT id FROM users WHERE email = 'c@example.com')",
+  ).get(EV);
+  assert.equal(pair.odds, 1.8);
+  assert.equal(pair.liability, 240);
+});
+
+test('partial fill, then cancel refunds only the unmatched remainder', async () => {
+  const e = await call('POST', '/exchange/offer',
+    { eventId: EV, selection: 'Real Beta', side: 'back', odds: 2.0, stake: 1000 }, tokens.e);
+  assert.equal(e.data.balance, 4000);
+  const f = await call('POST', '/exchange/offer',
+    { eventId: EV, selection: 'Real Beta', side: 'lay', odds: 2.0, stake: 400 }, tokens.f);
+  assert.equal(f.data.balance, 4600); // liability round(400*1) = 400
+  const mine = await call('GET', '/exchange/my-offers', null, tokens.e);
+  const offer = mine.data.find((o) => o.id === e.data.offer.id);
+  assert.equal(offer.status, 'partially_matched');
+  assert.equal(offer.sizeMatched, 400);
+  assert.equal(offer.sizeRemaining, 600);
+  const cancel = await call('POST', `/exchange/cancel/${offer.id}`, {}, tokens.e);
+  assert.equal(cancel.status, 200);
+  assert.equal(cancel.data.refunded, 600);
+  assert.equal(cancel.data.balance, 4600);
+  assert.equal(cancel.data.offer.status, 'cancelled');
+});
+
+test('offer validation rejects bad prices, stakes, selections and strangers', async () => {
+  const bad = [
+    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 1.0, stake: 100 },
+    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 1001, stake: 100 },
+    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 0 },
+    { eventId: EV, selection: 'Nobody', side: 'back', odds: 2.0, stake: 100 },
+    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 999999 },
+    { eventId: EV, selection: 'Real Alpha', side: 'lay', odds: 100, stake: 5000 }, // liability 495,000
+    { eventId: EV, selection: 'Real Alpha', side: 'middle', odds: 2.0, stake: 100 },
+  ];
+  for (const body of bad) {
+    const r = await call('POST', '/exchange/offer', body, tokens.a);
+    assert.equal(r.status, 400, JSON.stringify(body));
+  }
+  const noAuth = await call('POST', '/exchange/offer', bad[0]);
+  assert.equal(noAuth.status, 401);
+  // B cannot cancel A's (matched) offer — ownership is checked first.
+  const aOffers = await call('GET', '/exchange/my-offers', null, tokens.a);
+  const foreign = await call('POST', `/exchange/cancel/${aOffers.data[0].id}`, {}, tokens.b);
+  assert.equal(foreign.status, 403);
+});
+
+test('settlement: matched pairs pay the pot to the winning side', async () => {
+  ingest(fakeRealPayload({ matchId: 990001, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
+  // Pair 1: A backed Alpha (won) -> pot 500 + 500 = 1000 on top of 4500.
+  assert.equal(await wallet(tokens.a), 5500);
+  // B laid Alpha (lost) -> nothing back.
+  assert.equal(await wallet(tokens.b), 4500);
+  // Pair 2: C backed Alpha @1.8 -> pot 300 + 240 = 540 on top of 4700.
+  assert.equal(await wallet(tokens.c), 5240);
+  // D laid (lost) -> stays at post-improvement balance.
+  assert.equal(await wallet(tokens.d), 4760);
+  // Pair 3: E backed Beta (lost) -> nothing; F laid Beta (won) -> pot 400 + 400 = 800.
+  assert.equal(await wallet(tokens.e), 4600);
+  assert.equal(await wallet(tokens.f), 5400);
+  const open = db.prepare("SELECT COUNT(*) AS n FROM exchange_pairs WHERE status = 'open'").get();
+  assert.equal(open.n, 0);
+  const book = await call('GET', `/exchange/book/${EV}`);
+  assert.equal(book.data.totalMatched, 1200); // volume is history — survives settlement
+});
+
+test('void match refunds both sides of a matched pair in full', async () => {
+  ingest(fakeRealPayload({ matchId: 990002, state: 'Preview', status: 'Match starts soon' }));
+  const ev2 = 'cbz-990002';
+  const g = await call('POST', '/exchange/offer',
+    { eventId: ev2, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 200 }, tokens.g);
+  assert.equal(g.data.balance, 4800);
+  const h = await call('POST', '/exchange/offer',
+    { eventId: ev2, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 200 }, tokens.h);
+  assert.equal(h.data.balance, 4800);
+  assert.equal(h.data.matchedPairs, 1);
+  ingest(fakeRealPayload({ matchId: 990002, state: 'Complete', status: 'Match abandoned due to rain' }));
+  assert.equal(await wallet(tokens.g), 5000); // stake refunded
+  assert.equal(await wallet(tokens.h), 5000); // liability refunded
+  const pair = db.prepare('SELECT * FROM exchange_pairs WHERE event_id = ?').get(ev2);
+  assert.equal(pair.status, 'refunded');
+});
+
+test('liquidity bots keep a two-sided book and never match each other', async () => {
+  ingest(fakeRealPayload({ matchId: 990003, state: 'Preview', status: 'Match starts soon' }));
+  const ev3 = 'cbz-990003';
+  const bots = db.prepare('SELECT * FROM users WHERE is_bot = 1').all();
+  assert.equal(bots.length, 2);
+  const r1 = refreshBotLiquidity(db, changeBalance);
+  assert.ok(r1.posted >= 4, `expected >= 4 bot offers, got ${r1.posted}`);
+  const book = await call('GET', `/exchange/book/${ev3}`);
+  for (const sel of ['Real Alpha', 'Real Beta']) {
+    assert.ok(book.data.book[sel].availableToBack.length >= 1, `${sel} has a back price`);
+    assert.ok(book.data.book[sel].availableToLay.length >= 1, `${sel} has a lay price`);
+  }
+  // The two bots' prices straddle the model odds, so without the
+  // bot-vs-bot exclusion they would have filled each other instantly.
+  const botPairs = db.prepare(`
+    SELECT COUNT(*) AS n FROM exchange_pairs p
+    JOIN users bu ON bu.id = p.backer_id JOIN users lu ON lu.id = p.layer_id
+    WHERE bu.is_bot = 1 AND lu.is_bot = 1
+  `).get();
+  assert.equal(botPairs.n, 0);
+  // A second refresh replaces the resting offers instead of piling up.
+  const restingBefore = db.prepare(
+    "SELECT COUNT(*) AS n FROM exchange_offers WHERE event_id = ? AND status IN ('open','partially_matched')",
+  ).get(ev3).n;
+  refreshBotLiquidity(db, changeBalance);
+  const restingAfter = db.prepare(
+    "SELECT COUNT(*) AS n FROM exchange_offers WHERE event_id = ? AND status IN ('open','partially_matched')",
+  ).get(ev3).n;
+  assert.equal(restingAfter, restingBefore);
+  for (const bot of bots) {
+    const fresh = db.prepare('SELECT balance FROM users WHERE id = ?').get(bot.id);
+    assert.ok(fresh.balance >= 0, 'bot balance never negative');
+  }
+});
