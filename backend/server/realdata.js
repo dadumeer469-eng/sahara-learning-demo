@@ -23,12 +23,36 @@
 //         random); v4 is used deterministically here.
 //   POST https://oc.crickapi.com/mapping/getHomeMapData
 //     headers: Content-Type: application/json, type: home
-//     body: {"p":[],"s":[seriesKeys],"u":[],"v":[venueKeys],
+//     body: {"p":[playerKeys],"s":[seriesKeys],"u":[],"v":[venueKeys],
 //            "t":[teamKeys],"lc":"en"}
-//     -> {t:[{f_key, n, sn, ...}], s:[...], v:[...], p:[], u:[]} —
-//     resolves the compact team/series/venue keys in the top-matches
-//     payload to names. Only keys not already cached are requested, like
-//     the site does with localStorage.
+//     -> {t:[{f_key, n, sn, ...}], s:[...], v:[...], p:[{f_key, n}], u:[]}
+//     — resolves the compact team/series/venue keys in the top-matches
+//     payload to names, and (slice 3) the SV3 player keys to names.
+//     Only keys not already cached are requested, like the site does
+//     with localStorage.
+//   GET https://api.goscorer.com/api/v3/getSV3?key=<matchKey>
+//     (slice 3) — live detail for ONE live match: batsmen at the crease
+//     (p/q/s), current bowler (b/c), recent overs ball-by-ball (rb),
+//     Test session + overs-left-today (w), Test day number (numDays).
+//     See parseCrexSV3 for the verified field map. One request per live
+//     match per poll; a failure never fails the poll.
+//
+// FLAG VERDICT (slice 3, verified 1 Dec 2026 against the live responses
+// and Crex's own web client JS — main bundle + lazy chunks 5/12/15/18):
+// NO keyless Crex endpoint returns a flag image URL per team.
+// getTopMatches / getLiveMatches / getSV3 / getSC4 carry no flag field;
+// the mapping endpoint returns team colours only ({cc, uc, dc}); the
+// `fi` field on some getLiveMatches entries is a per-match FanCode
+// broadcaster logo (cricketvectors.akamaized.net/cFancode/…), NOT a
+// team flag. Crex's own client BUILDS flag URLs as
+// cricketvectors.akamaized.net/Teams/<team-fkey>.png — a construction,
+// which the owner's no-fake rule forbids. So this module exposes NO
+// flagUrl anywhere: the frontend shows the team code only.
+// Also unsourcable: the gold "Ball" label (a Crex UI affordance, not a
+// data field). Sourced via SV3: batsmen, bowler, ball-by-ball, session
+// (S1), overs-left-today, day number. The SV3 `R` field (Crex's own
+// win-%/odds ranges) is NEVER read — rates come only from the
+// reference-site scraper.
 //
 // Field map (reverse-engineered from the site's own client code and
 // verified against its server-rendered data — see research/
@@ -75,6 +99,12 @@
 
 const TOP_MATCHES_URL = 'https://api.goscorer.com/api/v4/getTopMatches';
 const MAPPING_URL = 'https://oc.crickapi.com/mapping/getHomeMapData';
+// Live-detail endpoint (the site's own match page calls this, see
+// chunk 5 `getMatchsV3PHP` / `fetchSv3`): GET, key = the match key
+// from the top-matches payload ("12JN"). No key, no login — the same
+// call the public crex.com website makes from the browser. One request
+// per LIVE match per poll (usually 1–3); failures never fail the poll.
+const SV3_URL = 'https://api.goscorer.com/api/v3/getSV3';
 const FEED_URL = TOP_MATCHES_URL;
 // 30 s poll, same as before — the feed itself refreshes on roughly that
 // cadence, and polling faster would only re-read the same payload.
@@ -242,13 +272,14 @@ function mappingLookups(mapping) {
     return map;
   };
   const m = mapping && typeof mapping === 'object' ? mapping : {};
-  return { t: toMap(m.t), s: toMap(m.s), v: toMap(m.v) };
+  return { t: toMap(m.t), s: toMap(m.s), v: toMap(m.v), p: toMap(m.p) };
 }
 
 // Score-card fields for one parsed match — pure arithmetic on the live
 // Crex innings data (gap-analysis §14). Anything not derivable is null,
-// never guessed: batsmen, bowler, session, overs-left-today, per-ball
-// values and flags do not exist in the feed, so none are computed here.
+// never guessed. Batsmen, bowler, ball-by-ball, session and overs-left
+// are NOT computed here — they come from the SV3 live-detail payload
+// (parseCrexSV3 below), never from this feed.
 //   crr          current innings run rate (runs / overs, 2dp)
 //   target       runs the chasing side must reach (Tests + limited-overs
 //                chases); the eventual target during a Test 3rd innings
@@ -288,6 +319,153 @@ function computeScoreFields({ format, startMs, parsedInns, latest }) {
     fields.needsRuns = fields.target - second.runs;
   }
   return fields;
+}
+
+// -------------------------------------------------- SV3 live detail
+// Parse the Crex live-detail payload for ONE live match:
+//   GET https://api.goscorer.com/api/v3/getSV3?key=<matchKey>
+// (the site's own match page fetches this — chunk 5 `fetchSv3` —
+// alongside getTopMatches). `playerNames` is the mapping lookup Map
+// (f_key -> {n}) so keys become names; a key with no name is OMITTED,
+// never shown as a bare key. `opts.currentBalls` = legal balls in the
+// innings in progress (from the top-matches parse); `opts.isTest` gates
+// the Test-only fields (session, overs-left-today).
+//
+// Field map — reverse-engineered from the site's own client code
+// (chunk 18 `parseScoreBoard2` / the live-data parser) and VERIFIED
+// against the live NZ vs India Test on 1 Dec 2026 (~04:30 PKT) and
+// Crex's own server-rendered match page for the same minute
+// (Rahul 62(185), Padikkal 59(156)*, Jamieson 0-28 (14.4), over 66):
+//   p  "strikerKey.nonStrikerKey" — batsmen at the crease
+//      ("EI.AK" = Padikkal.Rahul)
+//   q  striker figures "runs.balls*" ("59.156*" = Padikkal 59(156)*)
+//   s  non-striker figures "runs.balls" ("62.185" = Rahul 62(185))
+//   b  current bowler key ("13F" = Jamieson)
+//   c  current bowler figures "runs.balls.wkts[.?.?]" — ONLY the first
+//      three numbers are decoded ("28.88.0.73" = 0-28 in 88 balls);
+//      the 4th number's meaning is unverified, so it is never surfaced.
+//   rb recent overs, chronological: [{b:[{bf,d,t,u}], bt, i, o, r, ts}]
+//      o = over number, i = 0-based innings index, r = runs in the over,
+//      ts = "runs/wkts" after the over, u = runs off the ball, verbatim
+//      ("0","1","4","6","W",...). Verified: over 66, 4 balls, all "0".
+//   w  "session/…/dayBalls/declared1/declared2/declared3/declared4"
+//      (chunk 18: sn = w[0]; tod = (6*w[2] − ballsInCurrentInnings)
+//      in overs.balls notation). Verified arithmetically against the
+//      owner's 1 Dec screenshot: w "1/3/142/…", 62.2 ov (374 balls) ->
+//      6*142−374 = 478 balls = "79.4" overs left today, exactly as shown.
+//      w[3..6] are the per-innings declared flags (w[5]=1 here: NZ 2nd
+//      innings declared — matches the "!" in top-matches `l`).
+//   numDays  Test day number, direct from Crex (handles rest days — the
+//      PKT-date arithmetic in computeScoreFields cannot). Verified: 5.
+//   D  completed overs in the innings in progress (65).
+//
+// DELIBERATELY NOT USED (never a rate, never guessed):
+//   R  Crex's own win-%/odds ranges ("60-70,36-38,1.04-1.05") — rates
+//      come ONLY from the reference-site scraper. Never read.
+//   M, S, x, g, F, i, t, A, L, Z, e, f, h, ca, cb, ... — opaque or
+//      unverified; ignored.
+//   FLAG: no SV3 field carries a flag image URL, and no other probed
+//      Crex endpoint does either (see the file header) — there is no
+//      flagUrl anywhere in this module, by design.
+// Returns null when the payload carries nothing usable.
+function parseCrexSV3(raw, playerNames, opts = {}) {
+  if (!raw || typeof raw !== 'object') return null;
+  const names = playerNames instanceof Map ? playerNames : new Map();
+  const nameOf = (key) => {
+    const e = names.get(key);
+    return e && typeof e.n === 'string' && e.n ? e.n : null;
+  };
+  // "runs.balls" with an optional trailing "*" (striker on strike).
+  const parseRunsBalls = (s) => {
+    if (typeof s !== 'string') return null;
+    const m = /^(\d+)\.(\d+)\*?$/.exec(s.trim());
+    if (!m) return null;
+    return { runs: Number(m[1]), balls: Number(m[2]) };
+  };
+  const detail = {
+    batsmen: [], bowler: null, balls: [],
+    session: null, oversLeftToday: null, dayNumber: null,
+  };
+  // Batsmen at the crease.
+  if (typeof raw.p === 'string') {
+    const keys = raw.p.split('.');
+    const figs = [parseRunsBalls(raw.q), parseRunsBalls(raw.s)];
+    keys.slice(0, 2).forEach((key, idx) => {
+      if (!key) return;
+      const name = nameOf(key);
+      if (!name) return;
+      const f = figs[idx];
+      detail.batsmen.push({
+        key, name,
+        runs: f ? f.runs : null, balls: f ? f.balls : null,
+        onStrike: idx === 0,
+      });
+    });
+  }
+  // Current bowler (+ figures when they parse).
+  if (typeof raw.b === 'string' && raw.b) {
+    const name = nameOf(raw.b);
+    if (name) {
+      let figures = null;
+      if (typeof raw.c === 'string') {
+        const parts = raw.c.split('.').map(Number);
+        if (parts.length >= 3 && parts.slice(0, 3).every(Number.isFinite)) {
+          const balls = parts[1];
+          figures = {
+            runs: parts[0], balls, wickets: parts[2],
+            overs: `${Math.floor(balls / 6)}.${balls % 6}`,
+          };
+        }
+      }
+      detail.bowler = {
+        key: raw.b, name,
+        runs: figures ? figures.runs : null,
+        balls: figures ? figures.balls : null,
+        wickets: figures ? figures.wickets : null,
+        overs: figures ? figures.overs : null,
+      };
+    }
+  }
+  // Ball-by-ball: recent overs, in source (chronological) order.
+  if (Array.isArray(raw.rb)) {
+    for (const over of raw.rb) {
+      if (!over || typeof over !== 'object') continue;
+      const overNo = Number(over.o);
+      if (!Number.isFinite(overNo) || !Array.isArray(over.b)) continue;
+      const balls = [];
+      for (const ball of over.b) {
+        if (ball && ball.u !== undefined && ball.u !== null) balls.push(String(ball.u));
+      }
+      detail.balls.push({
+        over: overNo,
+        inningsId: Number.isFinite(Number(over.i)) ? Number(over.i) + 1 : null,
+        balls,
+        runs: Number.isFinite(Number(over.r)) ? Number(over.r) : null,
+        score: typeof over.ts === 'string' ? over.ts : null,
+      });
+    }
+  }
+  // Test session + overs left today (Crex's own client formula — see
+  // the field map above). Gated to Tests: other formats have no sessions
+  // and no 90-over day.
+  if (opts.isTest && typeof raw.w === 'string') {
+    const parts = raw.w.split('/');
+    const session = Number(parts[0]);
+    if (Number.isFinite(session) && session > 0) detail.session = Math.floor(session);
+    const dayBalls = Number(parts[2]);
+    const curBalls = Number(opts.currentBalls);
+    if (Number.isFinite(dayBalls) && Number.isFinite(curBalls) && curBalls >= 0) {
+      const left = 6 * dayBalls - curBalls;
+      if (left >= 0) detail.oversLeftToday = `${Math.floor(left / 6)}.${left % 6}`;
+    }
+  }
+  // Test day number, direct from Crex.
+  const day = Number(raw.numDays);
+  if (Number.isFinite(day) && day > 0) detail.dayNumber = Math.floor(day);
+  if (!detail.batsmen.length && !detail.bowler && !detail.balls.length
+    && detail.session === null && detail.oversLeftToday === null
+    && detail.dayNumber === null) return null;
+  return detail;
 }
 
 // Parse the Crex top-matches payload (+ resolved mapping) into the
@@ -350,9 +528,33 @@ function parseCrexTopMatches(payload) {
       || (status === 'upcoming' && Number.isFinite(startMs)
         ? `Starts ${new Date(startMs).toISOString().slice(0, 16).replace('T', ' ')} UTC`
         : '');
+    // All innings, chronological, attributed team1/team2/team1/team2
+    // (the site's own display attribution — see the header note on
+    // follow-ons). Exposed as `innings` so the frontend can show BOTH
+    // teams' innings instead of only the one in progress.
+    const innings = parsedInns.filter(Boolean).map((p) => ({
+      inningsId: p.inningsId,
+      team: p.inningsId % 2 === 1 ? home : away,
+      teamShort: p.inningsId % 2 === 1 ? homeShort : awayShort,
+      runs: p.runs, wickets: p.wickets, overs: p.overs,
+      label: p.inningsId <= 2 ? '1st Inn' : '2nd Inn',
+      isDeclared: p.isDeclared,
+    }));
     // Score-card fields (B-9): CRR, target/equation, day number,
     // innings label, over number — derived from live Crex data only.
     const scoreFields = computeScoreFields({ format, startMs, parsedInns, latest });
+    // SV3 live detail (slice 3): batsmen, bowler, ball-by-ball, session,
+    // overs-left-today, and the authoritative Test day number. Attached
+    // by event id when the poller fetched it; null otherwise.
+    const liveDetail = payload && payload.liveDetail
+      ? (payload.liveDetail instanceof Map
+        ? payload.liveDetail.get(`cbz-${key}`)
+        : payload.liveDetail[`cbz-${key}`])
+      : null;
+    if (liveDetail && Number.isFinite(liveDetail.dayNumber)) {
+      // Crex's own day count beats the PKT-date arithmetic (rest days).
+      scoreFields.dayNumber = liveDetail.dayNumber;
+    }
     const parsed = {
       sourceId: key,
       id: `cbz-${key}`,
@@ -370,6 +572,8 @@ function parseCrexTopMatches(payload) {
       statusText,
       venue: (venue && venue.n) || null,
       ...scoreFields,
+      innings,
+      liveDetail: liveDetail || null,
       score: {
         team1: team1Inns,
         team2: team2Inns,
@@ -864,6 +1068,10 @@ function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload,
       dayNumber: m.dayNumber ?? null,
       inningsLabel: m.inningsLabel ?? null,
       overNumber: m.overNumber ?? null,
+      // All innings (slice 3) + SV3 live detail (batsmen, bowler,
+      // ball-by-ball, session, overs-left-today) — null when absent.
+      innings: Array.isArray(m.innings) ? m.innings : null,
+      liveDetail: m.liveDetail && typeof m.liveDetail === 'object' ? m.liveDetail : null,
       fancy: advanced.fancy,
       sourceUpdatedAt: nowIso(),
     });
@@ -929,12 +1137,55 @@ async function fetchMapping(doFetch, needed) {
       type: 'home',
     },
     body: JSON.stringify({
-      p: [], s: needed.s, u: [], v: needed.v, t: needed.t, lc: 'en',
+      // p = player keys (batsmen/bowler keys from SV3 live detail) —
+      // the endpoint resolves them to names the same way it does teams.
+      p: needed.p || [], s: needed.s, u: [], v: needed.v, t: needed.t, lc: 'en',
     }),
     signal: AbortSignal.timeout(15000),
   });
   if (!res.ok) throw new Error(`mapping HTTP ${res.status}`);
   return res.json();
+}
+
+// One SV3 live-detail fetch (GET, no key — see the SV3_URL note).
+// Returns the parsed JSON, or throws; callers treat a throw as
+// "no live detail for this match" and never fail the poll over it.
+async function fetchSV3(doFetch, matchKey) {
+  const res = await doFetch(`${SV3_URL}?key=${encodeURIComponent(matchKey)}`, {
+    headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`sv3 HTTP ${res.status} for ${matchKey}`);
+  const payload = await res.json();
+  if (!payload || typeof payload !== 'object') throw new Error(`sv3: unexpected payload for ${matchKey}`);
+  return payload;
+}
+
+// Player keys an SV3 payload references (batsmen, bowler, last bowlers,
+// per-ball bowlers) — so the mapping fetch can resolve them to names.
+function sv3PlayerKeys(raw) {
+  const keys = new Set();
+  if (!raw || typeof raw !== 'object') return keys;
+  if (typeof raw.p === 'string') {
+    for (const k of raw.p.split('.')) if (k) keys.add(k);
+  }
+  if (typeof raw.b === 'string' && raw.b) keys.add(raw.b);
+  for (const f of ['y', 'z']) {
+    if (typeof raw[f] === 'string') {
+      const k = raw[f].split('.')[0];
+      if (k) keys.add(k);
+    }
+  }
+  if (Array.isArray(raw.rb)) {
+    for (const o of raw.rb) {
+      if (o && Array.isArray(o.b)) {
+        for (const ball of o.b) {
+          if (ball && typeof ball.bf === 'string' && ball.bf) keys.add(ball.bf);
+        }
+      }
+    }
+  }
+  return keys;
 }
 
 // One-off cleanup of the old Cricbuzz feed's rows: non-finished cbz-*
@@ -971,7 +1222,7 @@ function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid,
   let lastCounts = null;
   // Mapping cache (f_key -> entry), like the site's localStorage cache:
   // only keys never seen before are requested.
-  const mapCache = { t: new Map(), s: new Map(), v: new Map() };
+  const mapCache = { t: new Map(), s: new Map(), v: new Map(), p: new Map() };
 
   async function pollOnce() {
     try {
@@ -979,8 +1230,24 @@ function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid,
       const entries = Array.isArray(top)
         ? top.map((e) => [e && e.f_key, e]).filter(([k]) => k)
         : Object.entries(top);
+      // SV3 live detail (slice 3): one GET per LIVE match, in parallel.
+      // A single match's failure (or all of them) never fails the poll —
+      // that match simply has no live detail this tick.
+      const liveKeys = [];
+      for (const [key, m] of entries) {
+        if (key && m && typeof m === 'object' && statusFromN(m.n) === 'live') liveKeys.push(key);
+      }
+      const sv3Raw = new Map();
+      if (liveKeys.length) {
+        const settled = await Promise.allSettled(
+          liveKeys.map(async (key) => [key, await fetchSV3(doFetch, key)]));
+        for (const r of settled) {
+          if (r.status === 'fulfilled') sv3Raw.set(r.value[0], r.value[1]);
+          else console.error('[realdata] sv3 failed:', String((r.reason && r.reason.message) || r.reason));
+        }
+      }
       // Collect the mapping keys this poll needs that are not cached yet.
-      const need = { t: new Set(), s: new Set(), v: new Set() };
+      const need = { t: new Set(), s: new Set(), v: new Set(), p: new Set() };
       for (const [, m] of entries) {
         if (!m || typeof m !== 'object') continue;
         if (m.b && !mapCache.t.has(m.b)) need.t.add(m.b);
@@ -991,25 +1258,48 @@ function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid,
         }
         if (m.v && !mapCache.v.has(m.v)) need.v.add(m.v);
       }
-      if (need.t.size || need.s.size || need.v.size) {
+      for (const raw of sv3Raw.values()) {
+        for (const k of sv3PlayerKeys(raw)) {
+          if (!mapCache.p.has(k)) need.p.add(k);
+        }
+      }
+      if (need.t.size || need.s.size || need.v.size || need.p.size) {
         const mapped = await fetchMapping(doFetch,
-          { t: [...need.t], s: [...need.s], v: [...need.v] });
-        for (const kind of ['t', 's', 'v']) {
+          { t: [...need.t], s: [...need.s], v: [...need.v], p: [...need.p] });
+        for (const kind of ['t', 's', 'v', 'p']) {
           const list = mapped && Array.isArray(mapped[kind]) ? mapped[kind] : [];
           for (const e of list) {
             if (e && e.f_key) mapCache[kind].set(e.f_key, e);
           }
         }
       }
-      const mapping = { t: mapCache.t, s: mapCache.s, v: mapCache.v };
-      const parsed = parseCrexTopMatches({ topMatches: top, mapping });
+      const mapping = { t: mapCache.t, s: mapCache.s, v: mapCache.v, p: mapCache.p };
+      // Parse the SV3 payloads against the resolved player names, keyed
+      // by event id for the parse below. The current innings' ball count
+      // (for overs-left-today) and the format come from the raw
+      // top-matches entry — no second parse needed.
+      const liveDetail = new Map();
+      for (const [key, raw] of sv3Raw) {
+        const entry = entries.find(([k]) => k === key);
+        const m = entry ? entry[1] : null;
+        if (!m) continue;
+        const latestStr = [m.j, m.k, m.l, m.m].reverse().find(Boolean);
+        const latestParsed = latestStr ? parseCrexScore(latestStr) : null;
+        const format = formatFromN(m.n, m.hb) || formatFromFo(m.fo) || 'T20';
+        const detail = parseCrexSV3(raw, mapCache.p, {
+          currentBalls: latestParsed ? oversToBalls(latestParsed.overs) : null,
+          isTest: /TEST/i.test(format),
+        });
+        if (detail) liveDetail.set(`cbz-${key}`, detail);
+      }
+      const parsed = parseCrexTopMatches({ topMatches: top, mapping, liveDetail });
       if (entries.length > 0 && parsed.length === 0) {
         // Non-empty feed but nothing parsed: a shape change (or a mapping
         // outage on first boot) — do NOT wipe the DB with an empty ingest.
         throw new Error('Crex parse: 0 matches parsed from a non-empty feed');
       }
       lastCounts = ingestPayload(db, changeBalance, settleEvent, settleEventVoid,
-        { topMatches: top, mapping }, settleLineBets);
+        { topMatches: top, mapping, liveDetail }, settleLineBets);
       if (entries.length > 0) {
         lastCounts.pruned = pruneLegacyEvents(db, new Set(parsed.map((m) => m.id)));
       }
@@ -1049,7 +1339,7 @@ function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid,
     start, stop, pollOnce,
     status: () => ({
       running, lastOkAt, lastError, lastCounts, pollMs: POLL_MS,
-      source: FEED_URL, mappingCached: mapCache.t.size + mapCache.s.size + mapCache.v.size,
+      source: FEED_URL, mappingCached: mapCache.t.size + mapCache.s.size + mapCache.v.size + mapCache.p.size,
     }),
   };
 }
@@ -1058,6 +1348,8 @@ module.exports = {
   createRealDataPoller,
   ingestPayload,
   parseCrexTopMatches,
+  parseCrexSV3,
+  sv3PlayerKeys,
   parseCrexScore,
   statusFromN,
   formatFromN,
@@ -1076,4 +1368,5 @@ module.exports = {
   FEED_URL,
   TOP_MATCHES_URL,
   MAPPING_URL,
+  SV3_URL,
 };

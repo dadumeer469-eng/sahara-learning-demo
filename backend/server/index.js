@@ -204,6 +204,13 @@ const eventRow = (r) => {
       row.dayNumber = st.dayNumber ?? null;
       row.inningsLabel = st.inningsLabel ?? null;
       row.overNumber = st.overNumber ?? null;
+      // All innings (slice 3) + SV3 live detail (batsmen, bowler,
+      // ball-by-ball, session, overs-left-today) — null when absent.
+      // No flagUrl is ever served: no Crex endpoint returns a flag
+      // image URL (see realdata.js header — flag verdict).
+      row.innings = Array.isArray(st.innings) ? st.innings : null;
+      row.liveDetail = st.liveDetail && typeof st.liveDetail === 'object'
+        ? st.liveDetail : null;
     }
     // NOTE: the old "simulated" branch was removed (2026-12-01,
     // rebuild B-9). Simulated matches were removed on the owner's order

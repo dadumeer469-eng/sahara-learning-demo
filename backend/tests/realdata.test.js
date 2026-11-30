@@ -540,3 +540,174 @@ test('score fields: upcoming match has nulls (nothing to derive yet)', () => {
   assert.equal(m.overNumber, null);
   assert.equal(m.dayNumber, 1);
 });
+
+// ------------------------------------------------- slice 3: SV3 live detail
+// Crex live-detail endpoint (GET api.goscorer.com/api/v3/getSV3) —
+// batsmen at the crease, current bowler, ball-by-ball, Test session +
+// overs-left-today, day number. Field map verified against the live
+// NZ vs India Test on 1 Dec 2026 (~04:30 PKT) and Crex's own
+// server-rendered match page for the same minute.
+const { parseCrexSV3, sv3PlayerKeys } = require('../server/realdata');
+// Real SV3 payload for NZ vs India (12JN), fetched live 1 Dec 2026
+// ~04:30 PKT (IND 150/1, 65.4 ov, rain stopped). Trimmed to the fields
+// the parser reads, plus opaque ones it must ignore (R, M, S, x, g...).
+const SV3_12JN = {
+  A: '0.0.0.0', B: 'Rain Stops Play', D: 65, F: '^R.^O',
+  J: '307/5(75.0', K: '150/1(65.4', L: '0.0.0', M: '157.151.159',
+  R: '60-70,36-38,1.04-1.05', S: '5.15.7.5.15,10.22.26.18.29',
+  Z: '0+0', a: 'R.O', b: '13F', c: '28.88.0.73', ca: 70, cb: 'w',
+  d: '0.0.0.1.0.0', e: 0, ed: 1796063400000, f: 1, fo: 'Test',
+  followOnRuns: 200, g: 'F0.O5', gen: 1, h: '1', i: '54/3.4.5',
+  j: '356/10(116.3', k: '246/10(86.1', l: '64:0.0.0.1.0.0',
+  la: 593, m: '65:1.0.0.0.0.0', mn: '2', ms: 2, mt: 1795730400000,
+  n: '63:0.0.0.0.0.0', n1: 0, numDays: 5, o: '&21ZrE', oh: 1, or: 0,
+  p: 'EI.AK', pb: 2, q: '59.156*', r: '6.0.3.59',
+  rb: [
+    { b: [0, 1, 2, 3, 4, 5].map((d) => ({ bf: '4X2', d: d + 1, t: 0, u: '0' })), bt: 'O', i: 3, o: 63, r: 0, ts: '148/1' },
+    { b: [0, 1, 2, 3, 4, 5].map((d) => ({ bf: 'AS', d: d + 1, t: 0, u: d === 3 ? '1' : '0' })), bt: 'O', i: 3, o: 64, r: 1, ts: '149/1' },
+    { b: [0, 1, 2, 3, 4, 5].map((d) => ({ bf: '4X2', d: d + 1, t: 0, u: d === 0 ? '1' : '0' })), bt: 'O', i: 3, o: 65, r: 1, ts: '150/1' },
+    { b: [0, 1, 2, 3].map((d) => ({ bf: '13F', d: d + 1, t: 0, u: '0' })), bt: 'O', i: 3, o: 66, r: 0, ts: '150/1' },
+  ],
+  rf: 1, s: '62.185', sd: 1792607400000, sf: '2GR', source_id: 1,
+  st: '1', t: '4.0.2.41', tp: 9977, tti: 0, w: '1/3/142/0/0/1/0',
+  wp: 'R,55860,188599,110299', x: '15K.22.55.43.107.0.2',
+  y: '4X2.78.27.1', z: 'AS.102.42.0',
+};
+// Player names for the keys above, exactly as the mapping endpoint
+// returned them live (POST oc.crickapi.com/mapping/getHomeMapData).
+const SV3_PLAYERS = new Map([
+  ['EI', { f_key: 'EI', n: 'Devdutt Padikkal' }],
+  ['AK', { f_key: 'AK', n: 'KL Rahul' }],
+  ['13F', { f_key: '13F', n: 'Kyle Jamieson' }],
+  ['4X2', { f_key: '4X2', n: 'Nathan Smith' }],
+  ['AS', { f_key: 'AS', n: 'Matt Henry' }],
+]);
+
+test('sv3: real NZ vs India payload — batsmen, bowler, ball-by-ball', () => {
+  const d = parseCrexSV3(SV3_12JN, SV3_PLAYERS, { currentBalls: 394, isTest: true });
+  assert.ok(d, 'detail parsed');
+  // Batsmen at the crease (Crex's own page, same minute: Rahul 62(185),
+  // Padikkal 59(156)*, striker Padikkal — 65.4 was bowled to him).
+  assert.deepEqual(d.batsmen, [
+    { key: 'EI', name: 'Devdutt Padikkal', runs: 59, balls: 156, onStrike: true },
+    { key: 'AK', name: 'KL Rahul', runs: 62, balls: 185, onStrike: false },
+  ]);
+  // Current bowler (same minute: Jamieson 0-28, 14.4 ov = 88 balls).
+  assert.deepEqual(d.bowler, {
+    key: '13F', name: 'Kyle Jamieson', runs: 28, balls: 88, wickets: 0, overs: '14.4',
+  });
+  // Ball-by-ball: recent overs, chronological; the current over (66th)
+  // has 4 balls, all dots — 65.4 in cricket notation.
+  assert.equal(d.balls.length, 4);
+  assert.deepEqual(d.balls[3], {
+    over: 66, inningsId: 4, balls: ['0', '0', '0', '0'], runs: 0, score: '150/1',
+  });
+  assert.deepEqual(d.balls[1], {
+    over: 64, inningsId: 4, balls: ['0', '0', '0', '1', '0', '0'], runs: 1, score: '149/1',
+  });
+  assert.equal(d.session, 1); // "Session 1" on Crex's own page
+  assert.equal(d.dayNumber, 5);
+  // Exact key set: nothing rate-adjacent (SV3 `R` is never read) and
+  // no flag — no Crex endpoint returns a flag image URL.
+  assert.deepEqual(Object.keys(d).sort(),
+    ['balls', 'batsmen', 'bowler', 'dayNumber', 'oversLeftToday', 'session']);
+});
+
+test('sv3: overs-left-today matches the owner screenshot arithmetic', () => {
+  // Screenshot (1 Dec): 62.2 ov (374 balls), "Overs Left Today: 79.4",
+  // w = "1/3/142/…": 6*142 − 374 = 478 balls = 79 overs 4 balls.
+  const d = parseCrexSV3(SV3_12JN, SV3_PLAYERS, { currentBalls: 374, isTest: true });
+  assert.equal(d.oversLeftToday, '79.4');
+  // At the later fetch time (65.4 ov, 394 balls): 6*142 − 394 = 458.
+  const later = parseCrexSV3(SV3_12JN, SV3_PLAYERS, { currentBalls: 394, isTest: true });
+  assert.equal(later.oversLeftToday, '76.2');
+});
+
+test('sv3: empty/garbage/unresolvable input yields null; non-Test gates Test-only fields', () => {
+  assert.equal(parseCrexSV3(null, SV3_PLAYERS), null);
+  assert.equal(parseCrexSV3({}, SV3_PLAYERS), null);
+  assert.equal(parseCrexSV3({ R: '60-70,36-38,1.04-1.05' }, SV3_PLAYERS), null);
+  // Player keys with no mapping entry are omitted, never shown as keys —
+  // the nameless detail is still usable (balls/session/day need no names).
+  const nameless = parseCrexSV3(SV3_12JN, new Map(), { currentBalls: 394, isTest: true });
+  assert.ok(nameless, 'nameless detail still parses');
+  assert.deepEqual(nameless.batsmen, []);
+  assert.equal(nameless.bowler, null);
+  assert.equal(nameless.balls.length, 4);
+  assert.equal(nameless.session, 1);
+  // Non-Test: batsmen/bowler/balls/dayNumber still parse, but session
+  // and overs-left-today stay null (no sessions, no 90-over day).
+  const t20 = parseCrexSV3(SV3_12JN, SV3_PLAYERS, { currentBalls: 394, isTest: false });
+  assert.ok(t20 && t20.batsmen.length === 2);
+  assert.equal(t20.session, null);
+  assert.equal(t20.oversLeftToday, null);
+  // Unparseable figures: the batsman is still named, figures are null.
+  const badFigs = parseCrexSV3(
+    { ...SV3_12JN, q: 'xx', s: 'yy', c: 'zz' }, SV3_PLAYERS, { currentBalls: 394, isTest: true });
+  assert.equal(badFigs.batsmen[0].name, 'Devdutt Padikkal');
+  assert.equal(badFigs.batsmen[0].runs, null);
+  assert.equal(badFigs.bowler.runs, null);
+  // Unparseable w: no session, no overs-left — never guessed.
+  const badW = parseCrexSV3({ ...SV3_12JN, w: 'garbage' }, SV3_PLAYERS, { currentBalls: 394, isTest: true });
+  assert.equal(badW.session, null);
+  assert.equal(badW.oversLeftToday, null);
+});
+
+test('sv3PlayerKeys: collects batsmen, bowler, per-ball bowlers', () => {
+  const keys = sv3PlayerKeys(SV3_12JN);
+  for (const k of ['EI', 'AK', '13F', '4X2', 'AS']) assert.ok(keys.has(k), `missing ${k}`);
+  assert.equal(keys.size, 5);
+  assert.equal(sv3PlayerKeys(null).size, 0);
+});
+
+test('innings: saved Crex sample — all four innings, both teams', () => {
+  const topMatches = JSON.parse(fs.readFileSync(
+    path.join(__dirname, '..', '..', 'research', 'crex-topmatches-sample.json'), 'utf8'));
+  const mapping = JSON.parse(fs.readFileSync(
+    path.join(__dirname, '..', '..', 'research', 'crex-mapping-sample.json'), 'utf8'));
+  const matches = parseCrexTopMatches({ topMatches, mapping });
+  const nzInd = matches.find((m) => m.home === 'New Zealand' && m.away === 'India');
+  assert.ok(nzInd, 'NZ vs India present');
+  assert.equal(nzInd.innings.length, 4);
+  assert.deepEqual(nzInd.innings.map((i) => [i.teamShort, i.runs, i.wickets, i.overs, i.label]), [
+    ['NZ', 356, 10, 116.3, '1st Inn'],
+    ['IND', 246, 10, 86.1, '1st Inn'],
+    ['NZ', 307, 5, 75, '2nd Inn'],
+    ['IND', 115, 1, 52, '2nd Inn'],
+  ]);
+  assert.deepEqual(nzInd.innings.map((i) => i.inningsId), [1, 2, 3, 4]);
+  assert.equal(nzInd.innings[2].isDeclared, true); // "!" prefix in `l`
+  assert.equal(nzInd.innings[0].isDeclared, false);
+});
+
+test('ingest: liveDetail + innings persist; SV3 dayNumber overrides the computed one', async () => {
+  const payload = fakePayload({
+    matchId: 990033, state: 'In Progress', status: 'India need 270 runs to win',
+    format: 'TEST', t1: 'New Zealand', t2: 'India',
+    score: {
+      team1Score: {
+        inngs1: { inningsId: 1, runs: 356, wickets: 10, overs: 116.3 },
+        inngs2: { inningsId: 3, runs: 307, wickets: 5, overs: 75.0 },
+      },
+      team2Score: {
+        inngs1: { inningsId: 2, runs: 246, wickets: 10, overs: 86.1 },
+        inngs2: { inningsId: 4, runs: 148, wickets: 1, overs: 62.2 },
+      },
+    },
+  });
+  // Computed dayNumber would be 1 (ti = now); the SV3 value wins.
+  const detail = {
+    batsmen: [{ key: 'AK', name: 'KL Rahul', runs: 62, balls: 185, onStrike: false }],
+    bowler: null, balls: [], session: 1, oversLeftToday: '79.4', dayNumber: 2,
+  };
+  payload.liveDetail = new Map([['cbz-990033', detail]]);
+  ingest(payload);
+  const ev = (await call('GET', '/sports/events/cbz-990033')).data;
+  assert.equal(ev.dayNumber, 2);
+  assert.equal(ev.innings.length, 4);
+  assert.equal(ev.innings[3].team, 'India');
+  assert.equal(ev.innings[3].runs, 148);
+  assert.deepEqual(ev.liveDetail, detail);
+  // No flag is ever served: no Crex endpoint returns a flag image URL.
+  assert.ok(!('flagUrl' in ev));
+});
