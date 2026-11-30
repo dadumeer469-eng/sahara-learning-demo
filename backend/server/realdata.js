@@ -37,17 +37,23 @@
 //     See parseCrexSV3 for the verified field map. One request per live
 //     match per poll; a failure never fails the poll.
 //
-// FLAG VERDICT (slice 3, verified 1 Dec 2026 against the live responses
-// and Crex's own web client JS — main bundle + lazy chunks 5/12/15/18):
-// NO keyless Crex endpoint returns a flag image URL per team.
-// getTopMatches / getLiveMatches / getSV3 / getSC4 carry no flag field;
-// the mapping endpoint returns team colours only ({cc, uc, dc}); the
-// `fi` field on some getLiveMatches entries is a per-match FanCode
-// broadcaster logo (cricketvectors.akamaized.net/cFancode/…), NOT a
-// team flag. Crex's own client BUILDS flag URLs as
-// cricketvectors.akamaized.net/Teams/<team-fkey>.png — a construction,
-// which the owner's no-fake rule forbids. So this module exposes NO
-// flagUrl anywhere: the frontend shows the team code only.
+// FLAG VERDICT (CORRECTED 1 Dec 2026 — owner order "flag lagao jaise
+// crex me hai"): NO keyless Crex endpoint returns a flag image URL per
+// team — getTopMatches / getLiveMatches / getSV3 / getSC4 carry no flag
+// field, and the mapping endpoint returns team colours only ({cc, uc,
+// dc}). BUT the flag image itself is real and verifiable: Crex's own
+// client builds flag URLs as cricketvectors.akamaized.net/Teams/
+// <team-fkey>.png, where <team-fkey> is the live team key from the
+// top-matches payload (raw.b / raw.c). Verified live 1 Dec 2026 with
+// real fetches: "O" -> HTTP 200, the real India flag; "R" -> HTTP 200,
+// the real New Zealand flag; "M3"/"M6" -> 200, the real ADKR/MIE
+// logos. So this module exposes the team f_keys verbatim as
+// homeFlagKey/awayFlagKey (live Crex data, never hardcoded, never
+// guessed) and the frontend builds the image URL from Crex's own CDN
+// pattern. A team with no key gets NO flag (team code only) — never a
+// placeholder, never a wrong flag. The `fi` field on some getLiveMatches
+// entries is a per-match FanCode broadcaster logo
+// (cricketvectors.akamaized.net/cFancode/…), NOT a team flag.
 // Also unsourcable: the gold "Ball" label (a Crex UI affordance, not a
 // data field). Sourced via SV3: batsmen, bowler, ball-by-ball, session
 // (S1), overs-left-today, day number. The SV3 `R` field (Crex's own
@@ -564,6 +570,11 @@ function parseCrexTopMatches(payload) {
       matchFormat: format,
       home, away,
       homeShort, awayShort,
+      // Flag keys (1 Dec 2026): the Crex team f_keys (raw.b / raw.c) —
+      // the same keys Crex's own client uses for its flag CDN pattern
+      // (see the header verdict). Verbatim from the live payload.
+      homeFlagKey: raw.b || null,
+      awayFlagKey: raw.c || null,
       startTime: Number.isFinite(startMs)
         ? new Date(startMs).toISOString()
         : nowIso(),
@@ -1072,6 +1083,9 @@ function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload,
       // ball-by-ball, session, overs-left-today) — null when absent.
       innings: Array.isArray(m.innings) ? m.innings : null,
       liveDetail: m.liveDetail && typeof m.liveDetail === 'object' ? m.liveDetail : null,
+      // Flag keys — live Crex team f_keys (see parseCrexTopMatches).
+      homeFlagKey: m.homeFlagKey ?? null,
+      awayFlagKey: m.awayFlagKey ?? null,
       fancy: advanced.fancy,
       sourceUpdatedAt: nowIso(),
     });

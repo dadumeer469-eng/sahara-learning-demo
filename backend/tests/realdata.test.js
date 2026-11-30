@@ -132,6 +132,12 @@ test('parser: saved real Crex sample parses into real matches', () => {
   assert.equal(live.score.team1[0].runs, 62);
   assert.equal(live.score.team1[0].wickets, 4);
   assert.equal(live.id, `cbz-${live.sourceId}`);
+  // Flag keys (1 Dec 2026): live Crex team f_keys, exposed verbatim —
+  // the same keys Crex's own client uses for its flag CDN pattern.
+  assert.equal(test_match.homeFlagKey, 'R'); // New Zealand
+  assert.equal(test_match.awayFlagKey, 'O'); // India
+  assert.equal(live.homeFlagKey, 'M3'); // Abu Dhabi Knight Riders
+  assert.equal(live.awayFlagKey, 'M6'); // MI Emirates
   const upcoming = matches.find((m) => m.home === 'South Africa' && m.away === 'Bangladesh');
   assert.ok(upcoming, 'SA vs Bangladesh present');
   assert.equal(upcoming.status, 'upcoming');
@@ -139,6 +145,16 @@ test('parser: saved real Crex sample parses into real matches', () => {
   assert.ok(finished, 'PAK-A vs SL-A present');
   assert.equal(finished.status, 'finished');
   assert.equal(finished.statusText, 'SL-A won by 1 wicket');
+});
+
+test('flag keys: ingest round-trip — /sports/events/:id carries homeFlagKey/awayFlagKey', async () => {
+  ingest(fakePayload({
+    matchId: 990050, state: 'In Progress', status: 'Alpha XI innings in progress',
+    score: { team1Score: { inngs1: { inningsId: 1, runs: 120, wickets: 2, overs: 15.0 } } },
+  }));
+  const ev = (await call('GET', '/sports/events/cbz-990050')).data;
+  assert.equal(ev.homeFlagKey, 'T1');
+  assert.equal(ev.awayFlagKey, 'T2');
 });
 
 test('oversToBalls: cricket notation, not decimal maths', () => {

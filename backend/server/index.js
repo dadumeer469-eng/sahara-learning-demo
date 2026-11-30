@@ -206,11 +206,16 @@ const eventRow = (r) => {
       row.overNumber = st.overNumber ?? null;
       // All innings (slice 3) + SV3 live detail (batsmen, bowler,
       // ball-by-ball, session, overs-left-today) — null when absent.
-      // No flagUrl is ever served: no Crex endpoint returns a flag
-      // image URL (see realdata.js header — flag verdict).
+      // No flagUrl is served (no Crex endpoint returns one) — the
+      // frontend builds the flag image from the live team f_keys below
+      // using Crex's own CDN pattern (see realdata.js header verdict).
       row.innings = Array.isArray(st.innings) ? st.innings : null;
       row.liveDetail = st.liveDetail && typeof st.liveDetail === 'object'
         ? st.liveDetail : null;
+      // Flag keys — live Crex team f_keys; null when the feed gave no
+      // key, in which case the frontend shows no flag (team code only).
+      row.homeFlagKey = st.homeFlagKey ?? null;
+      row.awayFlagKey = st.awayFlagKey ?? null;
     }
     // NOTE: the old "simulated" branch was removed (2026-12-01,
     // rebuild B-9). Simulated matches were removed on the owner's order
