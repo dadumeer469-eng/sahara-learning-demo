@@ -2,7 +2,7 @@
 // Tests for the betting exchange (server/exchange.js) — back/lay offers,
 // escrow, matching (incl. partial fills + price improvement), cancel
 // refunds, settlement (win / lose / void) and the liquidity bots.
-// Everything is virtual play credits; events enter via the same Cricbuzz
+// Everything is virtual play credits; events enter via the same Crex
 // ingest path as production, driven with fabricated payloads.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
@@ -26,20 +26,29 @@ function changeBalance(user, amount, type, note) {
   return balanceAfter;
 }
 const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets);
+// Fabricated Crex-shaped payload (same `state`/`status` options as before:
+// Preview / Complete, with `status` the result text for finished matches).
 const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real Beta' }) => ({
-  matches: [{
-    match: {
-      matchInfo: {
-        matchId, seriesId: 1, seriesName: 'Fabricated Series (test)',
-        matchDesc: '1st Match', matchFormat: 'T20',
-        startDate: Date.now() + 3600e3, state, status,
-        team1: { teamId: 11, teamName: t1, teamSName: 'RAL' },
-        team2: { teamId: 22, teamName: t2, teamSName: 'RBE' },
-        venueInfo: { ground: 'Test Oval', city: 'Testville' },
-        currBatTeamId: 11,
-      },
+  topMatches: {
+    [String(matchId)]: {
+      b: 'T1', c: 'T2', d: state === 'Complete' ? 2 : 1, e: '1', f: 0, fo: 'T20',
+      g: '', h: '', i: '', j: null, k: null, l: null, m: null,
+      n: state === 'Preview' ? 0 : state === 'In Progress' ? 4 : 8,
+      n1: 0, oi: '1', or: 0, q: 'S1',
+      res: state === 'Complete' ? status : null,
+      a: state === 'Complete' ? '' : '&21test',
+      t: 'T20', ti: state === 'Preview' ? Date.now() + 3600e3 : Date.now() - 3600e3, v: 'V1',
     },
-  }],
+  },
+  mapping: {
+    t: [
+      { f_key: 'T1', n: t1, sn: 'RAL' },
+      { f_key: 'T2', n: t2, sn: 'RBE' },
+    ],
+    s: [{ f_key: 'S1', n: 'Fabricated Series (test)', sn: 'FAB' }],
+    v: [{ f_key: 'V1', n: 'Test Oval, Testville' }],
+    p: [], u: [],
+  },
 });
 
 let base;

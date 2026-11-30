@@ -104,7 +104,7 @@ const eventRow = (r) => {
   if (r.live_state) {
     const st = JSON.parse(r.live_state);
     if (st.real) {
-      // REAL match (Cricbuzz feed, see realdata.js): cricket innings-array
+      // REAL match (Crex feed, see realdata.js): cricket innings-array
       // score + the feed's own status text. Clearly flagged real.
       row.real = true;
       row.simulated = false;
@@ -124,7 +124,7 @@ const eventRow = (r) => {
   return row;
 };
 
-// Real cricket data poller (Cricbuzz unofficial JSON — see realdata.js).
+// Real cricket data poller (Crex live-score feed — see realdata.js).
 // Polls every 30 s (the feed's own CDN cache floor), upserts real
 // fixtures/live scores/results into the events table (ids "cbz-*"),
 // prices them with our own demo odds model and settles finished matches
@@ -426,7 +426,7 @@ route('DELETE', '/admin/users/:id', async (req, res, params) => {
 // ---- sports events + betting (demo API surface; the frontend opens an
 //      external sportsbook via /sportsbook/callback/open, mocked below)
 route('GET', '/sports/events', (req, res) => {
-  // REAL matches only (ids "cbz-*", from the Cricbuzz feed). Simulated and
+  // REAL matches only (ids "cbz-*", from the Crex feed). Simulated and
   // hand-seeded fake fixtures were removed on Meer's order (2026-11-30)
   // and are filtered out here even if stale rows linger in the DB.
   const rows = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
@@ -557,7 +557,7 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled, demo: true });
 });
 
-// ---- LIVE cricket — REAL matches only (Cricbuzz feed, see realdata.js)
+// ---- LIVE cricket — REAL matches only (Crex feed, see realdata.js)
 // Returns the first currently-live real match, or { live: null } when no
 // real match is in progress. (The simulated live match that used to live
 // here was removed on Meer's order, 2026-11-30 — empty is correct when
@@ -712,7 +712,7 @@ if (require.main === module) {
     console.log(`Sahara LEARNING backend (virtual credits only) listening on http://localhost:${PORT}`);
     if (process.env.SAHARA_REAL !== '0') {
       realdata.start();
-      console.log('Real cricket data poller started (Cricbuzz unofficial JSON, 30s poll, demo odds model).');
+      console.log('Real cricket data poller started (Crex live-score feed, 30s poll, demo odds model).');
     }
   });
 }

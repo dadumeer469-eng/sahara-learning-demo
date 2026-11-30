@@ -1,0 +1,474 @@
+{
+ "p": [],
+ "t": [
+  {
+   "f_key": "14D",
+   "n": "England A Women",
+   "sn": "ENGW-A",
+   "cc": "0-#0B238A",
+   "uc": "#4E6BBB",
+   "dc": "#14244F"
+  },
+  {
+   "f_key": "17V",
+   "n": "England A",
+   "sn": "ENG-A",
+   "cc": "0-#5D83A3",
+   "uc": "#4662AC",
+   "dc": "#213365"
+  },
+  {
+   "f_key": "4S",
+   "n": "Brisbane Heat Women",
+   "sn": "BH-W",
+   "cc": "1-#02D5E4",
+   "uc": "#0197A1",
+   "dc": "#02636A"
+  },
+  {
+   "f_key": "4V",
+   "n": "Melbourne Renegades Women",
+   "sn": "MLR-W",
+   "cc": "0-#F36276",
+   "uc": "#D7102B",
+   "dc": "#781724"
+  },
+  {
+   "f_key": "52",
+   "n": "Otago",
+   "sn": "OTG",
+   "cc": "0-#8FA3EB",
+   "uc": "#F1E15B",
+   "dc": "#1B3697"
+  },
+  {
+   "f_key": "53",
+   "n": "Auckland",
+   "sn": "AUCK",
+   "cc": "0-#7D95E8",
+   "uc": "#BF2922",
+   "dc": "#10215B"
+  },
+  {
+   "f_key": "55",
+   "n": "Canterbury",
+   "sn": "CANT",
+   "cc": "0-#A29093",
+   "uc": "#C53A32",
+   "dc": "#1E191A"
+  },
+  {
+   "f_key": "57",
+   "n": "Wellington",
+   "sn": "WEL",
+   "cc": "0-#90A9B1",
+   "uc": "#CDB144",
+   "dc": "#13191B"
+  },
+  {
+   "f_key": "61",
+   "n": "Lahore Region Whites",
+   "sn": "LAHW",
+   "cc": "1-#BFDE6C",
+   "uc": "#E2E36F",
+   "dc": "#87C45F"
+  },
+  {
+   "f_key": "62",
+   "n": "Peshawar Region Blue",
+   "sn": "PRB",
+   "cc": "0-#77ABEC",
+   "uc": "#FDE506",
+   "dc": "#3685E7"
+  },
+  {
+   "f_key": "64",
+   "n": "FATA Region",
+   "sn": "FATA",
+   "cc": "0-#43455F",
+   "uc": "#575B80",
+   "dc": "#2C2C3A"
+  },
+  {
+   "f_key": "66",
+   "n": "Islamabad Region",
+   "sn": "ISLR",
+   "cc": "0-#98A14F",
+   "uc": "#EADB50",
+   "dc": "#12383D"
+  },
+  {
+   "f_key": "68",
+   "n": "Multan Region",
+   "sn": "MUL",
+   "cc": "0-#B54476",
+   "uc": "#DD518C",
+   "dc": "#722C4D"
+  },
+  {
+   "f_key": "GJ",
+   "n": "Kerala",
+   "sn": "KER",
+   "cc": "0-#326A92",
+   "uc": "#326A92",
+   "dc": "#8C9130"
+  },
+  {
+   "f_key": "GN",
+   "n": "Andhra",
+   "sn": "ANDR",
+   "cc": "0-#626262",
+   "uc": "#626262",
+   "dc": "#626262"
+  },
+  {
+   "f_key": "GO",
+   "n": "Delhi",
+   "sn": "DEL",
+   "cc": "0-#3A45A0",
+   "uc": "#616DC3",
+   "dc": "#3A45A0"
+  },
+  {
+   "f_key": "GP",
+   "n": "Mumbai",
+   "sn": "MUM",
+   "cc": "0-#562D7C",
+   "uc": "#D22035",
+   "dc": "#562D7C"
+  },
+  {
+   "f_key": "GU",
+   "n": "Vidarbha",
+   "sn": "VID",
+   "cc": "0-#71A050",
+   "uc": "#71A050",
+   "dc": "#3A601F"
+  },
+  {
+   "f_key": "GV",
+   "n": "Rajasthan",
+   "sn": "RAJ",
+   "cc": "0-#2A6799",
+   "uc": "#228490",
+   "dc": "#2A6799"
+  },
+  {
+   "f_key": "GW",
+   "n": "Baroda",
+   "sn": "BRD",
+   "cc": "0-#B16F38",
+   "uc": "#DB741F",
+   "dc": "#B16F38"
+  },
+  {
+   "f_key": "HC",
+   "n": "Punjab",
+   "sn": "PUN",
+   "cc": "0-#B05B03",
+   "uc": "#FAC301",
+   "dc": "#422201"
+  },
+  {
+   "f_key": "IE",
+   "n": "South Africa A",
+   "sn": "SA-A",
+   "cc": "0-#6AA164",
+   "uc": "#30AF6A",
+   "dc": "#156C3D"
+  },
+  {
+   "f_key": "J8",
+   "n": "Northern Cape Heat",
+   "sn": "NCH",
+   "cc": "0-#3C4557",
+   "uc": "#FA021B",
+   "dc": "#7D0008"
+  },
+  {
+   "f_key": "JF",
+   "n": "Eastern Storm",
+   "sn": "ES",
+   "cc": "0-#174DE3",
+   "uc": "#2251E3",
+   "dc": "#0D2480"
+  },
+  {
+   "f_key": "M2",
+   "n": "Desert Vipers",
+   "sn": "DV",
+   "cc": "0-#FD8299",
+   "uc": "#FAE89C",
+   "dc": "#FB3257"
+  },
+  {
+   "f_key": "M3",
+   "n": "Abu Dhabi Knight Riders",
+   "sn": "ADKR",
+   "cc": "0-#9D6766",
+   "uc": "#A99661",
+   "dc": "#553E5E"
+  },
+  {
+   "f_key": "M5",
+   "n": "Gulf Giants",
+   "sn": "GG",
+   "cc": "0-#D0BC7B",
+   "uc": "#E88F42",
+   "dc": "#A9451D"
+  },
+  {
+   "f_key": "M6",
+   "n": "MI Emirates",
+   "sn": "MIE",
+   "cc": "0-#486DE0",
+   "uc": "#F7F6BE",
+   "dc": "#1B3B9D"
+  },
+  {
+   "f_key": "NB",
+   "n": "England U19-Women",
+   "sn": "ENGWU19",
+   "cc": "0-#8262BB",
+   "uc": "#D5422F",
+   "dc": "#130D1E"
+  },
+  {
+   "f_key": "NC",
+   "n": "India U19-Women",
+   "sn": "INDWU19",
+   "cc": "0-#409DF7",
+   "uc": "#F07729",
+   "dc": "#07549F"
+  },
+  {
+   "f_key": "O",
+   "n": "India",
+   "sn": "IND",
+   "cc": "0-#436CAB",
+   "uc": "#3F71BE",
+   "dc": "#254B85"
+  },
+  {
+   "f_key": "P",
+   "n": "South Africa",
+   "sn": "SA",
+   "cc": "0-#6AA164",
+   "uc": "#30AF6A",
+   "dc": "#156C3D"
+  },
+  {
+   "f_key": "PF",
+   "n": "India A Women",
+   "sn": "INDW-A",
+   "cc": "0-#2174F6",
+   "uc": "#B3B3B3",
+   "dc": "#5E5E5E"
+  },
+  {
+   "f_key": "R",
+   "n": "New Zealand",
+   "sn": "NZ",
+   "cc": "0-#474747",
+   "uc": "#565757",
+   "dc": "#2E2E2E"
+  },
+  {
+   "f_key": "RJ",
+   "n": "Pakistan A",
+   "sn": "PAK-A",
+   "cc": "0-#46857B",
+   "uc": "#01984B",
+   "dc": "#01572B"
+  },
+  {
+   "f_key": "RK",
+   "n": "Sri Lanka A",
+   "sn": "SL-A",
+   "cc": "0-#2B437F",
+   "uc": "#3B5FB9",
+   "dc": "#213C7F"
+  },
+  {
+   "f_key": "SW",
+   "n": "Faisalabad Region",
+   "sn": "FAIS",
+   "cc": "0-#7B4B18",
+   "uc": "#D47E1E",
+   "dc": "#070811"
+  },
+  {
+   "f_key": "TG",
+   "n": "Karachi Region Blues",
+   "sn": "KARB",
+   "cc": "0-#413969",
+   "uc": "#534273",
+   "dc": "#21254B"
+  },
+  {
+   "f_key": "TM",
+   "n": "Sialkot Region Blue",
+   "sn": "SRB",
+   "cc": "0-#746C6C",
+   "uc": "#67ABED",
+   "dc": "#3A3A3A"
+  },
+  {
+   "f_key": "W",
+   "n": "Bangladesh",
+   "sn": "BAN",
+   "cc": "0-#6E8047",
+   "uc": "#B75A0E",
+   "dc": "#3E4D1C"
+  }
+ ],
+ "v": [
+  {
+   "f_key": "24",
+   "n": "Rawalpindi Cricket Stadium, Rawalpindi"
+  },
+  {
+   "f_key": "2A",
+   "n": "Eden Park Outer Oval, Auckland"
+  },
+  {
+   "f_key": "2E",
+   "n": "University of Otago Oval, Dunedin"
+  },
+  {
+   "f_key": "2G",
+   "n": "Junction Oval, Melbourne"
+  },
+  {
+   "f_key": "4F",
+   "n": "Buffalo Park, KuGumpo City"
+  },
+  {
+   "f_key": "4G",
+   "n": "City Oval, Pietermaritzburg, South Africa"
+  },
+  {
+   "f_key": "4V",
+   "n": "Willowmoore Park, Benoni "
+  },
+  {
+   "f_key": "6C",
+   "n": "Hagley Oval, Christchurch"
+  },
+  {
+   "f_key": "6T",
+   "n": "Dubai International Cricket Stadium, Dubai"
+  },
+  {
+   "f_key": "6V",
+   "n": "Zayed Cricket Stadium, Abu Dhabi"
+  },
+  {
+   "f_key": "BJ",
+   "n": "West End Park International Cricket Stadium, Doha"
+  },
+  {
+   "f_key": "EP",
+   "n": "Abbottabad Cricket Stadium, Abbottabad"
+  },
+  {
+   "f_key": "HR",
+   "n": "Diamond Cricket Ground, Islamabad"
+  },
+  {
+   "f_key": "HW",
+   "n": "VCA Stadium, Civil Lines, Nagpur"
+  },
+  {
+   "f_key": "J",
+   "n": "Vidarbha Cricket Association Stadium, Jamtha, Nagpur"
+  },
+  {
+   "f_key": "J0",
+   "n": "National Cricket Ground, Islamabad"
+  },
+  {
+   "f_key": "K",
+   "n": "Maharashtra Cricket Association Stadium, Pune"
+  },
+  {
+   "f_key": "NT",
+   "n": "CB Patel International Cricket Stadium, Surat, Gujarat"
+  }
+ ],
+ "s": [
+  {
+   "f_key": "2EU",
+   "n": "Bangladesh tour of South Africa 2026",
+   "sn": "BAN vs SA 2026",
+   "tour": 1
+  },
+  {
+   "f_key": "2GR",
+   "n": "India tour of New Zealand 2026",
+   "sn": "IND vs NZ 2026",
+   "tour": 1
+  },
+  {
+   "f_key": "2GZ",
+   "n": "International League T20 2026",
+   "sn": "ILT20 2026",
+   "tour": 0
+  },
+  {
+   "f_key": "2I6",
+   "n": "England A Women tour of India 2026",
+   "sn": "ENGW-A vs INDW-A 2026",
+   "tour": 1
+  },
+  {
+   "f_key": "2I9",
+   "n": "England Women U19 tour of India 2026",
+   "sn": "ENGW-U19 vs INDW-U19",
+   "tour": 1
+  },
+  {
+   "f_key": "2II",
+   "n": "England A tour of South Africa 2026",
+   "sn": "ENG-A vs SA-A 2026",
+   "tour": 1
+  },
+  {
+   "f_key": "2K9",
+   "n": "Syed Mushtaq Ali Trophy Elite 2026",
+   "sn": "SMAT Elite T20 2026",
+   "tour": 0
+  },
+  {
+   "f_key": "2KG",
+   "n": "Womens Big Bash League 2026",
+   "sn": "WBBL 2026",
+   "tour": 0
+  },
+  {
+   "f_key": "2MH",
+   "n": "Plunket Shield 2026-27",
+   "sn": "Plunket 2026-27",
+   "tour": 0
+  },
+  {
+   "f_key": "2N2",
+   "n": "CSA Provincial One-Day Challenge Division Two 2026-27",
+   "sn": "CSA DIV-2 2026-27",
+   "tour": 0
+  },
+  {
+   "f_key": "2O8",
+   "n": "Men's Asia Cup Rising Stars 2026",
+   "sn": "Asia Cup Rising Stars 2026",
+   "tour": 0
+  },
+  {
+   "f_key": "2OC",
+   "n": "Quaid e Azam Trophy Gold 2026",
+   "sn": "Quaid e Azam Gold 2026",
+   "tour": 0
+  }
+ ],
+ "u": []
+}

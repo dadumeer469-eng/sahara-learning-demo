@@ -3,7 +3,7 @@
 // BETTING EXCHANGE (back / lay) — Sahara LEARNING DEMO.
 //
 // A Betfair-style exchange for the Match Winner market of REAL matches
-// only (the Cricbuzz-fed events, ids "cbz-*"). Fancy/session markets stay
+// only (the Crex-fed events, ids "cbz-*"). Fancy/session markets stay
 // bookmaker-style (POST /bets) — the exchange never touches them.
 //
 // *** VIRTUAL PLAY CREDITS ONLY. NO REAL MONEY. ***

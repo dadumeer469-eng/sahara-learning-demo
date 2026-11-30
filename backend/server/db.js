@@ -133,7 +133,7 @@ if (!blockedCols.includes('blocked')) {
 
 // NOTE (2026-11-30, Meer's order): the hand-seeded fake fixtures are no
 // longer seeded at all. The events table is populated ONLY by the real
-// Cricbuzz feed poller (server/realdata.js, ids "cbz-*").
+// Crex feed poller (server/realdata.js, ids "cbz-*").
 
 // Seed a demo user: demo@sahara.local / demo1234 with 10,000 play credits.
 const demoExists = db.prepare('SELECT id FROM users WHERE email = ?').get('demo@sahara.local');

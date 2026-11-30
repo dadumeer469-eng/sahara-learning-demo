@@ -1,6 +1,6 @@
 'use strict';
 // Tests for the REAL cricket data wiring (server/realdata.js).
-// No network: the parser is fed the saved real Cricbuzz sample plus
+// No network: the parser is fed the saved real Crex sample plus
 // fabricated payloads driven through the exact production ingest path.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
@@ -15,7 +15,7 @@ const { server } = require('../server/index');
 const { db } = require('../server/db');
 const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
 const {
-  parseCricbuzzHome, classifyOutcome, ingestPayload, oversToBalls, marketsForReal,
+  parseCrexTopMatches, classifyOutcome, ingestPayload, oversToBalls, marketsForReal,
 } = require('../server/realdata');
 
 // Same ledger-writing balance helper the server uses (index.js keeps its
@@ -28,7 +28,7 @@ function changeBalance(user, amount, type, note) {
   return balanceAfter;
 }
 const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets);
-const { parseCricbuzzHome: parseHome, marketsForReal: mktsFor } = require('../server/realdata');
+const { parseCrexTopMatches: parseHome, marketsForReal: mktsFor } = require('../server/realdata');
 
 let base; let token; let adminToken;
 const call = async (method, p, body, auth) => {
@@ -61,30 +61,51 @@ before(async () => {
 });
 after(() => server.close());
 
-// Fabricated Cricbuzz-shaped payload builder (parser/settlement tests).
-const fakePayload = ({ matchId, state, status, format = 'T20', t1 = 'Alpha XI', t2 = 'Beta XI', score = null }) => ({
-  matches: [{
-    match: {
-      matchInfo: {
-        matchId, seriesId: 1, seriesName: 'Fabricated Series (test)',
-        matchDesc: '1st Match', matchFormat: format,
-        startDate: Date.now() + 3600e3, state, status,
-        team1: { teamId: 11, teamName: t1, teamSName: 'ALP' },
-        team2: { teamId: 22, teamName: t2, teamSName: 'BET' },
-        venueInfo: { ground: 'Test Oval', city: 'Testville' },
-        currBatTeamId: 22,
+// Fabricated Crex-shaped payload builder (parser/settlement tests).
+// `state` is Preview / In Progress / Complete; `status` is the feed's
+// result/status text (used as `res` for finished matches). `score` uses
+// the old per-team innings shape and is converted to Crex j/k/l/m strings.
+const fakePayload = ({ matchId, state, status, format = 'T20', t1 = 'Alpha XI', t2 = 'Beta XI', score = null }) => {
+  // Crex `n` code: l = floor(n/4) gives 0 upcoming / 1 live / 2 finished;
+  // n%4 gives the format (0 T20, 1 ODI, 2 TEST).
+  const nBase = format === 'ODI' ? 1 : format === 'TEST' ? 2 : 0;
+  const nCode = state === 'Preview' ? nBase : state === 'In Progress' ? nBase + 4 : nBase + 8;
+  const innStr = (inn) => (inn ? `${inn.runs}/${inn.wickets}(${inn.overs}` : null);
+  const j = innStr(score && score.team1Score && score.team1Score.inngs1);
+  const k = innStr(score && score.team2Score && score.team2Score.inngs1);
+  const l = innStr(score && score.team1Score && score.team1Score.inngs2);
+  const m = innStr(score && score.team2Score && score.team2Score.inngs2);
+  const dCode = state === 'Complete' || k ? 2 : 1;
+  return {
+    topMatches: {
+      [String(matchId)]: {
+        b: 'T1', c: 'T2', d: dCode, e: '1', f: 0, fo: format, g: '', h: '', i: '',
+        j, k, l, m, n: nCode, n1: 0, oi: '1', or: 0, q: 'S1',
+        res: state === 'Complete' ? status : null,
+        a: state === 'Complete' ? '' : state === 'In Progress' ? '^0' : '&21test',
+        t: format, ti: state === 'Preview' ? Date.now() + 3600e3 : Date.now() - 3600e3, v: 'V1',
       },
-      ...(score ? { matchScore: score } : {}),
     },
-  }],
-});
+    mapping: {
+      t: [
+        { f_key: 'T1', n: t1, sn: t1.slice(0, 3).toUpperCase() },
+        { f_key: 'T2', n: t2, sn: t2.slice(0, 3).toUpperCase() },
+      ],
+      s: [{ f_key: 'S1', n: 'Fabricated Series (test)', sn: 'FAB' }],
+      v: [{ f_key: 'V1', n: 'Test Oval, Testville' }],
+      p: [], u: [],
+    },
+  };
+};
 
 // ------------------------------------------------------------- unit: parser
-test('parser: saved real Cricbuzz sample parses into real matches', () => {
-  const sample = JSON.parse(fs.readFileSync(
-    path.join(__dirname, '..', '..', 'research', 'cricbuzz-home-sample.json'), 'utf8'));
-  const matches = parseCricbuzzHome(sample);
-  assert.ok(matches.length >= 3, `expected >=3 matches, got ${matches.length}`);
+test('parser: saved real Crex sample parses into real matches', () => {
+  const topMatches = JSON.parse(fs.readFileSync(
+    path.join(__dirname, '..', '..', 'research', 'crex-topmatches-sample.json'), 'utf8'));
+  const mapping = JSON.parse(fs.readFileSync(
+    path.join(__dirname, '..', '..', 'research', 'crex-mapping-sample.json'), 'utf8'));
+  const matches = parseCrexTopMatches({ topMatches, mapping });
+  assert.ok(matches.length >= 10, `expected >=10 matches, got ${matches.length}`);
   const test_match = matches.find((m) => m.home === 'New Zealand' && m.away === 'India');
   assert.ok(test_match, 'NZ vs India present');
   assert.equal(test_match.matchFormat, 'TEST');
@@ -92,11 +113,18 @@ test('parser: saved real Cricbuzz sample parses into real matches', () => {
   assert.equal(test_match.score.team1.length, 2); // two NZ innings
   assert.equal(test_match.score.team1[0].runs, 356);
   assert.equal(test_match.score.team2[1].runs, 115);
-  const live = matches.find((m) => m.home === 'Mumbai');
+  const live = matches.find((m) => m.home === 'Abu Dhabi Knight Riders');
   assert.equal(live.status, 'live');
-  assert.equal(live.score.team1[0].runs, 90);
-  assert.equal(live.score.team1[0].wickets, 2);
+  assert.equal(live.score.team1[0].runs, 62);
+  assert.equal(live.score.team1[0].wickets, 4);
   assert.equal(live.id, `cbz-${live.sourceId}`);
+  const upcoming = matches.find((m) => m.home === 'South Africa' && m.away === 'Bangladesh');
+  assert.ok(upcoming, 'SA vs Bangladesh present');
+  assert.equal(upcoming.status, 'upcoming');
+  const finished = matches.find((m) => m.home === 'Pakistan A');
+  assert.ok(finished, 'PAK-A vs SL-A present');
+  assert.equal(finished.status, 'finished');
+  assert.equal(finished.statusText, 'SL-A won by 1 wicket');
 });
 
 test('oversToBalls: cricket notation, not decimal maths', () => {

@@ -111,17 +111,19 @@ Open http://localhost:3000 and log in with the demo account above.
 ## Real cricket data (added 2026-11-30)
 
 The events table is populated **only with real cricket matches**, polled
-from **Cricbuzz's unofficial public JSON** (`GET https://www.cricbuzz.com/api/home`)
+from **Crex's live-score feed** (`POST https://api.goscorer.com/api/v4/getTopMatches`,
+plus `POST https://oc.crickapi.com/mapping/getHomeMapData` to resolve team/
+series/venue names — both keyless, the same calls crex.com makes)
 by `backend/server/realdata.js`. Real fixtures, real live scores
 (per-innings runs/wickets/overs plus the feed's own status text, e.g.
-"Kerala need 49 runs in 17 balls") and real results. Every event carries
+"Stumps") and real results. Every event carries
 `real: true, simulated: false`. Set `SAHARA_REAL=0` to disable the poller.
+Crex supplies scores/fixtures only — never odds; all prices come from the
+backend's own demo odds model.
 
-- **Polling — every 30 s, the fastest polite rate.** The feed's response
-  is CDN-cached for ~29 s (`Cache-Control: max-age=29`), so polling
-  faster would only re-read the same cached payload; the poller enforces
-  a 30 s floor (`SAHARA_REAL_POLL_MS`). One fetch per cycle with a normal
-  browser User-Agent, no retries inside a cycle — on any failure the
+- **Polling — every 30 s.** One top-matches fetch per cycle (plus a mapping
+  fetch only when new team/series/venue keys appear — usually cached) with
+  a normal browser User-Agent, no retries inside a cycle — on any failure the
   last-known data keeps being served and the next tick tries again.
 - **Delay — honest numbers.** End-to-end, the demo runs roughly
   **30–90 s behind the real match**: the source payload itself refreshes

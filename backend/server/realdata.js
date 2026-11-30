@@ -1,37 +1,96 @@
 'use strict';
 // ===========================================================================
-// REAL CRICKET DATA — Cricbuzz's unofficial public JSON, wired into the
+// REAL CRICKET DATA — CREX (crex.com) live-score feed, wired into the
 // learning demo.
 //
 // *** SCOPE (unchanged): VIRTUAL PLAY CREDITS ONLY. ***
 // The feed supplies real fixtures, real live scores and real results.
 // It contains NO odds — every price shown for a real match is computed by
 // OUR OWN demo model below (see "demo odds model"). No bookmaker data is
-// fetched, copied or implied anywhere in this file.
+// fetched, copied or implied anywhere in this file. Never present Crex as
+// an odds source: it is a live-score site, scores/fixtures only.
 //
-// Source: GET https://www.cricbuzz.com/api/home — an UNOFFICIAL,
-// undocumented endpoint that powers Cricbuzz's own website. There is no
-// developer program and no SLA; the shape can change without notice, so
-// parsing here is defensive and a failed/odd payload never crashes the
+// Source (verified 2026-11-30, no API key, no login — the same calls the
+// public crex.com website makes from the browser):
+//   POST https://api.goscorer.com/api/v4/getTopMatches
+//     headers: Content-Type: application/json, cc: IN, platform: crex-web
+//     body: {"cc":"IN"}
+//     -> {"<matchKey>": {b, c, d, e, f, fo, g, h, i, j, k, l, m, n, q, res,
+//         ti, v, ...}, ...} — the "top matches" list (live + upcoming +
+//         recent results, ~20). NOTE: the `platform: crex-web` header is
+//         what unlocks the full list; without it the endpoint returns only
+//         7 matches. v1/v2/v3 return identical data (the site picks one at
+//         random); v4 is used deterministically here.
+//   POST https://oc.crickapi.com/mapping/getHomeMapData
+//     headers: Content-Type: application/json, type: home
+//     body: {"p":[],"s":[seriesKeys],"u":[],"v":[venueKeys],
+//            "t":[teamKeys],"lc":"en"}
+//     -> {t:[{f_key, n, sn, ...}], s:[...], v:[...], p:[], u:[]} —
+//     resolves the compact team/series/venue keys in the top-matches
+//     payload to names. Only keys not already cached are requested, like
+//     the site does with localStorage.
+//
+// Field map (reverse-engineered from the site's own client code and
+// verified against its server-rendered data — see research/
+// crex-topmatches-sample.json + crex-mapping-sample.json):
+//   b/c      team keys (team1/team2) — resolved via the mapping call.
+//   q        series key (leading "^" stripped) — league name.
+//   v        venue key — venue name.
+//   ti       start time, epoch ms.
+//   n        status+format code: l = n<12 ? floor(n/4) : floor((n%12)/4);
+//            0 = upcoming, 1 = live, 2 = finished. Format: n<12 and
+//            n%4 = 0 T20 / 1 ODI / 2 TEST / 3 T10 (100B if hb==1);
+//            n>=12 is always TEST (multi-day).
+//   d        innings phase (odd = team1 batting in the latest innings,
+//            even = team2 batting) — informational only here.
+//   j/k/l/m  innings scores in chronological order, "runs/wkts(overs"
+//            — "!" prefix = declared innings. j = team1 1st, k = team2
+//            1st, l = team1 2nd, m = team2 2nd (the site's own display
+//            attributes them this way).
+//            LIMIT (honest): a follow-on 3rd innings is by the same team
+//            as the 2nd, so in a follow-on Test the 3rd/4th innings are
+//            misattributed — exactly as the Crex site itself displays
+//            them. Settlement is unaffected (the winner comes from the
+//            result text), but the Test win-probability model can skew
+//            for those rare matches.
+//   res      result/status text ("Stumps", "INDW-A won by 69 runs").
+//   a        status token: "$l" = Stumps, "$q" = Abandoned, ... (see
+//            CREX_STATUS_TEXT); "^0/^1" = team1 opt to bat/bowl,
+//            "^2/^3" = team2 opt to bat/bowl; "&..." = undecodable
+//            token, ignored. The raw `w` (winner key) is always null in
+//            the live feed, so the winner is classified from `res`.
+//   e        match number in the series ("113" -> "113th T20"); "^..."
+//            for named matches (Final, Knockout) — matchDesc left null.
+//
+// Polling discipline: ONE top-matches fetch every 30 s, plus a mapping
+// fetch only when new team/series/venue keys appear (usually cached, so
+// usually just the one request). A failed/odd payload never crashes the
 // server (the last good state simply stays in the DB).
 //
-// Polling discipline: ONE fetch every 30 s — the fastest polite rate,
-// because the response itself is CDN-cached for ~29 s (Cache-Control:
-// max-age=29); polling faster would only re-read the same cached payload.
-// A normal browser-like User-Agent, no retries inside a poll — a failure
-// just waits for the next tick. Live odds are recomputed from the fresh
-// match state on EVERY poll, so prices move like a live market (with the
-// ~30 s cache floor as the minimum possible delay). ToS note: Cricbuzz's terms
-// restrict automated copying of their data; this is a local, non-commercial
-// learning demo. Any public/commercial use needs a licensed feed.
+// History: the poller previously used Cricbuzz's unofficial /api/home
+// endpoint (owner order 2026-11-30 20:16 PKT: "Cricbuz se na lana data,
+// crex se lena"). The Cricbuzz parser is gone; the odds model, fancy
+// markets, ingest and settlement logic are unchanged.
 // ===========================================================================
 
-const FEED_URL = 'https://www.cricbuzz.com/api/home';
-// 30 s floor is enforced even if the env asks for less — never poll
-// faster than the source's own cache allows.
+const TOP_MATCHES_URL = 'https://api.goscorer.com/api/v4/getTopMatches';
+const MAPPING_URL = 'https://oc.crickapi.com/mapping/getHomeMapData';
+const FEED_URL = TOP_MATCHES_URL;
+// 30 s poll, same as before — the feed itself refreshes on roughly that
+// cadence, and polling faster would only re-read the same payload.
 const POLL_MS = Math.max(30000, Number(process.env.SAHARA_REAL_POLL_MS || 30000));
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/120.0 Safari/537.36';
+// The crex-web platform header is what unlocks the full top-matches list
+// (without it the endpoint returns only 7 matches); cc: IN is the body
+// and header the site's own client sends.
+const CREX_HEADERS = {
+  'User-Agent': USER_AGENT,
+  Accept: 'application/json',
+  'Content-Type': 'application/json',
+  cc: 'IN',
+  platform: 'crex-web',
+};
 
 const nowIso = () => new Date().toISOString();
 const logistic = (x) => 1 / (1 + Math.exp(-x));
@@ -41,7 +100,7 @@ const wicketFactor = (wktsLeft) => 0.55 + 0.45 * (wktsLeft / 10);
 // Decimal odds from a probability, with the demo's flat 5% margin.
 const toOdds = (p) => clamp(Math.round((0.95 / clamp(p, 0.001, 0.999)) * 100) / 100, 1.01, 501);
 
-// Cricket overs notation -> legal balls. Cricbuzz writes overs as
+// Cricket overs notation -> legal balls. Crex writes overs as
 // "overs.balls" (8.2 = 8 overs 2 balls = 50 balls; a completed T20 innings
 // can appear as 19.6 = 120 balls). Never do decimal maths on the raw value.
 function oversToBalls(overs) {
@@ -51,70 +110,191 @@ function oversToBalls(overs) {
 }
 
 // ------------------------------------------------------------------ parsing
-// One team's score block ({ inngs1, inngs2, ... }) -> innings array sorted
-// by the global inningsId.
-function parseInnings(teamScore) {
-  if (!teamScore || typeof teamScore !== 'object') return [];
-  return Object.values(teamScore)
-    .filter((i) => i && typeof i === 'object' && typeof i.runs === 'number')
-    .map((i) => ({
-      inningsId: i.inningsId || 0,
-      runs: i.runs,
-      wickets: typeof i.wickets === 'number' ? i.wickets : 0,
-      overs: typeof i.overs === 'number' ? i.overs : 0,
-      isDeclared: !!i.isDeclared,
-    }))
-    .sort((a, b) => a.inningsId - b.inningsId);
+// Status + format from the Crex `n` code (the site's own client derives
+// them exactly this way). Returns 'upcoming' when `n` is missing.
+function statusFromN(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return null;
+  const l = num < 12 ? Math.floor(num / 4) : Math.floor((num % 12) / 4);
+  return l === 1 ? 'live' : l === 2 ? 'finished' : 'upcoming';
 }
 
-// Map a Cricbuzz state string onto the backend's three event statuses.
-// Anything that is not Preview/Complete is a match in progress (including
-// Stumps/Tea/Lunch/Innings Break — paused, but live and unfinished).
-function mapStatus(state, statusText) {
-  const s = String(state || '');
-  if (/abandon/i.test(s)) return 'finished';
-  if (s === 'Preview') return 'upcoming';
-  if (s === 'Complete') return 'finished';
-  if (/abandon/i.test(String(statusText || '')) && s === '') return 'finished';
-  return 'live';
+function formatFromN(n, hb) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return null;
+  if (num >= 12) return 'TEST';
+  const g = num % 4;
+  if (g === 0) return 'T20';
+  if (g === 1) return 'ODI';
+  if (g === 2) return 'TEST';
+  return hb === 1 ? '100B' : 'T10';
 }
 
-// Parse the /api/home payload into the backend's internal match shape.
+// Fallback format from the raw `fo` string when `n` is missing.
+function formatFromFo(fo) {
+  const f = String(fo || '');
+  if (/t10/i.test(f)) return 'T10';
+  if (/t20|twenty20/i.test(f)) return 'T20';
+  if (/odi|one day|list ?a/i.test(f)) return 'ODI';
+  if (/test|first class/i.test(f)) return 'TEST';
+  return 'T20';
+}
+
+// One innings score string ("356/10(116.3", "!307/5(75.0" — "!" =
+// declared) -> {runs, wickets, overs, isDeclared}, or null.
+function parseCrexScore(str) {
+  if (typeof str !== 'string') return null;
+  const m = /^\s*(!?)\s*(\d+)(?:\/(\d+))?(?:\(([\d.]+))?\s*$/.exec(str);
+  if (!m) return null;
+  return {
+    runs: Number(m[2]),
+    wickets: m[3] === undefined ? 0 : Number(m[3]),
+    overs: m[4] === undefined ? 0 : Number(m[4]),
+    isDeclared: m[1] === '!',
+  };
+}
+
+// Crex `$x` status tokens (the site's own client maps them this way).
+const CREX_STATUS_TEXT = {
+  $a: 'Innings Break', $b: 'Drinks Break', $c: 'Lunch Break', $d: 'Tea Break',
+  $e: 'Break', $f: 'Rain Delay', $g: 'Low Light Delay', $h: 'Match Paused',
+  $i: 'Cancelled due to rain', $j: 'Cancelled due to low lights',
+  $k: 'Match Cancelled', $l: 'Stumps', $m: 'Timeout', $n: 'Match Drawn',
+  $o: 'Super Over', $p: 'Match Tied', $q: 'Abandoned', $r: 'Rescheduled',
+  $s: 'Toss delay', $t: 'Toss delayed due to rain',
+  $u: 'Toss delayed due to bad weather', $v: 'Toss delayed due to low light',
+  $w: 'Toss delayed due to wet outfield', $x: 'No Result',
+};
+
+// Status text for one match: the feed's own `res` first, then the `a`
+// token decoded ($-codes, ^-toss codes), then a plain derivation so the
+// field is never an undecodable "&..." token. `battingShort`/`battingScore`
+// are used only for the live fallback.
+function decodeStatusText(raw, res, homeShort, awayShort, status, battingShort, battingScore) {
+  const r = typeof res === 'string' ? res.trim() : '';
+  if (r) return r;
+  const a = typeof raw === 'string' ? raw.trim() : '';
+  if (!a) return liveFallback();
+  if (a[0] === '$') return CREX_STATUS_TEXT[a] || a;
+  if (a === '^0') return `${homeShort || 'Team 1'} opt to bat`;
+  if (a === '^1') return `${homeShort || 'Team 1'} opt to bowl`;
+  if (a === '^2') return `${awayShort || 'Team 2'} opt to bat`;
+  if (a === '^3') return `${awayShort || 'Team 2'} opt to bowl`;
+  if (a[0] === '&') return liveFallback(); // undecodable token — never surface it
+  return a; // already plain text (e.g. a toss note)
+  function liveFallback() {
+    if (status === 'live' && battingScore) return `${battingShort} ${battingScore}`;
+    if (status === 'live') return 'Live';
+    return '';
+  }
+}
+
+const ordinal = (n) => {
+  const s = ['th', 'st', 'nd', 'rd'];
+  const v = n % 100;
+  return n + (s[(v - 20) % 10] || s[v] || s[0]);
+};
+
+// Normalise a mapping payload into lookup Maps. Accepts the raw API
+// shape ({t:[{f_key,n,sn}], s:[...], v:[...]}) or Maps of the same
+// entries (the poller's cache) — one code path for production and tests.
+function mappingLookups(mapping) {
+  const toMap = (entries) => {
+    const map = new Map();
+    if (entries instanceof Map) {
+      for (const [k, v] of entries) map.set(k, v);
+    } else if (Array.isArray(entries)) {
+      for (const e of entries) {
+        if (e && e.f_key) map.set(e.f_key, e);
+      }
+    }
+    return map;
+  };
+  const m = mapping && typeof mapping === 'object' ? mapping : {};
+  return { t: toMap(m.t), s: toMap(m.s), v: toMap(m.v) };
+}
+
+// Parse the Crex top-matches payload (+ resolved mapping) into the
+// backend's internal match shape — the same shape the old Cricbuzz parser
+// produced, so ingest/markets/settlement below are unchanged.
+// `payload` = { topMatches, mapping }; topMatches is the raw object keyed
+// by match key (an array is accepted too — the site's client handles both).
 // Returns [] on anything unexpected — callers treat that as "no update".
-function parseCricbuzzHome(payload) {
+// A match whose teams cannot be resolved is SKIPPED (a name must never be
+// invented); an unresolvable series falls back to 'Cricket', venue to null.
+function parseCrexTopMatches(payload) {
   const out = new Map();
-  const list = payload && Array.isArray(payload.matches) ? payload.matches : [];
-  for (const entry of list) {
-    const m = entry && entry.match;
-    const info = m && m.matchInfo;
-    if (!info || !info.team1 || !info.team2 || !info.matchId) continue;
-    const home = info.team1.teamName;
-    const away = info.team2.teamName;
-    if (!home || !away) continue;
-    const score = {
-      team1: parseInnings(m.matchScore && m.matchScore.team1Score),
-      team2: parseInnings(m.matchScore && m.matchScore.team2Score),
-      battingTeam: info.currBatTeamId === info.team1.teamId ? home
-        : info.currBatTeamId === info.team2.teamId ? away : null,
-    };
+  const top = payload && payload.topMatches;
+  const lookups = mappingLookups(payload && payload.mapping);
+  const entries = Array.isArray(top)
+    ? top.map((e) => [e && e.f_key, e]).filter(([k]) => k)
+    : (top && typeof top === 'object' ? Object.entries(top) : []);
+  for (const [key, raw] of entries) {
+    if (!raw || typeof raw !== 'object') continue;
+    const team1 = raw.b ? lookups.t.get(raw.b) : null;
+    const team2 = raw.c ? lookups.t.get(raw.c) : null;
+    if (!team1 || !team2 || !team1.n || !team2.n) continue;
+    const home = team1.n;
+    const away = team2.n;
+    const homeShort = team1.sn || home;
+    const awayShort = team2.sn || away;
+    const seriesKey = typeof raw.q === 'string' ? raw.q.replace(/^\^/, '') : '';
+    const series = seriesKey ? lookups.s.get(seriesKey) : null;
+    const venue = raw.v ? lookups.v.get(raw.v) : null;
+    const format = formatFromN(raw.n, raw.hb) || formatFromFo(raw.fo) || 'T20';
+    let status = statusFromN(raw.n);
+    if (!status) {
+      // `n` missing: infer from what the feed does say.
+      const resText = String(raw.res || '');
+      status = /won by|drawn|abandoned|no result|tied/i.test(resText)
+        ? 'finished' : (raw.j || raw.k ? 'live' : 'upcoming');
+    }
+    // Innings in chronological order; attributed team1/team2/team1/team2
+    // (the site's own display attribution — see the header note on
+    // follow-ons). inningsId 1..4 in match order.
+    const innStrs = [raw.j, raw.k, raw.l, raw.m];
+    const parsedInns = innStrs.map((s, idx) => {
+      const p = parseCrexScore(s);
+      return p ? { ...p, inningsId: idx + 1 } : null;
+    });
+    const team1Inns = [parsedInns[0], parsedInns[2]].filter(Boolean);
+    const team2Inns = [parsedInns[1], parsedInns[3]].filter(Boolean);
+    const latest = [...parsedInns].reverse().find(Boolean);
+    const latestTeam = latest
+      ? (latest.inningsId % 2 === 1 ? home : away)
+      : null;
+    const battingScore = latest
+      ? `${latest.runs}/${latest.wickets} (${latest.overs})`
+      : '';
+    const eNum = /^\d+$/.test(String(raw.e || '')) ? Number(raw.e) : null;
+    const startMs = Number(raw.ti);
+    const statusText = decodeStatusText(
+      raw.a, raw.res, homeShort, awayShort, status,
+      latestTeam === home ? homeShort : awayShort, battingScore)
+      || (status === 'upcoming' && Number.isFinite(startMs)
+        ? `Starts ${new Date(startMs).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+        : '');
     const parsed = {
-      sourceId: info.matchId,
-      id: `cbz-${info.matchId}`,
+      sourceId: key,
+      id: `cbz-${key}`,
       sport: 'cricket',
-      league: info.seriesName || 'Cricket',
-      matchDesc: info.matchDesc || null,
-      matchFormat: String(info.matchFormat || '').toUpperCase(),
+      league: (series && series.n) || 'Cricket',
+      matchDesc: eNum !== null ? `${ordinal(eNum)} ${format}` : null,
+      matchFormat: format,
       home, away,
-      homeShort: info.team1.teamSName || null,
-      awayShort: info.team2.teamSName || null,
-      startTime: info.startDate ? new Date(Number(info.startDate)).toISOString() : nowIso(),
-      status: mapStatus(info.state, info.status),
-      rawState: info.state || null,
-      statusText: info.status || '',
-      venue: info.venueInfo
-        ? [info.venueInfo.ground, info.venueInfo.city].filter(Boolean).join(', ') || null
-        : null,
-      score,
+      homeShort, awayShort,
+      startTime: Number.isFinite(startMs)
+        ? new Date(startMs).toISOString()
+        : nowIso(),
+      status,
+      rawState: typeof raw.d === 'number' ? `d${raw.d}` : null,
+      statusText,
+      venue: (venue && venue.n) || null,
+      score: {
+        team1: team1Inns,
+        team2: team2Inns,
+        battingTeam: latestTeam,
+      },
     };
     out.set(parsed.id, parsed);
   }
@@ -122,7 +302,7 @@ function parseCricbuzzHome(payload) {
 }
 
 // ------------------------------------------------------- outcome from status
-// Cricbuzz states the result in free text: "Sri Lanka A won by 1 wkt",
+// Crex states the result in free text (`res`): "Sri Lanka A won by 1 wkt",
 // "Match drawn", "Abandoned", ... We settle ONLY when the text is clear:
 //   * a team name (or its short name) at the very start + "won"  -> winner
 //   * drawn / abandoned / no result / washed out / tied-with-no-winner -> void
@@ -273,7 +453,7 @@ function marketsForReal(m) {
 // ------------------------------------------------- fancy (session) markets
 // OVER + FANCY markets for LIVE limited-overs matches, in the shape real
 // betting sites present them — but every line and every price comes from
-// OUR OWN model below. The Cricbuzz feed contains no odds at all, only
+// OUR OWN model below. The Crex feed contains no odds at all, only
 // scores; nothing here is copied from any bookmaker.
 //
 // Markets (all Over/Under with a .5 line, so no pushes):
@@ -288,9 +468,9 @@ function marketsForReal(m) {
 // settled market stays visible in the response, marked status:"settled"
 // with its actual value, while the open market rolls to the next over.
 //
-// DATA LIMIT (honest): the feed reports only the innings aggregate
-// (runs/wickets/overs) every ~30 s — there is no ball-by-ball source
-// available keylessly (probed 2026-11-30: mcenter 404, match-api empty).
+// DATA LIMIT (honest): the Crex feed reports only the innings aggregate
+// (runs/wickets/overs) every ~30 s — there is no ball-by-ball source in
+// the top-matches payload.
 // Per-over totals are therefore reconstructed from consecutive poll
 // snapshots: R(b) = innings runs after b legal balls, read from the
 // nearest snapshot at or before b. With ~1 ball per poll interval this
@@ -565,7 +745,7 @@ function applyTrends(markets, prevMarketsJson) {
 // Returns counts. Pure DB work — no network — so tests can drive it with
 // fabricated payloads through the exact production path.
 function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets) {
-  const matches = parseCricbuzzHome(payload);
+  const matches = parseCrexTopMatches(payload);
   const upsert = db.prepare(`INSERT INTO events
       (id, sport, league, home, away, start_time, status, result, markets, live_state)
       VALUES (?,?,?,?,?,?,?,?,?,?)
@@ -590,6 +770,7 @@ function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload,
     const markets = applyTrends(advanced.markets, existing ? existing.markets : null);
     const realState = JSON.stringify({
       real: true,
+      source: 'crex',
       score: m.score,
       statusText: m.statusText,
       matchFormat: m.matchFormat,
@@ -630,6 +811,69 @@ function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload,
 }
 
 // ------------------------------------------------------------------ poller
+// Fetch the Crex top-matches list (POST, cc/platform headers — see the
+// file header for why both are needed), then resolve any team/series/
+// venue keys not already in the cache via the mapping endpoint. A mapping
+// failure never fails the poll outright: cached keys keep working, and
+// only matches whose teams cannot be resolved are skipped by the parser.
+async function fetchTopMatches(doFetch) {
+  const res = await doFetch(TOP_MATCHES_URL, {
+    method: 'POST',
+    headers: CREX_HEADERS,
+    body: JSON.stringify({ cc: 'IN' }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`top-matches HTTP ${res.status}`);
+  const payload = await res.json();
+  if (!payload || typeof payload !== 'object') {
+    throw new Error('top-matches: unexpected payload');
+  }
+  return payload;
+}
+
+async function fetchMapping(doFetch, needed) {
+  const res = await doFetch(MAPPING_URL, {
+    method: 'POST',
+    headers: {
+      'User-Agent': USER_AGENT,
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      type: 'home',
+    },
+    body: JSON.stringify({
+      p: [], s: needed.s, u: [], v: needed.v, t: needed.t, lc: 'en',
+    }),
+    signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new Error(`mapping HTTP ${res.status}`);
+  return res.json();
+}
+
+// One-off cleanup of the old Cricbuzz feed's rows: non-finished cbz-*
+// events that are not in the current Crex feed AND were never written by
+// this poller (live_state has no source:"crex"). Finished events are
+// never touched (their bets are settled/locked). Crex rows that merely
+// dropped out of the top-20 are kept, as before — only the legacy feed's
+// leftovers are removed, so the events list stops showing stale
+// Cricbuzz fixtures forever. Runs only after a successful ingest.
+function pruneLegacyEvents(db, currentIds) {
+  const rows = db.prepare(
+    "SELECT id, live_state FROM events WHERE status != 'finished' AND id LIKE 'cbz-%'",
+  ).all();
+  const del = db.prepare('DELETE FROM events WHERE id = ?');
+  let pruned = 0;
+  for (const r of rows) {
+    if (currentIds.has(r.id)) continue;
+    let source = null;
+    try { source = r.live_state ? JSON.parse(r.live_state).source : null; } catch { source = null; }
+    if (source === 'crex') continue;
+    del.run(r.id);
+    pruned += 1;
+  }
+  if (pruned) console.log(`[realdata] pruned ${pruned} legacy non-Crex event(s) no longer in the feed`);
+  return pruned;
+}
+
 function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid, settleLineBets, fetchImpl, onPoll }) {
   const doFetch = fetchImpl || globalThis.fetch;
   let timer = null;
@@ -637,16 +881,50 @@ function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid,
   let lastOkAt = null;
   let lastError = null;
   let lastCounts = null;
+  // Mapping cache (f_key -> entry), like the site's localStorage cache:
+  // only keys never seen before are requested.
+  const mapCache = { t: new Map(), s: new Map(), v: new Map() };
 
   async function pollOnce() {
     try {
-      const res = await doFetch(FEED_URL, {
-        headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' },
-        signal: AbortSignal.timeout(15000),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const payload = await res.json();
-      lastCounts = ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets);
+      const top = await fetchTopMatches(doFetch);
+      const entries = Array.isArray(top)
+        ? top.map((e) => [e && e.f_key, e]).filter(([k]) => k)
+        : Object.entries(top);
+      // Collect the mapping keys this poll needs that are not cached yet.
+      const need = { t: new Set(), s: new Set(), v: new Set() };
+      for (const [, m] of entries) {
+        if (!m || typeof m !== 'object') continue;
+        if (m.b && !mapCache.t.has(m.b)) need.t.add(m.b);
+        if (m.c && !mapCache.t.has(m.c)) need.t.add(m.c);
+        if (typeof m.q === 'string') {
+          const q = m.q.replace(/^\^/, '');
+          if (q && !mapCache.s.has(q)) need.s.add(q);
+        }
+        if (m.v && !mapCache.v.has(m.v)) need.v.add(m.v);
+      }
+      if (need.t.size || need.s.size || need.v.size) {
+        const mapped = await fetchMapping(doFetch,
+          { t: [...need.t], s: [...need.s], v: [...need.v] });
+        for (const kind of ['t', 's', 'v']) {
+          const list = mapped && Array.isArray(mapped[kind]) ? mapped[kind] : [];
+          for (const e of list) {
+            if (e && e.f_key) mapCache[kind].set(e.f_key, e);
+          }
+        }
+      }
+      const mapping = { t: mapCache.t, s: mapCache.s, v: mapCache.v };
+      const parsed = parseCrexTopMatches({ topMatches: top, mapping });
+      if (entries.length > 0 && parsed.length === 0) {
+        // Non-empty feed but nothing parsed: a shape change (or a mapping
+        // outage on first boot) — do NOT wipe the DB with an empty ingest.
+        throw new Error('Crex parse: 0 matches parsed from a non-empty feed');
+      }
+      lastCounts = ingestPayload(db, changeBalance, settleEvent, settleEventVoid,
+        { topMatches: top, mapping }, settleLineBets);
+      if (entries.length > 0) {
+        lastCounts.pruned = pruneLegacyEvents(db, new Set(parsed.map((m) => m.id)));
+      }
       lastOkAt = nowIso();
       lastError = null;
       // Optional hook after each successful ingest (the exchange module
@@ -681,14 +959,20 @@ function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid,
 
   return {
     start, stop, pollOnce,
-    status: () => ({ running, lastOkAt, lastError, lastCounts, pollMs: POLL_MS, source: FEED_URL }),
+    status: () => ({
+      running, lastOkAt, lastError, lastCounts, pollMs: POLL_MS,
+      source: FEED_URL, mappingCached: mapCache.t.size + mapCache.s.size + mapCache.v.size,
+    }),
   };
 }
 
 module.exports = {
   createRealDataPoller,
   ingestPayload,
-  parseCricbuzzHome,
+  parseCrexTopMatches,
+  parseCrexScore,
+  statusFromN,
+  formatFromN,
   classifyOutcome,
   marketsForReal,
   advanceFancy,
@@ -697,4 +981,6 @@ module.exports = {
   testWinProbs,
   oversToBalls,
   FEED_URL,
+  TOP_MATCHES_URL,
+  MAPPING_URL,
 };
