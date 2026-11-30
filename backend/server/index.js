@@ -19,6 +19,7 @@ const { settleEvent, settleEventVoid, settleLineBets } = require('./settle');
 const agents = require('./agents');
 const { createRealDataPoller } = require('./realdata');
 const exchange = require('./exchange');
+const { attachLivePush } = require('./livePush');
 
 const PORT = process.env.PORT || 4000;
 const id = (p) => `${p}-${crypto.randomUUID().slice(0, 8)}`;
@@ -2132,6 +2133,15 @@ route('POST', '/api/scraped-rates', async (req, res) => {
               ON CONFLICT(match_key) DO UPDATE SET home=excluded.home, away=excluded.away,
                 snapshot=excluded.snapshot, received_at=excluded.received_at, updated_at=excluded.updated_at`)
     .run(matchKey, b.home.trim(), b.away.trim(), snapshot, now, now);
+  // Live push: the moment a snapshot lands, stream it to every connected
+  // WebSocket client (the React market page updates in ~1s instead of
+  // waiting for its 30s poll). Only the real scraped snapshot is sent.
+  if (livePush) {
+    livePush.broadcast(scrapedRow({
+      match_key: matchKey, home: b.home.trim(), away: b.away.trim(),
+      snapshot, received_at: now, updated_at: now,
+    }));
+  }
   return send(res, 200, { ok: true, matchKey, receivedAt: now });
 });
 
@@ -2313,6 +2323,15 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+// WebSocket live push (see server/livePush.js): every scraped snapshot is
+// broadcast the moment it lands, and a new client gets the latest
+// snapshots on connect. Same HTTP port — no extra listener, no extra
+// deploy. The 30s poll in the frontend stays as the fallback.
+const livePush = attachLivePush(server, () => {
+  pruneScraped();
+  return db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all().map(scrapedRow);
+});
+
 if (require.main === module) {
   server.listen(PORT, () => {
     console.log(`Sahara LEARNING backend (virtual credits only) listening on http://localhost:${PORT}`);
@@ -2323,4 +2342,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, realdata, inferSport };
+module.exports = { server, realdata, inferSport, livePush };
