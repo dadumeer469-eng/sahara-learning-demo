@@ -28,12 +28,10 @@ export default function UserProfilePage() {
                         E-Sports
                     </Typography>
                     <Alert severity="info" sx={{ width: 1 }}>
-                        Démo d&apos;apprentissage : aucun flux e-sport réel n&apos;est connecté
-                        pour le moment. Les matchs de cricket réels sont disponibles sur la page
-                        Sports.
+                        Learning demo: no real e-sports feed is connected yet. Real cricket matches are available on the Sports page.
                     </Alert>
                     <Button variant="contained" component={RouterLink} to={paths.sports}>
-                        Voir les matchs en direct
+                        See the live matches
                     </Button>
                 </Stack>
             </Container>

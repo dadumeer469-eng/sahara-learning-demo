@@ -74,11 +74,11 @@ const Tournament = () => {
                                 <Stack direction="row" spacing={1}>
                                     <Box component="img" src={`${ASSETS_API}/tournament/bank.svg`} />
                                     <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
-                                        Pari minimum
+                                        Minimum bet
                                     </Typography>
                                 </Stack>
                                 <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
-                                    0 crédits (démo)
+                                    0 credits (demo)
                                 </Typography>
                             </Stack>
 
@@ -92,10 +92,10 @@ const Tournament = () => {
                             >
                                 <Stack direction="row" spacing={1}>
                                     <Box component="img" src={`${ASSETS_API}/tournament/gift.svg`} />
-                                    <Typography variant="caption">Prix</Typography>
+                                    <Typography variant="caption">Prizes</Typography>
                                 </Stack>
                                 <Typography sx={{ textDecoration: 'underline' }} variant="caption">
-                                    Voir tout
+                                    See all
                                 </Typography>
                             </Stack>
                         </Stack>
@@ -119,7 +119,7 @@ const Tournament = () => {
                                 <Stack direction="row" spacing={1}>
                                     <Box component="img" src={`${ASSETS_API}/tournament/recently.svg`} />
                                     <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
-                                        Commencer
+                                        Start
                                     </Typography>
                                 </Stack>
                                 <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
@@ -137,9 +137,9 @@ const Tournament = () => {
                             >
                                 <Stack direction="row" spacing={1}>
                                     <Box component="img" src={`${ASSETS_API}/tournament/time.svg`} />
-                                    <Typography variant="caption">Date de fin </Typography>
+                                    <Typography variant="caption">End date </Typography>
                                 </Stack>
-                                <Typography variant="caption">31 Décembre 2024</Typography>
+                                <Typography variant="caption">31 December 2024</Typography>
                             </Stack>
                         </Stack>
                     </Stack>
@@ -158,7 +158,7 @@ const Tournament = () => {
                                     BACK
                                 </Button>
                                 <Typography sx={{ fontSize: '16px', fontWeight: 500, flexGrow: 1 }} textAlign="center">
-                                    LISTE DES PRIX CLASSEMENT ANNUAL
+                                    ANNUAL LEADERBOARD PRIZE LIST
                                 </Typography>
                             </Stack>
 
@@ -186,11 +186,11 @@ const Tournament = () => {
                                             variant="caption"
                                             sx={{ position: 'absolute', top: '10px', right: 6 }}
                                         >
-                                            ère
+                                            st
                                         </Typography>
                                     </Box>
                                     <Typography flexGrow={1} fontWeight={800} variant="caption">
-                                        PRIX DE CLASSEMENT ANNUEL:
+                                        ANNUAL LEADERBOARD PRIZE:
                                     </Typography>
                                     <Link underline="always" color="#A8AFBE" fontWeight={900} fontSize="10px">
                                         iPhone 15 Pro
@@ -220,11 +220,11 @@ const Tournament = () => {
                                             variant="caption"
                                             sx={{ position: 'absolute', top: '10px', right: 6 }}
                                         >
-                                            ème
+                                            nd
                                         </Typography>
                                     </Box>
                                     <Typography flexGrow={1} fontWeight={800} variant="caption">
-                                        PRIX DE CLASSEMENT ANNUEL:
+                                        ANNUAL LEADERBOARD PRIZE:
                                     </Typography>
                                     <Link underline="always" color="#A8AFBE" fontWeight={900} fontSize="10px">
                                         Play Station 5
@@ -254,11 +254,11 @@ const Tournament = () => {
                                             variant="caption"
                                             sx={{ position: 'absolute', top: '10px', right: 6 }}
                                         >
-                                            ème
+                                            rd
                                         </Typography>
                                     </Box>
                                     <Typography flexGrow={1} fontWeight={800} variant="caption">
-                                        PRIX DE CLASSEMENT ANNUEL:
+                                        ANNUAL LEADERBOARD PRIZE:
                                     </Typography>
                                     <Link underline="always" color="#A8AFBE" fontWeight={900} fontSize="10px">
                                         Asus PC
@@ -271,7 +271,7 @@ const Tournament = () => {
                                 sx={{ fontSize: '16px', fontWeight: 900, flexGrow: 1 }}
                                 textAlign="center"
                             >
-                                LISTE DES PRIX CLASSEMENT MENSEUL
+                                MONTHLY LEADERBOARD PRIZE LIST
                             </Typography>
 
                             <Stack spacing={2}>
@@ -298,11 +298,11 @@ const Tournament = () => {
                                             variant="caption"
                                             sx={{ position: 'absolute', top: '10px', right: 6 }}
                                         >
-                                            ère
+                                            st
                                         </Typography>
                                     </Box>
                                     <Typography flexGrow={1} fontWeight={800} variant="caption">
-                                        PRIX DE CLASSEMENT MENSUEL:
+                                        MONTHLY LEADERBOARD PRIZE:
                                     </Typography>
                                     <Link underline="always" color="#A8AFBE" fontWeight={900} fontSize="10px">
                                         50 TND Gift Card
@@ -332,11 +332,11 @@ const Tournament = () => {
                                             variant="caption"
                                             sx={{ position: 'absolute', top: '10px', right: 6 }}
                                         >
-                                            ème
+                                            nd
                                         </Typography>
                                     </Box>
                                     <Typography flexGrow={1} fontWeight={800} variant="caption">
-                                        PRIX DE CLASSEMENT MENSUEL:
+                                        MONTHLY LEADERBOARD PRIZE:
                                     </Typography>
                                     <Link underline="always" color="#A8AFBE" fontWeight={900} fontSize="10px">
                                         40 TND Gift Card
@@ -366,11 +366,11 @@ const Tournament = () => {
                                             variant="caption"
                                             sx={{ position: 'absolute', top: '10px', right: 6 }}
                                         >
-                                            ème
+                                            rd
                                         </Typography>
                                     </Box>
                                     <Typography flexGrow={1} fontWeight={800} variant="caption">
-                                        PRIX DE CLASSEMENT MENSUEL:{' '}
+                                        MONTHLY LEADERBOARD PRIZE:{' '}
                                     </Typography>
                                     <Link underline="always" color="#A8AFBE" fontWeight={900} fontSize="10px">
                                         30 TND Gift Card
@@ -394,10 +394,10 @@ const Tournament = () => {
                                         borderRadius: '5px'
                                     }}
                                 >
-                                    ANNÉE
+                                    YEAR
                                 </Button>
                                 <Typography variant="h6" color="#FFFFFF">
-                                    CLASSIQUE
+                                    CLASSIC
                                 </Typography>
                                 <Button
                                     sx={{
@@ -409,7 +409,7 @@ const Tournament = () => {
                                     }}
                                     onClick={handleOpen}
                                 >
-                                    MOIS
+                                    MONTH
                                 </Button>
                             </Stack>
 
@@ -419,7 +419,7 @@ const Tournament = () => {
                     <Card sx={{ borderRadius: 0, mt: 3 }}>
                         <CardContent sx={{ bgcolor: '#192333' }}>
                             <Typography variant="h6" textAlign="center">
-                                COMMENT PARTICIPER ?
+                                HOW TO PARTICIPATE?
                             </Typography>
 
                             <Grid container spacing={3} m={0}>
@@ -434,7 +434,7 @@ const Tournament = () => {
                                                 borderRadius: '5px'
                                             }}
                                         />
-                                        <Typography variant="caption">Jouez à nos jeux et gagnez des points</Typography>
+                                        <Typography variant="caption">Play our games and earn points</Typography>
                                     </Stack>
                                 </Grid>
                                 <Grid item xs={12} md={6} lg={6}>
@@ -448,7 +448,7 @@ const Tournament = () => {
                                                 borderRadius: '5px'
                                             }}
                                         />
-                                        <Typography variant="caption">1 TND joué = 10 points gagnés</Typography>
+                                        <Typography variant="caption">1 TND played = 10 points earned</Typography>
                                     </Stack>
                                 </Grid>
 
@@ -464,8 +464,7 @@ const Tournament = () => {
                                             }}
                                         />
                                         <Typography variant="caption">
-                                            Plus vous pariez, plus vous avez de chances de grimper dans le classement et
-                                            de gagner un prix.
+                                            The more you bet, the better your chances of climbing the leaderboard and winning a prize.
                                         </Typography>
                                     </Stack>
                                 </Grid>
@@ -481,7 +480,7 @@ const Tournament = () => {
                                                 borderRadius: '5px'
                                             }}
                                         />
-                                        <Typography variant="caption">Terminez dans les 3 premières places</Typography>
+                                        <Typography variant="caption">Finish in the top 3</Typography>
                                     </Stack>
                                 </Grid>
                             </Grid>
@@ -490,7 +489,7 @@ const Tournament = () => {
                     <Card sx={{ borderRadius: 0, mt: 2 }}>
                         <CardContent sx={{ bgcolor: '#192333' }}>
                             <Typography variant="h6" color="#FFFFFF">
-                                TERMES ET CONDITIONS
+                                TERMS AND CONDITIONS
                             </Typography>
                             <Typography mt={3} variant="caption">
                                 Play our games and earn points Play our games and earn points Play our games and earn
@@ -574,12 +573,12 @@ const Tournament = () => {
                                 }}
                                 startIcon={<ArrowLeftIcon sx={{ margin: 0 }} />}
                             >
-                                RETOURNER
+                                GO BACK
                             </Button>
                             <Typography sx={{ fontSize: '20px', fontWeight: 500, flexGrow: 1 }} textAlign="center">
-                                LISTE DES PRIX
+                                PRIZE LIST
                                 <Box component="span" sx={{ fontWeight: 900 }}>
-                                    &nbsp; CLASSEMENT ANNUAL
+                                    &nbsp; ANNUAL LEADERBOARD
                                 </Box>
                             </Typography>
                         </Stack>
@@ -605,11 +604,11 @@ const Tournament = () => {
                                 >
                                     1
                                     <Typography variant="caption" sx={{ position: 'absolute', top: '12px', right: 6 }}>
-                                        ère
+                                        st
                                     </Typography>
                                 </Box>
                                 <Typography flexGrow={1} fontWeight={800}>
-                                    PRIX DE LA 1ère PLACE AU CLASSEMENT ANNUEL:
+                                    1ST PLACE PRIZE IN THE ANNUAL LEADERBOARD:
                                 </Typography>
                                 <Link underline="always" color="#A8AFBE" fontWeight={900}>
                                     iPhone 15 Pro
@@ -636,11 +635,11 @@ const Tournament = () => {
                                 >
                                     2
                                     <Typography variant="caption" sx={{ position: 'absolute', top: '10px', right: 0 }}>
-                                        ème
+                                        nd
                                     </Typography>
                                 </Box>
                                 <Typography flexGrow={1} fontWeight={800}>
-                                    PRIX DE LA 2ème PLACE AU CLASSEMENT ANNUEL:
+                                    2ND PLACE PRIZE IN THE ANNUAL LEADERBOARD:
                                 </Typography>
                                 <Link underline="always" color="#A8AFBE" fontWeight={900}>
                                     Play Station 5
@@ -667,11 +666,11 @@ const Tournament = () => {
                                 >
                                     3
                                     <Typography variant="caption" sx={{ position: 'absolute', top: '10px', right: 0 }}>
-                                        ème
+                                        rd
                                     </Typography>
                                 </Box>
                                 <Typography flexGrow={1} fontWeight={800}>
-                                    PRIX DE LA 3ème PLACE AU CLASSEMENT ANNUEL:
+                                    3RD PLACE PRIZE IN THE ANNUAL LEADERBOARD:
                                 </Typography>
                                 <Link underline="always" color="#A8AFBE" fontWeight={900}>
                                     Asus PC
@@ -680,9 +679,9 @@ const Tournament = () => {
                         </Stack>
 
                         <Typography my={15} sx={{ fontSize: '20px', fontWeight: 500, flexGrow: 1 }} textAlign="center">
-                            LISTE DES PRIX
+                            PRIZE LIST
                             <Box component="span" sx={{ fontWeight: 900 }}>
-                                &nbsp;CLASSEMENT MENSUEL
+                                &nbsp;MONTHLY LEADERBOARD
                             </Box>
                         </Typography>
 
@@ -707,11 +706,11 @@ const Tournament = () => {
                                 >
                                     1
                                     <Typography variant="caption" sx={{ position: 'absolute', top: '12px', right: 6 }}>
-                                        ère
+                                        st
                                     </Typography>
                                 </Box>
                                 <Typography flexGrow={1} fontWeight={800}>
-                                    PRIX DE LA 1ère PLACE AU CLASSEMENT MENSUEL :
+                                    1ST PLACE PRIZE IN THE MONTHLY LEADERBOARD:
                                 </Typography>
                                 <Link underline="always" color="#A8AFBE" fontWeight={900}>
                                     50 TND Giftcard
@@ -738,11 +737,11 @@ const Tournament = () => {
                                 >
                                     2
                                     <Typography variant="caption" sx={{ position: 'absolute', top: '10px', right: 0 }}>
-                                        ème
+                                        nd
                                     </Typography>
                                 </Box>
                                 <Typography flexGrow={1} fontWeight={800}>
-                                    PRIX DE LA 2ème PLACE DU CLASSEMENT MENSUEL:
+                                    2ND PLACE PRIZE IN THE MONTHLY LEADERBOARD:
                                 </Typography>
                                 <Link underline="always" color="#A8AFBE" fontWeight={900}>
                                     40 TND Giftcard
@@ -769,11 +768,11 @@ const Tournament = () => {
                                 >
                                     3
                                     <Typography variant="caption" sx={{ position: 'absolute', top: '10px', right: 0 }}>
-                                        ème
+                                        rd
                                     </Typography>
                                 </Box>
                                 <Typography flexGrow={1} fontWeight={800}>
-                                    PRIX DE LA 3ème PLACE DU CLASSEMENT MENSUEL:
+                                    3RD PLACE PRIZE IN THE MONTHLY LEADERBOARD:
                                 </Typography>
                                 <Link underline="always" color="#A8AFBE" fontWeight={900}>
                                     30 TND Giftcard
@@ -786,7 +785,7 @@ const Tournament = () => {
                 <Card sx={{ borderRadius: 0, mt: 3 }}>
                     <CardContent sx={{ bgcolor: '#192333' }}>
                         <Typography variant="h6" textAlign="center">
-                            COMMENT PARTICIPER ?
+                            HOW TO PARTICIPATE?
                         </Typography>
 
                         <Grid container spacing={3} m={0}>
@@ -801,7 +800,7 @@ const Tournament = () => {
                                             borderRadius: '5px'
                                         }}
                                     />
-                                    <Typography variant="caption">Jouez à nos jeux et gagnez des points</Typography>
+                                    <Typography variant="caption">Play our games and earn points</Typography>
                                 </Stack>
                             </Grid>
                             <Grid item xs={12} md={6} lg={6}>
@@ -816,8 +815,7 @@ const Tournament = () => {
                                         }}
                                     />
                                     <Typography variant="caption">
-                                        Plus vous pariez, plus vous avez de chances de grimper dans le classement et de
-                                        gagner un prix.
+                                        The more you bet, the better your chances of climbing the leaderboard and winning a prize.
                                     </Typography>
                                 </Stack>
                             </Grid>
@@ -833,7 +831,7 @@ const Tournament = () => {
                                             borderRadius: '5px'
                                         }}
                                     />
-                                    <Typography variant="caption">1 TND joué = 10 points gagnés</Typography>
+                                    <Typography variant="caption">1 TND played = 10 points earned</Typography>
                                 </Stack>
                             </Grid>
 
@@ -848,7 +846,7 @@ const Tournament = () => {
                                             borderRadius: '5px'
                                         }}
                                     />
-                                    <Typography variant="caption">Terminez dans les 3 premières places</Typography>
+                                    <Typography variant="caption">Finish in the top 3</Typography>
                                 </Stack>
                             </Grid>
                         </Grid>
@@ -869,10 +867,10 @@ const Tournament = () => {
                                     borderRadius: '5px'
                                 }}
                             >
-                                ANNÉE
+                                YEAR
                             </Button>
                             <Typography variant="h6" color="#FFFFFF">
-                                CLASSIFICATION
+                                LEADERBOARD
                             </Typography>
                             <Button
                                 sx={{
@@ -884,7 +882,7 @@ const Tournament = () => {
                                 }}
                                 onClick={handleOpen}
                             >
-                                MOIS
+                                MONTH
                             </Button>
                         </Stack>
 
@@ -894,7 +892,7 @@ const Tournament = () => {
                 <Card sx={{ borderRadius: 0, mt: 2 }}>
                     <CardContent sx={{ bgcolor: '#192333' }}>
                         <Typography variant="h6" color="#FFFFFF">
-                            TERMES ET CONDITIONS
+                            TERMS AND CONDITIONS
                         </Typography>
                         <Typography mt={3} variant="caption">
                             Play our games and earn points Play our games and earn points Play our games and earn points

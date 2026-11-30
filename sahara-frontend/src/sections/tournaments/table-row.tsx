@@ -16,9 +16,9 @@ export default function TournamentsTable({ arrayData }: any) {
             <Table aria-label="simple table" sx={{ background: '#192333' }}>
                 <TableHead sx={{ '& th': { background: 'transparent' } }}>
                     <TableRow>
-                        <TableCell align="center">N*</TableCell>
-                        <TableCell align="center">JOUEUR</TableCell>
-                        <TableCell align="center">PARIS</TableCell>
+                        <TableCell align="center">No.</TableCell>
+                        <TableCell align="center">PLAYER</TableCell>
+                        <TableCell align="center">BETS</TableCell>
                         <TableCell align="center">POINTS</TableCell>
                     </TableRow>
                 </TableHead>

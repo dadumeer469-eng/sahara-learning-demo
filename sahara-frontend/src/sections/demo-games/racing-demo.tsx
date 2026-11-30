@@ -24,10 +24,10 @@ type Racer = {
 };
 
 const RACERS: Racer[] = [
-    { name: 'Éclair', odds: 2.0, color: 'primary' },
-    { name: 'Comète', odds: 3.0, color: 'secondary' },
-    { name: 'Foudre', odds: 4.5, color: 'success' },
-    { name: 'Tonnerre', odds: 7.0, color: 'warning' }
+    { name: 'Lightning', odds: 2.0, color: 'primary' },
+    { name: 'Comet', odds: 3.0, color: 'secondary' },
+    { name: 'Bolt', odds: 4.5, color: 'success' },
+    { name: 'Thunder', odds: 7.0, color: 'warning' }
 ];
 
 type Phase = 'idle' | 'racing' | 'done';
@@ -63,11 +63,11 @@ export default function RacingDemo() {
                         const payout = Math.floor(stakeRef.current * RACERS[winIndex].odds);
                         earn(payout);
                         setMessage(
-                            `${RACERS[winIndex].name} gagne ! Vous gagnez ${payout.toLocaleString('fr-FR')} crédits.`
+                            `${RACERS[winIndex].name} wins! You win ${payout.toLocaleString('en-US')} credits.`
                         );
                     } else {
                         setMessage(
-                            `${RACERS[winIndex].name} gagne — votre mise de ${stakeRef.current} crédits est perdue.`
+                            `${RACERS[winIndex].name} wins — your stake of ${stakeRef.current} credits is lost.`
                         );
                     }
                 }
@@ -79,11 +79,11 @@ export default function RacingDemo() {
 
     const startRace = () => {
         if (stakeNumber <= 0) {
-            setMessage('La mise doit être un nombre positif de crédits.');
+            setMessage('The stake must be a positive number of credits.');
             return;
         }
         if (!spend(stakeNumber)) {
-            setMessage('Crédits de session insuffisants — réinitialisez votre solde démo.');
+            setMessage('Not enough session credits — reset your demo balance.');
             return;
         }
         pickedRef.current = picked;
@@ -104,24 +104,23 @@ export default function RacingDemo() {
                 <Stack spacing={2}>
                     <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                         <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                            Course — Démo
+                            Racing — Demo
                         </Typography>
-                        <Chip label="Démo" color="info" size="small" variant="outlined" />
+                        <Chip label="Demo" color="info" size="small" variant="outlined" />
                         <Box sx={{ flexGrow: 1 }} />
                         <Typography variant="body2" color="text.secondary">
-                            Crédits de session :{' '}
+                            Session credits: {' '}
                             <Typography component="span" variant="body2" sx={{ fontWeight: 700 }}>
-                                {credits.toLocaleString('fr-FR')}
+                                {credits.toLocaleString('en-US')}
                             </Typography>
                         </Typography>
                         <Button size="small" onClick={reset}>
-                            Réinitialiser
+                            Reset
                         </Button>
                     </Stack>
 
                     <Typography variant="body2" color="text.secondary">
-                        Choisissez votre coureur et misez. Le premier à 100 % gagne et paie mise
-                        × cote.
+                        Pick your racer and place your stake. The first to 100% wins and pays stake × odds.
                     </Typography>
 
                     <Stack spacing={1.5}>
@@ -143,7 +142,7 @@ export default function RacingDemo() {
                                     </Typography>
                                     {winner === i && (
                                         <Chip
-                                            label="Gagnant"
+                                            label="Winner"
                                             size="small"
                                             color="success"
                                             sx={{ fontWeight: 700 }}
@@ -162,7 +161,7 @@ export default function RacingDemo() {
                     {phase === 'idle' || phase === 'done' ? (
                         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                             <TextField
-                                label="Mise (crédits)"
+                                label="Stake (credits)"
                                 type="number"
                                 size="small"
                                 value={stake}
@@ -181,19 +180,19 @@ export default function RacingDemo() {
                                 </Button>
                             ))}
                             <Button variant="contained" onClick={startRace}>
-                                {phase === 'done' ? 'Rejouer' : 'Lancer la course'}
+                                {phase === 'done' ? 'Play again' : 'Start the race'}
                             </Button>
                             <Typography variant="body2" color="text.secondary">
-                                Votre choix : {RACERS[picked].name} @ {RACERS[picked].odds.toFixed(1)}
+                                Your pick: {RACERS[picked].name} @ {RACERS[picked].odds.toFixed(1)}
                                 {stakeNumber > 0 &&
-                                    ` • Gain potentiel : ${Math.floor(
+                                    ` • Potential win: ${Math.floor(
                                         stakeNumber * RACERS[picked].odds
-                                    ).toLocaleString('fr-FR')} crédits`}
+                                    ).toLocaleString('en-US')} credits`}
                             </Typography>
                         </Stack>
                     ) : (
                         <Typography variant="body2">
-                            Course en cours… mise : {stakePlaced} crédits sur {RACERS[picked].name}.
+                            Race in progress… stake: {stakePlaced} credits on {RACERS[picked].name}.
                         </Typography>
                     )}
 
@@ -204,9 +203,7 @@ export default function RacingDemo() {
                     )}
 
                     <Typography variant="caption" color="text.secondary">
-                        Jeu démo 100 % côté navigateur : la course est aléatoire, les crédits de
-                        session sont stockés dans votre navigateur uniquement et ne sont pas votre
-                        solde de compte. Aucun argent réel.
+                        100% in-browser demo game: the race is random, session credits are stored in your browser only and are not your account balance. No real money.
                     </Typography>
                 </Stack>
             </CardContent>

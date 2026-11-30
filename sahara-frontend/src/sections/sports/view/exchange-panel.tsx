@@ -78,7 +78,7 @@ function errorMessage(error: unknown): string {
     if (error instanceof Error) {
         return error.message;
     }
-    return 'Une erreur est survenue.';
+    return 'An error occurred.';
 }
 
 export default function ExchangePanel({ matches }: Props) {
@@ -184,11 +184,11 @@ export default function ExchangePanel({ matches }: Props) {
             return;
         }
         if (oddsNumber < 1.01 || oddsNumber > 1000) {
-            setError('La cote doit être entre 1,01 et 1000.');
+            setError('Odds must be between 1.01 and 1000.');
             return;
         }
         if (stakeNumber <= 0) {
-            setError('La mise doit être un nombre positif de crédits.');
+            setError('The stake must be a positive number of credits.');
             return;
         }
         setPlacing(true);
@@ -205,7 +205,7 @@ export default function ExchangePanel({ matches }: Props) {
             const data = res.data || {};
             const pairs = typeof data.matchedPairs === 'number' ? data.matchedPairs : 0;
             setMessage(
-                `Offre ${side === 'back' ? 'Back' : 'Lay'} placée : ${selection} @ ${oddsNumber} — mise ${stakeNumber} crédits (${escrow} bloqués). ${pairs > 0 ? `${pairs} appariement(s) avec le marché.` : 'En attente de contrepartie.'}`
+                `Offer ${side === 'back' ? 'Back' : 'Lay'} placed: ${selection} @ ${oddsNumber} — stake ${stakeNumber} credits (${escrow} locked). ${pairs > 0 ? `${pairs} match(es) with the market.` : 'Waiting for a counterparty.'}`
             );
             loadBook(eventId);
             loadMyOffers();
@@ -219,7 +219,7 @@ export default function ExchangePanel({ matches }: Props) {
     const cancelOffer = async (offerId: string) => {
         try {
             await axios.post(`${endpoints.exchange.cancel}/${offerId}`, {});
-            setMessage('Offre annulée — crédits débloqués.');
+            setMessage('Offer cancelled — credits unlocked.');
             loadBook(eventId);
             loadMyOffers();
         } catch (err) {
@@ -231,11 +231,10 @@ export default function ExchangePanel({ matches }: Props) {
         return (
             <Stack spacing={2}>
                 <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                    Bourse — Back / Lay
+                    Exchange — Back / Lay
                 </Typography>
                 <Alert severity="info">
-                    Connectez-vous pour utiliser la bourse d&apos;échange (Back / Lay) sur les
-                    matchs réels.
+                    Log in to use the betting exchange (Back / Lay) on real matches.
                 </Alert>
                 <Box>
                     <Button
@@ -249,7 +248,7 @@ export default function ExchangePanel({ matches }: Props) {
                             }
                         }}
                     >
-                        Se connecter
+                        Log in
                     </Button>
                 </Box>
             </Stack>
@@ -259,15 +258,14 @@ export default function ExchangePanel({ matches }: Props) {
     return (
         <Stack spacing={2}>
             <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                Bourse — Back / Lay
+                Exchange — Back / Lay
             </Typography>
             <Typography variant="body2" color="text.secondary">
-                Échangez des cotes avec les autres joueurs (et les bots démo) : Back = parier
-                POUR une sélection, Lay = parier CONTRE. Crédits virtuels uniquement.
+                Trade odds with other players (and the demo bots): Back = betting FOR a selection, Lay = betting AGAINST it. Virtual credits only.
             </Typography>
 
             {openMatches.length === 0 ? (
-                <Alert severity="info">Aucun match ouvert pour la bourse pour le moment.</Alert>
+                <Alert severity="info">No matches open on the exchange right now.</Alert>
             ) : (
                 <>
                     <TextField
@@ -304,7 +302,7 @@ export default function ExchangePanel({ matches }: Props) {
                                         {book.home} vs {book.away}
                                         <Typography component="span" color="text.secondary">
                                             {' '}
-                                            • Total apparié : {book.totalMatched ?? 0} crédits
+                                            • Total matched: {book.totalMatched ?? 0} credits
                                         </Typography>
                                     </Typography>
                                     {selections.map((sel) => {
@@ -375,7 +373,7 @@ export default function ExchangePanel({ matches }: Props) {
                             <CardContent>
                                 <Stack spacing={1.5}>
                                     <Typography variant="subtitle2">
-                                        Offre : {side === 'back' ? 'Back' : 'Lay'} — {selection}
+                                        Offer: {side === 'back' ? 'Back' : 'Lay'} — {selection}
                                     </Typography>
                                     <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                                         <Button
@@ -394,7 +392,7 @@ export default function ExchangePanel({ matches }: Props) {
                                             Lay
                                         </Button>
                                         <TextField
-                                            label="Cote"
+                                            label="Odds"
                                             type="number"
                                             size="small"
                                             value={odds}
@@ -403,7 +401,7 @@ export default function ExchangePanel({ matches }: Props) {
                                             sx={{ width: 120 }}
                                         />
                                         <TextField
-                                            label="Mise"
+                                            label="Stake"
                                             type="number"
                                             size="small"
                                             value={stake}
@@ -412,21 +410,21 @@ export default function ExchangePanel({ matches }: Props) {
                                             sx={{ width: 140 }}
                                         />
                                         <Typography variant="body2" color="text.secondary">
-                                            Crédits bloqués : {escrow.toLocaleString('fr-FR')}
+                                            Credits locked: {escrow.toLocaleString('en-US')}
                                         </Typography>
                                         <Button
                                             variant="contained"
                                             disabled={placing || !oddsNumber || stakeNumber <= 0}
                                             onClick={placeOffer}
                                         >
-                                            Placer l&apos;offre
+                                            Place offer
                                         </Button>
                                         <Button
                                             size="small"
                                             variant="outlined"
                                             onClick={() => loadBook(eventId)}
                                         >
-                                            Actualiser le carnet
+                                            Refresh the book
                                         </Button>
                                     </Stack>
                                 </Stack>
@@ -447,11 +445,11 @@ export default function ExchangePanel({ matches }: Props) {
 
                     <Stack spacing={1}>
                         <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                            Mes offres
+                            My offers
                         </Typography>
                         {myOffers.length === 0 ? (
                             <Typography variant="body2" color="text.secondary">
-                                Aucune offre pour le moment.
+                                No offers yet.
                             </Typography>
                         ) : (
                             myOffers.slice(0, 10).map((offer) => (
@@ -481,8 +479,7 @@ export default function ExchangePanel({ matches }: Props) {
                                                 {offer.eventHome} vs {offer.eventAway}
                                             </Typography>
                                             <Typography variant="body2" color="text.secondary">
-                                                Mise : {offer.stake} • Apparié : {offer.matchedStake} •
-                                                Statut : {offer.status}
+                                                Stake: {offer.stake} • Matched: {offer.matchedStake} • Status: {offer.status}
                                             </Typography>
                                             <Box sx={{ flexGrow: 1 }} />
                                             {offer.status === 'open' && (
@@ -492,7 +489,7 @@ export default function ExchangePanel({ matches }: Props) {
                                                     color="error"
                                                     onClick={() => cancelOffer(offer.id)}
                                                 >
-                                                    Annuler
+                                                    Cancel
                                                 </Button>
                                             )}
                                         </Stack>

@@ -79,7 +79,7 @@ function CarouselItem({ item }: { item: string }) {
                         className="bannerBigText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        EN DIRECT
+                        LIVE
                     </Typography>
                 </Stack>
 
@@ -92,7 +92,7 @@ function CarouselItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        Des jeux en direct passionnants,
+                        Exciting live games,
                     </Typography>
                     <Typography
                         variant="h3"
@@ -102,7 +102,7 @@ function CarouselItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        uniquement les meilleurs fournisseurs
+                        from only the best providers
                     </Typography>
                 </Stack>
             </Box>
@@ -145,16 +145,16 @@ function CarouselMobileItem({ item }: { item: string }) {
                         variant="h3"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        EN DIRECT
+                        LIVE
                     </Typography>
                 </Stack>
 
                 <Stack>
                     <Typography fontSize="13px" color="#D4D4D4" fontWeight={500} lineHeight="15.23px">
-                        Des jeux en direct passionnants,
+                        Exciting live games,
                     </Typography>
                     <Typography fontSize="13px" color="#D4D4D4" fontWeight={500} lineHeight="15.23px">
-                        uniquement les meilleurs fournisseurs
+                        from only the best providers
                     </Typography>
                 </Stack>
 
@@ -172,7 +172,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                             fontWeight: 700
                         }}
                     >
-                        S’inscrire
+                        Sign up
                     </Button>
                     <Button
                         variant="contained"
@@ -188,7 +188,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                             fontWeight: 700
                         }}
                     >
-                        Se connecter
+                        Log in
                     </Button>
                 </Stack>
             </Box>

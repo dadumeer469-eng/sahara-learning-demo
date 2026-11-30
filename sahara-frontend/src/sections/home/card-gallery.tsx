@@ -48,10 +48,10 @@ const HomeGallery = () => (
                 </Typography>
 
                 <CardContent sx={{ bgcolor: '#192333', position: 'absolute', top: 400 }}>
-                    <Typography variant="h5">PARIEZ SUR LES MEILLEURS CHAMPIONNATS ET LIGUES DU MONDE</Typography>
+                    <Typography variant="h5">BET ON THE BEST CHAMPIONSHIPS AND LEAGUES IN THE WORLD</Typography>
                     <Stack direction="row" spacing={2} mt={2}>
                         <Button sx={{ border: '1px solid', borderRadius: '2px', px: 4 }} href="/sports">
-                            JOUE
+                            PLAY
                         </Button>
                         <Button endIcon={<ArrowRightIcon />} href="/sports">
                             En savoir plus
@@ -85,10 +85,10 @@ const HomeGallery = () => (
                 </Typography>
 
                 <CardContent sx={{ bgcolor: '#192333', position: 'absolute', top: 400 }}>
-                    <Typography variant="h5">SEULEMENT LES MEILLEURS FOURNISSEURS SUR Betgold216</Typography>
+                    <Typography variant="h5">ONLY THE BEST PROVIDERS ON Betgold216</Typography>
                     <Stack direction="row" spacing={2} mt={2}>
                         <Button sx={{ border: '1px solid', borderRadius: '2px', px: 4 }} href="/casino">
-                            JOUE
+                            PLAY
                         </Button>
                         <Button endIcon={<ArrowRightIcon />} href="/casino">
                             En savoir plus
@@ -118,14 +118,14 @@ const HomeGallery = () => (
                             'rgba(0, 0, 0, 0.2) 0px 2px 4px -1px, rgba(0, 0, 0, 0.14) 0px 4px 5px 0px, rgba(0, 0, 0, 0.12) 0px 1px 10px 0px'
                     }}
                 >
-                    CASINO EN DIRECT
+                    LIVE CASINO
                 </Typography>
 
                 <CardContent sx={{ bgcolor: '#192333', position: 'absolute', top: 400 }}>
-                    <Typography variant="h5">LES JEUX LES PLUS EXCITANTS ET AMUSANTS EN DIRECT DES STUDIOS</Typography>
+                    <Typography variant="h5">THE MOST EXCITING AND FUN GAMES LIVE FROM THE STUDIOS</Typography>
                     <Stack direction="row" spacing={2} mt={2}>
                         <Button sx={{ border: '1px solid', borderRadius: '2px', px: 4 }} href="/live-casino">
-                            JOUE
+                            PLAY
                         </Button>
                         <Button endIcon={<ArrowRightIcon />} href="/live-casino">
                             En savoir plus
@@ -169,7 +169,7 @@ const HomeGallery = () => (
                         href="/sports"
                         // onClick={() => loginOpen('login')}
                     >
-                        Joue maintenant
+                        Play now
                     </Button>
                 </Box>
             </Card>
@@ -185,16 +185,16 @@ const HomeGallery = () => (
                     }}
                 >
                     <Stack direction="row" spacing={2}>
-                        <Typography variant="h1">NOUVEAU</Typography>
-                        <Typography variant="h1">TOURNOI</Typography>
+                        <Typography variant="h1">NEW</Typography>
+                        <Typography variant="h1">TOURNAMENT</Typography>
                     </Stack>
 
                     <Typography variant="h3" maxWidth="50%">
-                        Suivez les
+                        Follow the
                         <Box component="span" sx={{ color: '#D9B80B' }}>
-                            &nbsp;&nbsp;retransmissions en direct&nbsp;&nbsp;
+                            &nbsp;&nbsp;live broadcasts&nbsp;&nbsp;
                         </Box>
-                        directement ici
+                        right here
                     </Typography>
 
                     <Stack direction="row" spacing={2} mt={5}>
@@ -212,7 +212,7 @@ const HomeGallery = () => (
 
                             // onClick={() => loginOpen('login')}
                         >
-                            Joue maintenant
+                            Play now
                         </Button>
                         {/* <Button
                             variant="contained"

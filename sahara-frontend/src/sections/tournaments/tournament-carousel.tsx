@@ -83,12 +83,12 @@ function CarouselItem({ item }: { item: string }) {
                             2024
                         </Typography>
                         <Typography color="#192333" sx={{ fontSize: '24px', fontWeight: 900 }}>
-                            TOURNOIS
+                            TOURNAMENTS
                         </Typography>
                         <Typography color="#192333" sx={{ fontSize: '32px', fontWeight: 300 }} mt={1}>
                             SUPER
                             <Box component="span" color="#FBFBFB">
-                                &nbsp;PRIX
+                                &nbsp;PRIZES
                             </Box>
                         </Typography>
                         <Button
@@ -100,7 +100,7 @@ function CarouselItem({ item }: { item: string }) {
                                 px: 6
                             }}
                         >
-                            VOIR LES PRIX
+                            SEE THE PRIZES
                         </Button>
                     </Stack>
                 </Stack>
@@ -115,9 +115,9 @@ function CarouselItem({ item }: { item: string }) {
                     >
                         <Stack direction="row" spacing={1}>
                             <Box component="img" src={`${ASSETS_API}/tournament/bank.svg`} />
-                            <Typography>Pari minimum</Typography>
+                            <Typography>Minimum bet</Typography>
                         </Stack>
-                        <Typography>0 crédits (démo)</Typography>
+                        <Typography>0 credits (demo)</Typography>
                     </Stack>
 
                     <Stack
@@ -129,9 +129,9 @@ function CarouselItem({ item }: { item: string }) {
                     >
                         <Stack direction="row" spacing={1}>
                             <Box component="img" src={`${ASSETS_API}/tournament/recently.svg`} />
-                            <Typography>Commencer</Typography>
+                            <Typography>Start</Typography>
                         </Stack>
-                        <Typography>Démo — pas de date fixe</Typography>
+                        <Typography>Demo — no fixed date</Typography>
                     </Stack>
 
                     <Stack
@@ -143,9 +143,9 @@ function CarouselItem({ item }: { item: string }) {
                     >
                         <Stack direction="row" spacing={1}>
                             <Box component="img" src={`${ASSETS_API}/tournament/gift.svg`} />
-                            <Typography>Prix</Typography>
+                            <Typography>Prizes</Typography>
                         </Stack>
-                        <Typography>Voir tout</Typography>
+                        <Typography>See all</Typography>
                     </Stack>
 
                     <Stack
@@ -157,9 +157,9 @@ function CarouselItem({ item }: { item: string }) {
                     >
                         <Stack direction="row" spacing={1}>
                             <Box component="img" src={`${ASSETS_API}/tournament/time.svg`} />
-                            <Typography>Date de fin</Typography>
+                            <Typography>End date</Typography>
                         </Stack>
-                        <Typography>31 Décembre 2024</Typography>
+                        <Typography>31 December 2024</Typography>
                     </Stack>
                 </Stack>
             </Box>
@@ -188,12 +188,12 @@ function CarouselMobileItem() {
                         2024
                     </Typography>
                     <Typography color="white" sx={{ fontSize: '24px', fontWeight: 900, lineHeight: 1 }}>
-                        TOURNOIS
+                        TOURNAMENTS
                     </Typography>
                     <Typography color="white" sx={{ fontSize: '32px', fontWeight: 300, lineHeight: 1 }}>
                         SUPER
                         <Box component="span" color="#FBFBFB" fontWeight={500}>
-                            &nbsp;PRIX
+                            &nbsp;PRIZES
                         </Box>
                     </Typography>
                     <Button
@@ -207,7 +207,7 @@ function CarouselMobileItem() {
                             borderRadius: '3px'
                         }}
                     >
-                        VOIR LES PRIX
+                        SEE THE PRIZES
                     </Button>
                 </Stack>
             </Box>

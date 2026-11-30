@@ -27,13 +27,13 @@ import { useResponsive } from 'src/hooks/use-responsive';
 import { useGameContext } from '../casino/context';
 
 const categoryIcons = [
-    { title: 'Favoris', url: `${ASSETS_API}/casino/icons/favoris.svg` },
-    { title: 'Récent', url: `${ASSETS_API}/casino/icons/recent.svg` },
-    { title: 'Tournois', url: `${ASSETS_API}/casino/icons/tournament.svg` },
+    { title: 'Favorites', url: `${ASSETS_API}/casino/icons/favoris.svg` },
+    { title: 'Recent', url: `${ASSETS_API}/casino/icons/recent.svg` },
+    { title: 'Tournaments', url: `${ASSETS_API}/casino/icons/tournament.svg` },
     { title: 'Promotions', url: `${ASSETS_API}/casino/icons/promosion.svg` },
-    { title: 'Jeux', url: `${ASSETS_API}/casino/icons/jeux.svg` },
-    { title: 'Casino en direct', url: `${ASSETS_API}/casino/icons/livecasino.svg` },
-    { title: 'Vip Casino', url: `${ASSETS_API}/casino/icons/vip.svg` }
+    { title: 'Games', url: `${ASSETS_API}/casino/icons/jeux.svg` },
+    { title: 'Live casino', url: `${ASSETS_API}/casino/icons/livecasino.svg` },
+    { title: 'VIP Casino', url: `${ASSETS_API}/casino/icons/vip.svg` }
 ];
 
 const CasinoProviders = () => {
@@ -125,7 +125,7 @@ const CasinoProviders = () => {
                         },
                         width: '100%'
                     }}
-                    placeholder="Recherche"
+                    placeholder="Search"
                     InputProps={{
                         startAdornment: (
                             <InputAdornment position="start">
@@ -178,7 +178,7 @@ const CasinoProviders = () => {
                             },
                             width: '100%'
                         }}
-                        placeholder="Recherche"
+                        placeholder="Search"
                         InputProps={{
                             startAdornment: (
                                 <InputAdornment position="start">

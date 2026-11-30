@@ -304,7 +304,7 @@ const itemFooterArray = [
         path: '/contact-us/contacts'
     },
     {
-        title: 'Responsable Gaming',
+        title: 'Responsible Gaming',
         path: '/contact-us/responsive-gameing'
     },
     {

@@ -29,20 +29,20 @@ import {
 // ----------------------------------------------------------------------
 
 export const allLangs = [
-    // {
-    //     label: 'English',
-    //     value: 'en',
-    //     systemValue: merge(enUSDate, enUSDataGrid, enUSCore),
-    //     adapterLocale: enUSAdapter,
-    //     icon: 'flagpack:gb-nir'
-    // },
     {
-        label: 'French',
-        value: 'fr',
-        systemValue: merge(frFRDate, frFRDataGrid, frFRCore),
-        adapterLocale: frFRAdapter,
-        icon: 'flagpack:fr'
+        label: 'English',
+        value: 'en',
+        systemValue: merge(enUSDate, enUSDataGrid, enUSCore),
+        adapterLocale: enUSAdapter,
+        icon: 'flagpack:gb-nir'
     },
+    // {
+    //     label: 'French',
+    //     value: 'fr',
+    //     systemValue: merge(frFRDate, frFRDataGrid, frFRCore),
+    //     adapterLocale: frFRAdapter,
+    //     icon: 'flagpack:fr'
+    // },
     // {
     //     label: 'Vietnamese',
     //     value: 'vi',
@@ -66,7 +66,7 @@ export const allLangs = [
     // }
 ];
 
-export const defaultLang = allLangs[0]; // French
+export const defaultLang = allLangs[0]; // English
 
 // GET MORE COUNTRY FLAGS
 // https://icon-sets.iconify.design/flagpack/

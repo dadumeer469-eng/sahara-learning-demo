@@ -74,7 +74,7 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
                     setHistory((h) => [crashAtRef.current, ...h].slice(0, 8));
                     setPhase('crashed');
                     setMessage(
-                        `Crash à ${crashAtRef.current.toFixed(2)}x — mise de ${stakeRef.current} crédits perdue.`
+                        `Crashed at ${crashAtRef.current.toFixed(2)}x — stake of ${stakeRef.current} credits lost.`
                     );
                     return crashAtRef.current;
                 }
@@ -86,11 +86,11 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
 
     const startRound = () => {
         if (stakeNumber <= 0) {
-            setMessage('La mise doit être un nombre positif de crédits.');
+            setMessage('The stake must be a positive number of credits.');
             return;
         }
         if (!spend(stakeNumber)) {
-            setMessage('Crédits de session insuffisants — réinitialisez votre solde démo.');
+            setMessage('Not enough session credits — reset your demo balance.');
             return;
         }
         stakeRef.current = stakeNumber;
@@ -109,7 +109,7 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
         earn(payout);
         setHistory((h) => [mult, ...h].slice(0, 8));
         setPhase('cashedOut');
-        setMessage(`Encaissé à ${mult.toFixed(2)}x — gain de ${payout.toLocaleString('fr-FR')} crédits.`);
+        setMessage(`Cashed out at ${mult.toFixed(2)}x — you won ${payout.toLocaleString('en-US')} credits.`);
     };
 
     const flying = phase === 'flying';
@@ -130,16 +130,16 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
                         <Typography variant="h6" sx={{ fontWeight: 700 }}>
                             {title}
                         </Typography>
-                        <Chip label="Démo" color="info" size="small" variant="outlined" />
+                        <Chip label="Demo" color="info" size="small" variant="outlined" />
                         <Box sx={{ flexGrow: 1 }} />
                         <Typography variant="body2" color="text.secondary">
-                            Crédits de session :{' '}
+                            Session credits: {' '}
                             <Typography component="span" variant="body2" sx={{ fontWeight: 700 }}>
-                                {credits.toLocaleString('fr-FR')}
+                                {credits.toLocaleString('en-US')}
                             </Typography>
                         </Typography>
                         <Button size="small" onClick={reset}>
-                            Réinitialiser
+                            Reset
                         </Button>
                     </Stack>
 
@@ -165,10 +165,10 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
                             {mult.toFixed(2)}x
                         </Typography>
                         <Typography variant="body2" color="text.secondary">
-                            {flying && 'En vol — encaissez avant le crash !'}
+                            {flying && 'Flying — cash out before the crash!'}
                             {crashed && 'Crash !'}
-                            {phase === 'cashedOut' && 'Encaissé — bien joué !'}
-                            {phase === 'idle' && 'Placez votre mise pour décoller.'}
+                            {phase === 'cashedOut' && 'Cashed out — well played!'}
+                            {phase === 'idle' && 'Place your stake to take off.'}
                         </Typography>
                         <Box sx={{ px: 4, pt: 2 }}>
                             <LinearProgress
@@ -182,7 +182,7 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
                     {history.length > 0 && (
                         <Stack direction="row" spacing={1} flexWrap="wrap" alignItems="center">
                             <Typography variant="caption" color="text.secondary">
-                                Derniers crashs :
+                                Recent crashes:
                             </Typography>
                             {history.map((h, i) => (
                                 <Chip
@@ -199,7 +199,7 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
                     {phase === 'idle' || crashed || phase === 'cashedOut' ? (
                         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                             <TextField
-                                label="Mise (crédits)"
+                                label="Stake (credits)"
                                 type="number"
                                 size="small"
                                 value={stake}
@@ -218,19 +218,19 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
                                 </Button>
                             ))}
                             <Button variant="contained" onClick={startRound}>
-                                Placer le pari
+                                Place bet
                             </Button>
                         </Stack>
                     ) : (
                         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                             <Typography variant="body2">
-                                Mise : {stakePlaced} crédits • Gain potentiel :{' '}
+                                Stake: {stakePlaced} credits • Potential win: {' '}
                                 <Typography component="span" variant="body2" sx={{ fontWeight: 700 }}>
-                                    {Math.floor(stakePlaced * mult).toLocaleString('fr-FR')} crédits
+                                    {Math.floor(stakePlaced * mult).toLocaleString('en-US')} credits
                                 </Typography>
                             </Typography>
                             <Button variant="contained" color="success" onClick={cashOut}>
-                                Encaisser ({mult.toFixed(2)}x)
+                                Cash out ({mult.toFixed(2)}x)
                             </Button>
                         </Stack>
                     )}
@@ -242,9 +242,7 @@ export default function CrashGame({ title, subtitle, tickMs, growth, crashScale,
                     )}
 
                     <Typography variant="caption" color="text.secondary">
-                        Jeu démo 100 % côté navigateur : le point de crash est aléatoire, les
-                        crédits de session sont stockés dans votre navigateur uniquement et ne
-                        sont pas votre solde de compte. Aucun argent réel.
+                        100% in-browser demo game: the crash point is random, session credits are stored in your browser only and are not your account balance. No real money.
                     </Typography>
                 </Stack>
             </CardContent>

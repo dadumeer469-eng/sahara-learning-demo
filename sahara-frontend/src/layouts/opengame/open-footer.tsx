@@ -71,7 +71,7 @@ function NavHorizontal() {
                             sx={{ borderRadius: '5px', px: 2, py: 1 }}
                         >
                             <Image src={footerHeadIcons[0]} />
-                            <Typography>Français</Typography>
+                            <Typography>English</Typography>
                         </Stack>
                         <Divider orientation="vertical" variant="middle" flexItem />
                         <Stack
@@ -82,13 +82,13 @@ function NavHorizontal() {
                             onClick={() => navigate('/contact-us/contacts')}
                         >
                             <Image src={footerHeadIcons[1]} />
-                            <Typography>Soutien</Typography>
+                            <Typography>Support</Typography>
                         </Stack>
                     </Stack>
 
                     <Stack direction="row" spacing={1} alignItems="center" sx={{ borderRadius: '5px', px: 2, py: 1 }}>
                         <Link href="#" color="#C5C7CB">
-                            Chances de gagner
+                            Chances of winning
                         </Link>
                         <PlayArrowIcon />
                     </Stack>

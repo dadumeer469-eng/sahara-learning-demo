@@ -70,7 +70,7 @@ export function useNavData() {
                             color: 'black'
                         }}
                     >
-                        Neuf
+                        New
                     </Label>
                 )
             },
@@ -91,7 +91,7 @@ export function useNavData() {
                             color: 'black'
                         }}
                     >
-                        Neuf
+                        New
                     </Label>
                 )
             },
@@ -116,7 +116,7 @@ export function useNavData() {
                             color: 'black'
                         }}
                     >
-                        Neuf
+                        New
                     </Label>
                 )
             },
@@ -192,7 +192,7 @@ export function useNavData() {
                             color: 'black'
                         }}
                     >
-                        Neuf
+                        New
                     </Label>
                 )
             }

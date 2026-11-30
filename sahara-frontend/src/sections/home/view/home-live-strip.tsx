@@ -90,7 +90,7 @@ export default function HomeLiveStrip() {
             <Stack direction={{ xs: 'column', sm: 'row' }} spacing={2} alignItems="center">
                 {live ? (
                     <>
-                        <Chip label="En direct" color="error" size="small" sx={{ fontWeight: 700 }} />
+                        <Chip label="Live now" color="error" size="small" sx={{ fontWeight: 700 }} />
                         <Box sx={{ flexGrow: 1, minWidth: 0 }}>
                             <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
                                 {live.home} vs {live.away}
@@ -106,21 +106,21 @@ export default function HomeLiveStrip() {
                             component={RouterLink}
                             to={paths.sports}
                         >
-                            Parier
+                            Bet
                         </Button>
                     </>
                 ) : (
                     <>
-                        <Chip label="Démo" color="info" size="small" variant="outlined" />
+                        <Chip label="Demo" color="info" size="small" variant="outlined" />
                         <Box sx={{ flexGrow: 1, minWidth: 0 }}>
                             <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                                Aucun match en direct pour le moment
+                                No live matches right now
                             </Typography>
                             <Typography variant="body2" color="text.secondary">
                                 {jackpot !== null
-                                    ? `Jackpot démo : ${jackpot.toLocaleString('fr-FR')} crédits virtuels. `
+                                    ? `Demo jackpot: ${jackpot.toLocaleString('en-US')} virtual credits. `
                                     : ''}
-                                Consultez les matchs à venir et les paris démo.
+                                Check the upcoming matches and demo bets.
                             </Typography>
                         </Box>
                         <Button
@@ -129,7 +129,7 @@ export default function HomeLiveStrip() {
                             component={RouterLink}
                             to={paths.sports}
                         >
-                            Voir les sports
+                            View sports
                         </Button>
                     </>
                 )}

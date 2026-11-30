@@ -174,7 +174,7 @@ export default function NotificationsPopover() {
                         }}
                         sx={{ color: '#192333', fontWeight: 900, fontSize: 16 }}
                     >
-                        Voir tout
+                        View all
                     </Button>
                 </Box>
             </Drawer>

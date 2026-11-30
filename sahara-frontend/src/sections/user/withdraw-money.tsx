@@ -194,9 +194,9 @@ export default function WithdrawMoney() {
     return (
         <Stack spacing={3}>
             <Alert severity="info">
-                Démo d&apos;apprentissage : les crédits sont virtuels et ne peuvent pas être
-                retirés. Aucun retrait réel n&apos;est possible — utilisez vos crédits pour
-                parier et jouer sur le site.
+                Learning demo: credits are virtual and cannot be
+                withdrawn. No real withdrawal is possible — use your credits to
+                bet and play on the site.
             </Alert>
             <Box
                 gap={3}

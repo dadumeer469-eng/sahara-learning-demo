@@ -37,11 +37,11 @@ export default function ChickenDemo() {
 
     const startRound = () => {
         if (stakeNumber <= 0) {
-            setMessage('La mise doit être un nombre positif de crédits.');
+            setMessage('The stake must be a positive number of credits.');
             return;
         }
         if (!spend(stakeNumber)) {
-            setMessage('Crédits de session insuffisants — réinitialisez votre solde démo.');
+            setMessage('Not enough session credits — reset your demo balance.');
             return;
         }
         setStakePlaced(stakeNumber);
@@ -56,7 +56,7 @@ export default function ChickenDemo() {
         }
         if (Math.random() < HAZARD_CHANCE) {
             setPhase('lost');
-            setMessage(`Perdu à l'étape ${step + 1} — mise de ${stakePlaced} crédits perdue.`);
+            setMessage(`Lost at step ${step + 1} — stake of ${stakePlaced} credits lost.`);
             return;
         }
         const next = step + 1;
@@ -66,7 +66,7 @@ export default function ChickenDemo() {
             earn(payout);
             setPhase('won');
             setMessage(
-                `Bravo ! Vous avez traversé les ${STEPS} étapes — gain de ${payout.toLocaleString('fr-FR')} crédits.`
+                `Well done! You crossed all ${STEPS} steps — you won ${payout.toLocaleString('en-US')} credits.`
             );
         }
     };
@@ -79,7 +79,7 @@ export default function ChickenDemo() {
         earn(payout);
         setPhase('won');
         setMessage(
-            `Encaissé après ${step} étape${step > 1 ? 's' : ''} à ${currentMult}x — gain de ${payout.toLocaleString('fr-FR')} crédits.`
+            `Cashed out after ${step} step${step > 1 ? 's' : ''} at ${currentMult}x — you won ${payout.toLocaleString('en-US')} credits.`
         );
     };
 
@@ -91,25 +91,23 @@ export default function ChickenDemo() {
                 <Stack spacing={2}>
                     <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                         <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                            Chicken — Démo
+                            Chicken — Demo
                         </Typography>
-                        <Chip label="Démo" color="info" size="small" variant="outlined" />
+                        <Chip label="Demo" color="info" size="small" variant="outlined" />
                         <Box sx={{ flexGrow: 1 }} />
                         <Typography variant="body2" color="text.secondary">
-                            Crédits de session :{' '}
+                            Session credits: {' '}
                             <Typography component="span" variant="body2" sx={{ fontWeight: 700 }}>
-                                {credits.toLocaleString('fr-FR')}
+                                {credits.toLocaleString('en-US')}
                             </Typography>
                         </Typography>
                         <Button size="small" onClick={reset}>
-                            Réinitialiser
+                            Reset
                         </Button>
                     </Stack>
 
                     <Typography variant="body2" color="text.secondary">
-                        Faites traverser le poulet, étape par étape. Chaque pas augmente le
-                        multiplicateur, mais chaque pas a ~22 % de risque. Encaissez quand vous
-                        voulez.
+                        Guide the chicken across, step by step. Each step raises the multiplier, but every step carries a ~22% risk. Cash out whenever you like.
                     </Typography>
 
                     <Stack direction="row" spacing={1} flexWrap="wrap">
@@ -147,30 +145,30 @@ export default function ChickenDemo() {
                     <Typography variant="body2">
                         {playing && (
                             <>
-                                Étape {step}/{STEPS} • Multiplicateur actuel :{' '}
+                                Step {step}/{STEPS} • Current multiplier: {' '}
                                 <Typography component="span" variant="body2" sx={{ fontWeight: 700 }}>
                                     {currentMult}x
                                 </Typography>{' '}
-                                • Gain si vous encaissez :{' '}
+                                • Win if you cash out: {' '}
                                 <Typography
                                     component="span"
                                     variant="body2"
                                     sx={{ fontWeight: 700, color: 'primary.main' }}
                                 >
-                                    {Math.floor(stakePlaced * currentMult).toLocaleString('fr-FR')}{' '}
-                                    crédits
+                                    {Math.floor(stakePlaced * currentMult).toLocaleString('en-US')}{' '}
+                                    credits
                                 </Typography>
                             </>
                         )}
-                        {phase === 'idle' && 'Placez votre mise pour commencer.'}
-                        {phase === 'lost' && 'Partie perdue — placez une nouvelle mise pour rejouer.'}
-                        {phase === 'won' && 'Partie gagnée — placez une nouvelle mise pour rejouer.'}
+                        {phase === 'idle' && 'Place your stake to start.'}
+                        {phase === 'lost' && 'Round lost — place a new stake to play again.'}
+                        {phase === 'won' && 'Round won — place a new stake to play again.'}
                     </Typography>
 
                     {phase === 'idle' || phase === 'lost' || phase === 'won' ? (
                         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                             <TextField
-                                label="Mise (crédits)"
+                                label="Stake (credits)"
                                 type="number"
                                 size="small"
                                 value={stake}
@@ -189,13 +187,13 @@ export default function ChickenDemo() {
                                 </Button>
                             ))}
                             <Button variant="contained" onClick={startRound}>
-                                Placer le pari
+                                Place bet
                             </Button>
                         </Stack>
                     ) : (
                         <Stack direction="row" spacing={1} flexWrap="wrap">
                             <Button variant="contained" onClick={nextStep}>
-                                Avancer
+                                Advance
                             </Button>
                             <Button
                                 variant="contained"
@@ -203,7 +201,7 @@ export default function ChickenDemo() {
                                 onClick={cashOut}
                                 disabled={step === 0}
                             >
-                                Encaisser ({currentMult}x)
+                                Cash out ({currentMult}x)
                             </Button>
                         </Stack>
                     )}
@@ -218,9 +216,7 @@ export default function ChickenDemo() {
                     )}
 
                     <Typography variant="caption" color="text.secondary">
-                        Jeu démo 100 % côté navigateur : chaque pas est aléatoire, les crédits de
-                        session sont stockés dans votre navigateur uniquement et ne sont pas votre
-                        solde de compte. Aucun argent réel.
+                        100% in-browser demo game: every step is random, session credits are stored in your browser only and are not your account balance. No real money.
                     </Typography>
                 </Stack>
             </CardContent>

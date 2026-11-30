@@ -67,14 +67,14 @@ export default function JwtRegisterView({ onLoginStatus, onHandleClose }: Props)
     // const _roles = ['EUR', 'USD', 'GBP', 'AUD', 'ARS', 'BRL', 'MAD'];
 
     const RegisterSchema = Yup.object().shape({
-        firstname: Yup.string().required('Prénom required'),
-        lastname: Yup.string().required('Nom required'),
+        firstname: Yup.string().required('First name is required'),
+        lastname: Yup.string().required('Last name is required'),
         country: Yup.string().required('Choose a Nation'),
-        username: Yup.string().required("Nom d'utilisateur a required"),
+        username: Yup.string().required('Username is required'),
         email: Yup.string().required('E-mail is required').email('Email must be a valid email address'),
-        password: Yup.string().required('Mot de passe is required'),
-        confirmNewPassword: Yup.string().oneOf([Yup.ref('password')], 'Mot de passe must match'),
-        phonenumber: Yup.string().required('Numéro de téléphone a required')
+        password: Yup.string().required('Password is required'),
+        confirmNewPassword: Yup.string().oneOf([Yup.ref('password')], 'Passwords must match'),
+        phonenumber: Yup.string().required('Phone number is required')
     });
 
     const defaultValues = {

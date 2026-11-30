@@ -51,7 +51,7 @@ export default function GameHistory() {
                 setLoading(false);
             })
             .catch(() => {
-                setError('Impossible de charger vos paris.');
+                setError('Unable to load your bets.');
                 setLoading(false);
             });
     }, []);
@@ -72,8 +72,8 @@ export default function GameHistory() {
     if (bets.length === 0) {
         return (
             <Alert severity="info">
-                Vous n&apos;avez pas encore placé de pari. Rendez-vous sur la page Sports pour
-                parier sur les matchs réels avec des crédits démo.
+                You haven&apos;t placed a bet yet. Go to the Sports page to
+                bet on real matches with demo credits.
             </Alert>
         );
     }
@@ -97,14 +97,14 @@ export default function GameHistory() {
                                 {bet.market}
                             </Typography>
                             <Typography variant="body2" color="text.secondary">
-                                Mise : {bet.stake} crédits
+                                Stake: {bet.stake} credits
                             </Typography>
                             <Typography variant="body2" color="text.secondary">
-                                Gain potentiel : {bet.potentialReturn} crédits
+                                Potential win: {bet.potentialReturn} credits
                             </Typography>
                             <Chip label={bet.status} size="small" color={betStatusColor(bet.status)} />
                             <Typography variant="caption" color="text.secondary" sx={{ ml: 'auto' }}>
-                                {new Date(bet.createdAt).toLocaleString('fr-FR', {
+                                {new Date(bet.createdAt).toLocaleString('en-US', {
                                     day: '2-digit',
                                     month: 'short',
                                     hour: '2-digit',

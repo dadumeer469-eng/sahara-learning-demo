@@ -42,7 +42,7 @@ const CardGame = () => (
             >
                 <Stack alignItems="center" justifyContent="center">
                     <Typography variant="h4" sx={{ textShadow: '0 0 10px black, 0 0 7px black' }}>
-                        TOUS LES SPORT
+                        ALL SPORTS
                     </Typography>
                     <Typography
                         variant="h3"
@@ -50,7 +50,7 @@ const CardGame = () => (
                         lineHeight={0.5}
                         sx={{ textShadow: '0 0 10px black, 0 0 7px black' }}
                     >
-                        DANS LE MONDE
+                        IN THE WORLD
                     </Typography>
                 </Stack>
                 <Button
@@ -66,7 +66,7 @@ const CardGame = () => (
                     }}
                     href="/sports"
                 >
-                    JOUE MAINTENANT
+                    PLAY NOW
                 </Button>
             </Stack>
         </Card>
@@ -86,7 +86,7 @@ const CardGame = () => (
             >
                 <Stack alignItems="center" justifyContent="center">
                     <Typography variant="h4" sx={{ textShadow: '0 0 10px black, 0 0 7px black' }}>
-                        NOVEAUX PARIS
+                        NEW RACING
                     </Typography>
                     <Typography
                         variant="h3"
@@ -94,7 +94,7 @@ const CardGame = () => (
                         lineHeight={0.5}
                         sx={{ textShadow: '0 0 10px black, 0 0 7px black' }}
                     >
-                        DE COURSE
+                        BETS
                     </Typography>
                 </Stack>
                 <Button
@@ -110,7 +110,7 @@ const CardGame = () => (
                     }}
                     href="/racing"
                 >
-                    JOUE MAINTENANT
+                    PLAY NOW
                 </Button>
             </Stack>
         </Card>
@@ -130,7 +130,7 @@ const CardGame = () => (
             >
                 <Stack alignItems="center" justifyContent="center">
                     <Typography variant="h4" sx={{ textShadow: '0 0 10px black, 0 0 7px black' }}>
-                        LES MEILLEURS
+                        THE BEST
                     </Typography>
                     <Typography
                         variant="h3"
@@ -138,7 +138,7 @@ const CardGame = () => (
                         lineHeight={0.5}
                         sx={{ textShadow: '0 0 10px black, 0 0 7px black' }}
                     >
-                        JEUX DU MONDE
+                        GAMES IN THE WORLD
                     </Typography>
                 </Stack>
                 <Button
@@ -154,7 +154,7 @@ const CardGame = () => (
                     }}
                     href="/sports"
                 >
-                    JOUE MAINTENANT
+                    PLAY NOW
                 </Button>
             </Stack>
         </Card>

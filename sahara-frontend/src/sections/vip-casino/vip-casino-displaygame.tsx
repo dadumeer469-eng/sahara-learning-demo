@@ -188,7 +188,7 @@ const CasinoGameList = () => {
 
             {mdUp ? (
                 <Card sx={{ bgcolor: 'transparent' }}>
-                    <Typography variant="h3">JEUX DE CASINO</Typography>
+                    <Typography variant="h3">CASINO GAMES</Typography>
                     <Box sx={{ border: '5px solid #D9B80B', width: 155 }} />
                     <Stack
                         spacing={1.5}

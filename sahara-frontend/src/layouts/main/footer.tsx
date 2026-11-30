@@ -123,7 +123,7 @@ const Footer = () => {
                         sx={{ bgcolor: '#0C1221', borderRadius: '5px', px: 2, py: 1 }}
                     >
                         <Image src={footerHeadIcons[3]} />
-                        <Typography>Français</Typography>
+                        <Typography>English</Typography>
                     </Stack>
                     <Stack
                         direction="row"
@@ -135,7 +135,7 @@ const Footer = () => {
                         sx={{ bgcolor: '#0C1221', borderRadius: '5px', px: 2, py: 1, cursor: 'pointer' }}
                     >
                         <Image src={footerHeadIcons[4]} />
-                        <Typography>Soutien</Typography>
+                        <Typography>Support</Typography>
                     </Stack>
                 </Stack>
             )}

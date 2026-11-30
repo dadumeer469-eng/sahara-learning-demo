@@ -179,18 +179,18 @@ const HomeLive = () => {
                         }}
                     >
                         <Typography color="#D9B80B" variant="h3" fontWeight={900}>
-                            TOURNOI
+                            TOURNAMENT
                         </Typography>
                         <Stack alignItems="flex-start">
                             <Typography fontSize={13} fontWeight={500}>
-                                Suivez les
+                                Follow the
                                 <Box component="span" color="#D9B80B">
                                     {' '}
-                                    retransmissions
+                                    broadcasts
                                 </Box>
                             </Typography>
                             <Typography fontSize={13} fontWeight={500}>
-                                en direct directement ici
+                                live right here
                             </Typography>
                         </Stack>
 
@@ -209,7 +209,7 @@ const HomeLive = () => {
                                 }}
                                 href="/tournaments"
                             >
-                                Demande
+                                Join
                             </Button>
                             {/* <Button
                                 sx={{
@@ -218,7 +218,7 @@ const HomeLive = () => {
                                     fontWeight: 700
                                 }}
                             >
-                                Se connecter
+                                Log in
                             </Button> */}
                         </Stack>
                     </Box>
@@ -233,7 +233,7 @@ const HomeLive = () => {
                 p: (theme) => theme.spacing(0, 1, 15, 1)
             }}
         >
-            <Typography variant="h3">CASINO EN DIRECT</Typography>
+            <Typography variant="h3">LIVE CASINO</Typography>
             <Box sx={{ border: '5px solid #D9B80B', width: 155 }} />
             <Stack spacing={1.5} mt={3} direction="row">
                 {imagList.map((item: any, key: any) => (

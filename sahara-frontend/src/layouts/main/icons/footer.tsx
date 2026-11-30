@@ -49,10 +49,10 @@ export const footerMobileInfo = [
 
 export const FooterLinks = [
     [
-        { link: '#', title: 'INFORMATIONS GÉNÉRALES' },
-        { link: '/contact-us/about-us', title: 'À propos de nous' },
+        { link: '#', title: 'GENERAL INFORMATION' },
+        { link: '/contact-us/about-us', title: 'About us' },
         { link: '/contact-us/faq', title: 'FAQ' },
-        { link: '/contact-us/contacts', title: 'Contactez-nous' },
+        { link: '/contact-us/contacts', title: 'Contact us' },
         { link: '/contact-us/affiliations', title: 'Affiliations' }
     ],
     [
@@ -64,7 +64,7 @@ export const FooterLinks = [
         { link: 'https://www.babnet.net/sport.php', target: '_blank', title: 'World Match' }
     ],
     [
-        { link: '#', title: 'CASINO EN  DIRECT' },
+        { link: '#', title: 'LIVE CASINO' },
         { link: paths.live_casino, title: 'Evolution ' },
         { link: paths.live_casino, title: 'Portomaso' },
         { link: paths.live_casino, title: 'Ezugi' },
@@ -72,7 +72,7 @@ export const FooterLinks = [
         { link: paths.live_casino, title: 'TvBet' }
     ],
     [
-        { link: '#', title: 'VIRTUEL' },
+        { link: '#', title: 'VIRTUAL' },
         { link: paths.virtual, title: '1X2 Games' },
         { link: paths.virtual, title: 'Golden Race' },
         { link: paths.virtual, title: 'Leap gaming' },
@@ -80,7 +80,7 @@ export const FooterLinks = [
         { link: paths.virtual, title: 'Kiron' }
     ],
     [
-        { link: '/contact-us/contacts', title: 'PAIEMENTS' },
+        { link: '/contact-us/contacts', title: 'PAYMENTS' },
         { link: '#', title: 'Mastercard' },
         { link: '#', title: 'Visa' },
         { link: '#', title: 'Skrill' },
@@ -88,11 +88,11 @@ export const FooterLinks = [
         { link: '#', title: 'Usdt' }
     ],
     [
-        { link: '/contact-us/responsive-gameing', title: 'SÉCURITÉ ET CONFIDENTIALITÉ' },
-        { link: '/contact-us/privacy-policy', title: 'Politique de Confidentialité' },
-        { link: '/contact-us/terms', title: 'Termes et conditions' },
-        { link: '/contact-us/responsive-gameing', title: 'Jeu responsable' },
-        { link: '#', title: "Lutte contre le blanchiment d'argent" },
+        { link: '/contact-us/responsive-gameing', title: 'SECURITY AND PRIVACY' },
+        { link: '/contact-us/privacy-policy', title: 'Privacy Policy' },
+        { link: '/contact-us/terms', title: 'Terms and conditions' },
+        { link: '/contact-us/responsive-gameing', title: 'Responsible gaming' },
+        { link: '#', title: 'Anti-money laundering' },
         { link: '#', title: 'Cookies' }
     ]
 ];

@@ -8,8 +8,8 @@ import CrashGame from './crash-game';
 export default function AviatorDemo() {
     return (
         <CrashGame
-            title="Aviator — Démo"
-            subtitle="L'avion décolle et le multiplicateur grimpe. Encaissez avant le crash pour gagner mise × multiplicateur."
+            title="Aviator — Demo"
+            subtitle="The plane takes off and the multiplier climbs. Cash out before the crash to win stake × multiplier."
             tickMs={100}
             growth={1.015}
             crashScale={1.2}

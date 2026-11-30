@@ -39,7 +39,7 @@ const Balance = () => {
                     color="textSecondary"
                     sx={{ pl: 0.5, fontSize: { xs: '10px', md: '12px' } }}
                 >
-                    crédits
+                    credits
                 </Typography>
             </Stack>
             {/* <Tooltip title="Deposit">

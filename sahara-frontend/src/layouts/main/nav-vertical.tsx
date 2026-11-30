@@ -188,7 +188,7 @@ export default function NavVertical({ openNav, onCloseNav }: Props) {
                     flexGrow={1}
                 >
                     <Image src={`${ASSETS_API}/footer/icons/flag.svg`} />
-                    <Typography>Français</Typography>
+                    <Typography>English</Typography>
                 </Stack>
                 <Divider orientation="vertical" flexItem sx={{ background: '#354158' }} />
 
@@ -202,7 +202,7 @@ export default function NavVertical({ openNav, onCloseNav }: Props) {
                     onClick={() => navigate('/contact-us/contacts')}
                 >
                     <Image src={`${ASSETS_API}/footer/icons/solution.svg`} />
-                    <Typography>Soutien</Typography>
+                    <Typography>Support</Typography>
                 </Stack>
             </Stack>
             <Box sx={{ flexGrow: 1 }} />

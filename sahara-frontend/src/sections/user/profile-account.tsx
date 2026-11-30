@@ -142,7 +142,7 @@ export default function ProfileAccount() {
                                 </Stack>
                                 <Stack spacing={1} direction="row" alignItems="center">
                                     <Typography>{user?.balance || 0.0}</Typography>
-                                    <Typography color="textSecondary">crédits</Typography>
+                                    <Typography color="textSecondary">credits</Typography>
                                 </Stack>
                             </Stack>
                             <Button

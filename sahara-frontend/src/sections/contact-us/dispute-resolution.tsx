@@ -44,7 +44,7 @@ const Contacts = () => (
                     the parties has attempted to intimidate, threaten or exert undue external pressure on the ADR
                     process. A reply informing the parties that the ADR’s refusal to deal with the dispute will be
                     provided within three weeks of submission of request; c. Once the Designated ADR tackles the
-                    dispute, the ADR’s outcome is considered to be a binding decision vis-à-vis both the player and
+                    dispute, the ADR’s outcome is considered to be a binding decision with respect to both the player and
                     GAMBLIX NV. This therefore means that players may only seek further legal and judicial recourse in
                     regards to matters allowed by applicable law. Such circumstances usually include, for instance,
                     situations where the ADR has acted in a serious manner contrary to the rules of impartiality and

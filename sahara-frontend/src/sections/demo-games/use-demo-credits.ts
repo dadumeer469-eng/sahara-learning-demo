@@ -1,7 +1,7 @@
 // Session demo credits for the built-in demo games (Aviator, Chicken,
 // Racing, Turbo). These live ONLY in the browser's localStorage — they are
 // NOT the account balance from the backend and never touch real money.
-// Clearly labelled "crédits de session" in every game UI.
+// Clearly labelled "session credits" in every game UI.
 import { useCallback, useEffect, useState } from 'react';
 
 // ----------------------------------------------------------------------

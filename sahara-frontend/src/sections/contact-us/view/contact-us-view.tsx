@@ -283,7 +283,7 @@ const ContactUsView = () => {
                                 sx={{ color: 'white' }}
                                 onClick={() => navigate('/contact-us/responsive-gameing')}
                             >
-                                Responsable Gaming
+                                Responsible Gaming
                             </Link>
                         </Stack>
                         <Stack direction="row" spacing={1}>

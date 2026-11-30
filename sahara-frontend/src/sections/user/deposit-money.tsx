@@ -239,7 +239,7 @@ export default function DepositMoney() {
     const handleTopup = async () => {
         const value = Math.floor(Number(amount));
         if (!value || value < 1 || value > 100000) {
-            setError('Le montant doit être entre 1 et 100 000 crédits.');
+            setError('The amount must be between 1 and 100,000 credits.');
             return;
         }
         setLoading(true);
@@ -249,13 +249,13 @@ export default function DepositMoney() {
             const res = await axios.post(endpoints.wallet.topup, { amount: value });
             const balance = res.data?.balance;
             setMessage(
-                `Recharge démo réussie : +${value.toLocaleString('fr-FR')} crédits. Nouveau solde : ${typeof balance === 'number' ? balance.toLocaleString('fr-FR') : user?.balance?.toLocaleString('fr-FR')} crédits.`
+                `Demo top-up successful: +${value.toLocaleString('en-US')} credits. New balance: ${typeof balance === 'number' ? balance.toLocaleString('en-US') : user?.balance?.toLocaleString('en-US')} credits.`
             );
         } catch (err) {
             const msg =
                 err && typeof err === 'object' && 'error' in (err as Record<string, unknown>)
                     ? String((err as Record<string, unknown>).error)
-                    : 'La recharge a échoué. Réessayez.';
+                    : 'The top-up failed. Please try again.';
             setError(msg);
         } finally {
             setLoading(false);
@@ -267,16 +267,16 @@ export default function DepositMoney() {
             <Card sx={{ p: 3 }}>
                 <Stack spacing={2}>
                     <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                        Recharger des crédits démo
+                        Top up demo credits
                     </Typography>
                     <Alert severity="info">
-                        Démo d&apos;apprentissage : aucun paiement réel. Rechargez gratuitement
-                        des crédits virtuels pour parier et jouer. Solde actuel :{' '}
-                        {user?.balance?.toLocaleString('fr-FR') ?? '—'} crédits.
+                        Learning demo: no real payments. Top up virtual
+                        credits for free to bet and play. Current balance:{' '}
+                        {user?.balance?.toLocaleString('en-US') ?? '—'} credits.
                     </Alert>
                     <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                         <TextField
-                            label="Montant (crédits)"
+                            label="Amount (credits)"
                             type="number"
                             size="small"
                             value={amount}
@@ -291,11 +291,11 @@ export default function DepositMoney() {
                                 variant={Number(amount) === q ? 'contained' : 'outlined'}
                                 onClick={() => setAmount(String(q))}
                             >
-                                {q.toLocaleString('fr-FR')}
+                                {q.toLocaleString('en-US')}
                             </Button>
                         ))}
                         <Button variant="contained" disabled={loading} onClick={handleTopup}>
-                            {loading ? <CircularProgress size={20} color="inherit" /> : 'Recharger'}
+                            {loading ? <CircularProgress size={20} color="inherit" /> : 'Top up'}
                         </Button>
                     </Stack>
                     {message && <Alert severity="success">{message}</Alert>}
@@ -304,7 +304,7 @@ export default function DepositMoney() {
             </Card>
 
             <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
-                Méthodes de paiement (non disponibles en démo)
+                Payment methods (not available in demo)
             </Typography>
             <Box
                 gap={3}

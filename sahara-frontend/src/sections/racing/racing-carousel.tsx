@@ -62,7 +62,7 @@ function CarouselItem({ item }: { item: string }) {
                         className="bannerBigText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        LES
+                        THE
                     </Typography>
                     <Typography
                         variant="h1"
@@ -70,7 +70,7 @@ function CarouselItem({ item }: { item: string }) {
                         className="bannerBigText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        COURSE
+                        RACING
                     </Typography>
                 </Stack>
 
@@ -83,7 +83,7 @@ function CarouselItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        Jeux de course, instantanés,
+                        Racing games, instant,
                     </Typography>
 
                     <Typography
@@ -94,7 +94,7 @@ function CarouselItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        rapides et amusants
+                        fast and fun
                     </Typography>
                 </Stack>
             </Box>
@@ -130,22 +130,22 @@ function CarouselMobileItem({ item }: { item: string }) {
                         color="#D9B80B"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        LES
+                        THE
                     </Typography>
                     <Typography
                         variant="h3"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        COURSE
+                        RACING
                     </Typography>
                 </Stack>
 
                 <Stack mt="-10px">
                     <Typography fontSize="13px" color="#FFFFFF" fontWeight={500} lineHeight="15.23px">
-                        Jeux de course, instantanés,
+                        Racing games, instant,
                     </Typography>
                     <Typography fontSize="13px" color="#FFFFFF" fontWeight={500} lineHeight="15.23px">
-                        rapides et amusants
+                        fast and fun
                     </Typography>
                 </Stack>
 
@@ -163,7 +163,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                             fontWeight: 700
                         }}
                     >
-                        S’inscrire
+                        Sign up
                     </Button>
                     <Button
                         variant="contained"
@@ -179,7 +179,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                             fontWeight: 700
                         }}
                     >
-                        Se connecter
+                        Log in
                     </Button>
                 </Stack>
             </Box>

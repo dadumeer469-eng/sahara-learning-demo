@@ -117,14 +117,14 @@ function CarouselItem({ item }: { item: string }) {
                         className="bannerSmallText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Découvrez le bonus de bienvenue sur
+                        Discover the welcome bonus on
                     </Typography>
                     <Typography
                         variant="h3"
                         className="bannerSmallText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Betgold216 avec votre shop de confiance
+                        Betgold216 with your trusted shop
                     </Typography>
                 </Stack>
                 {!user && (
@@ -137,7 +137,7 @@ function CarouselItem({ item }: { item: string }) {
                                 setLogin('login');
                             }}
                         >
-                            Se connecter
+                            Log in
                         </Button>
                         <Button
                             variant="contained"
@@ -154,7 +154,7 @@ function CarouselItem({ item }: { item: string }) {
                             }}
                             endIcon={<ArrowRightIcon />}
                         >
-                            {`S'inscrire`}
+                            {`Sign up`}
                         </Button>
                     </Stack>
                 )}
@@ -217,7 +217,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                         lineHeight="15.23px"
                     // sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Découvrez le bonus de bienvenue sur
+                        Discover the welcome bonus on
                     </Typography>
                     <Typography
                         fontSize="13px"
@@ -226,7 +226,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                         lineHeight="15.23px"
                     // sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.7), 0 0 5px rgba(0, 0, 0, 0.7)' }}
                     >
-                        Betgold216 avec votre shop de confiance
+                        Betgold216 with your trusted shop
                     </Typography>
                 </Stack>
 
@@ -247,7 +247,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                             setLogin('register');
                         }}
                     >
-                        S’inscrire
+                        Sign up
                     </Button>
                     <Button
                         variant="contained"
@@ -264,7 +264,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                         }}
                         endIcon={<ArrowRightIcon />}
                     >
-                        Se connecter
+                        Log in
                     </Button>
                 </Stack>
             </Box>

@@ -7,8 +7,8 @@ import CrashGame from './crash-game';
 export default function TurboDemo() {
     return (
         <CrashGame
-            title="Turbo Crash — Démo"
-            subtitle="Version rapide du jeu crash : le multiplicateur grimpe vite et le crash arrive plus tôt. Encaissez vite !"
+            title="Turbo Crash — Demo"
+            subtitle="A fast version of the crash game: the multiplier climbs quickly and the crash comes sooner. Cash out fast!"
             tickMs={50}
             growth={1.035}
             crashScale={0.8}

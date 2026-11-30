@@ -100,7 +100,7 @@ function formatInnings(inn: Innings): string {
 
 function formatStartTime(iso: string): string {
     try {
-        return new Date(iso).toLocaleString('fr-FR', {
+        return new Date(iso).toLocaleString('en-US', {
             day: '2-digit',
             month: 'short',
             hour: '2-digit',
@@ -113,7 +113,7 @@ function formatStartTime(iso: string): string {
 
 function formatDateTime(iso: string): string {
     try {
-        return new Date(iso).toLocaleString('fr-FR', {
+        return new Date(iso).toLocaleString('en-US', {
             day: '2-digit',
             month: 'short',
             hour: '2-digit',
@@ -146,7 +146,7 @@ function errorMessage(error: unknown): string {
     if (error instanceof Error) {
         return error.message;
     }
-    return 'Une erreur est survenue.';
+    return 'An error occurred.';
 }
 
 function betStatusColor(status: string): 'primary' | 'success' | 'default' {
@@ -302,7 +302,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
             return;
         }
         if (stakeNumber <= 0) {
-            setPlaceError('La mise doit être un nombre positif de crédits.');
+            setPlaceError('The stake must be a positive number of credits.');
             return;
         }
         setPlacing(true);
@@ -319,7 +319,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
             const bet = data.bet as Bet | undefined;
             const balance = typeof data.balance === 'number' ? data.balance : user?.balance;
             setPlaceSuccess(
-                `Pari placé : ${selected.selection} @ ${selected.odds} — mise ${stakeNumber} crédits, gain potentiel ${bet?.potentialReturn ?? potentialReturn} crédits. Nouveau solde : ${balance} crédits démo.`
+                `Bet placed: ${selected.selection} @ ${selected.odds} — stake ${stakeNumber} credits, potential win ${bet?.potentialReturn ?? potentialReturn} credits. New balance: ${balance} demo credits.`
             );
             setSelected(null);
             loadMyBets();
@@ -336,8 +336,8 @@ export default function LiveMatches({ liveOnly = false }: Props) {
             return (
                 <Typography variant="body2" color="text.secondary">
                     {match.status === 'upcoming'
-                        ? `Début : ${formatStartTime(match.startTime)}`
-                        : 'Score bientôt disponible'}
+                        ? `Starts: ${formatStartTime(match.startTime)}`
+                        : 'Score coming soon'}
                 </Typography>
             );
         }
@@ -393,14 +393,14 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                             {isLive && (
                                 <Chip
-                                    label="En direct"
+                                    label="Live now"
                                     color="error"
                                     size="small"
                                     sx={{ fontWeight: 700 }}
                                 />
                             )}
                             {!isLive && match.status === 'upcoming' && (
-                                <Chip label="À venir" color="info" size="small" variant="outlined" />
+                                <Chip label="Upcoming" color="info" size="small" variant="outlined" />
                             )}
                             <Typography variant="caption" color="text.secondary" sx={{ fontWeight: 600 }}>
                                 {match.league}
@@ -431,7 +431,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                                 {market && market.selections?.length > 0 ? (
                                     <Stack spacing={1}>
                                         <Typography variant="caption" color="text.secondary">
-                                            Vainqueur du match
+                                            Match winner
                                         </Typography>
                                         <Stack direction="row" spacing={1} flexWrap="wrap">
                                             {market.selections.map((sel) => {
@@ -476,7 +476,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                                     </Stack>
                                 ) : (
                                     <Typography variant="caption" color="text.secondary">
-                                        Paris fermés pour ce match.
+                                        Betting closed for this match.
                                     </Typography>
                                 )}
                             </Box>
@@ -503,7 +503,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                                 {!authenticated ? (
                                     <Stack spacing={1}>
                                         <Alert severity="info" sx={{ py: 0 }}>
-                                            Connectez-vous pour parier sur {selected.selection} @{' '}
+                                            Log in to bet on {selected.selection} @{' '}
                                             {selected.odds.toFixed(2)}.
                                         </Alert>
                                         <Box>
@@ -518,18 +518,18 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                                                     }
                                                 }}
                                             >
-                                                Se connecter
+                                                Log in
                                             </Button>
                                         </Box>
                                     </Stack>
                                 ) : (
                                     <Stack spacing={1.5}>
                                         <Typography variant="subtitle2">
-                                            Parier : {selected.selection} @ {selected.odds.toFixed(2)}
+                                            Bet: {selected.selection} @ {selected.odds.toFixed(2)}
                                         </Typography>
                                         <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
                                             <TextField
-                                                label="Mise"
+                                                label="Stake"
                                                 type="number"
                                                 size="small"
                                                 value={stake}
@@ -548,19 +548,18 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                                                 </Button>
                                             ))}
                                             <Typography variant="body2" color="text.secondary">
-                                                Gain potentiel :{' '}
+                                                Potential win: {' '}
                                                 <Typography
                                                     component="span"
                                                     variant="body2"
                                                     sx={{ fontWeight: 700, color: 'primary.main' }}
                                                 >
-                                                    {potentialReturn.toLocaleString('fr-FR')} crédits
+                                                    {potentialReturn.toLocaleString('en-US')} credits
                                                 </Typography>
                                             </Typography>
                                         </Stack>
                                         <Typography variant="caption" color="text.secondary">
-                                            Solde : {user?.balance?.toLocaleString('fr-FR') ?? '—'} crédits
-                                            démo • Crédits virtuels uniquement, aucun argent réel.
+                                            Balance: {user?.balance?.toLocaleString('en-US') ?? '—'} demo credits • Virtual credits only, no real money.
                                         </Typography>
                                         <Box>
                                             <Button
@@ -571,7 +570,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                                                 {placing ? (
                                                     <CircularProgress size={20} color="inherit" />
                                                 ) : (
-                                                    'Placer le pari'
+                                                    'Place bet'
                                                 )}
                                             </Button>
                                         </Box>
@@ -590,11 +589,11 @@ export default function LiveMatches({ liveOnly = false }: Props) {
             <Stack spacing={3}>
                 <Stack direction="row" spacing={2} alignItems="center" flexWrap="wrap">
                     <Typography variant="h5" sx={{ fontWeight: 700 }}>
-                        {liveOnly ? 'Matchs en direct' : 'Sports'}
+                        {liveOnly ? 'Live matches' : 'Sports'}
                     </Typography>
                     {liveMatches.length > 0 && (
                         <Chip
-                            label={`${liveMatches.length} en direct`}
+                            label={`${liveMatches.length} live`}
                             color="error"
                             size="small"
                             sx={{ fontWeight: 700 }}
@@ -603,12 +602,12 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                     <Box sx={{ flexGrow: 1 }} />
                     {lastUpdated && (
                         <Typography variant="caption" color="text.secondary">
-                            Mis à jour à{' '}
-                            {lastUpdated.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                            Updated at{' '}
+                            {lastUpdated.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
                         </Typography>
                     )}
                     <Button size="small" variant="outlined" onClick={() => loadMatches(true)}>
-                        Actualiser
+                        Refresh
                     </Button>
                 </Stack>
 
@@ -635,12 +634,11 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                         severity="error"
                         action={
                             <Button color="inherit" size="small" onClick={() => loadMatches(true)}>
-                                Réessayer
+                                Retry
                             </Button>
                         }
                     >
-                        Impossible de joindre le serveur des matchs. Vérifiez votre connexion puis
-                        réessayez. ({loadError})
+                        Could not reach the match server. Check your connection and try again. ({loadError})
                     </Alert>
                 )}
 
@@ -648,12 +646,11 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                     <>
                         <Stack spacing={2}>
                             <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                                Matchs en direct
+                                Live matches
                             </Typography>
                             {liveMatches.length === 0 ? (
                                 <Alert severity="info">
-                                    Aucun match en direct pour le moment. Revenez plus tard ou
-                                    consultez les matchs à venir ci-dessous.
+                                    No live matches right now. Check back later or see the upcoming matches below.
                                 </Alert>
                             ) : (
                                 liveMatches.map(renderMatchCard)
@@ -663,11 +660,11 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                         {!liveOnly && (
                             <Stack spacing={2}>
                                 <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                                    Matchs à venir
+                                    Upcoming matches
                                 </Typography>
                                 {upcomingMatches.length === 0 ? (
                                     <Typography variant="body2" color="text.secondary">
-                                        Aucun match à venir pour le moment.
+                                        No upcoming matches right now.
                                     </Typography>
                                 ) : (
                                     upcomingMatches.map(renderMatchCard)
@@ -682,11 +679,11 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                         <Divider />
                         <Stack spacing={2}>
                             <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                                Mes paris
+                                My bets
                             </Typography>
                             {myBets.length === 0 ? (
                                 <Typography variant="body2" color="text.secondary">
-                                    Vous n&apos;avez pas encore placé de pari.
+                                    You have not placed a bet yet.
                                 </Typography>
                             ) : (
                                 myBets.map((bet) => (
@@ -709,10 +706,10 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                                                     {bet.selection} @ {Number(bet.odds).toFixed(2)}
                                                 </Typography>
                                                 <Typography variant="body2" color="text.secondary">
-                                                    Mise : {bet.stake} crédits
+                                                    Stake: {bet.stake} credits
                                                 </Typography>
                                                 <Typography variant="body2" color="text.secondary">
-                                                    Gain potentiel : {bet.potentialReturn} crédits
+                                                    Potential win: {bet.potentialReturn} credits
                                                 </Typography>
                                                 <Chip
                                                     label={bet.status}
@@ -736,8 +733,7 @@ export default function LiveMatches({ liveOnly = false }: Props) {
                 <ExchangePanel matches={exchangeMatches} />
 
                 <Typography variant="caption" color="text.secondary" align="center">
-                    Démo d&apos;apprentissage — matchs réels (Cricbuzz), crédits virtuels
-                    uniquement. Aucun argent réel, aucun paiement.
+                    Learning demo — real matches (Cricbuzz), virtual credits only. No real money, no payments.
                 </Typography>
             </Stack>
         </Container>

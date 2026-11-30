@@ -19,13 +19,13 @@ const LiveCasinoCarousel = () => (
             <Box>
                 <Typography
                     sx={{ color: 'black', border: '10px solid #034b91', borderRadius: 7, p: 4 }}
-                >{`Page d'accueil: Bienvenue dans le monde captivant du 10eLotto ! Explorez la tradition italienne des jeux de hasard avec nous et vivez la magie de cette expérience unique. Le 10eLotto n'est pas seulement un jeu, c'est un rituel fascinant qui a captivé l'imagination des Italiens depuis des années. Découvrez la tradition et la chance qui entourent ce jeu extraordinaire.
-                        Qui Nous Sommes :Nous sommes passionnés par le 10eLotto et nous voulons partager avec vous l'enthousiasme pour ce jeu qui a des racines profondes dans la culture italienne. Notre mission est d'offrir une expérience de jeu immersive, célébrant la tradition et la possibilité de remporter de grands prix.
-                        La Tradition du 10eLotto: Le 10eLotto est plus qu'un simple jeu : c'est une partie intégrante de la tradition populaire italienne. Avec des tirages quotidiens et la possibilité de gagner même sans deviner tous les numéros, ce jeu incarne l'espoir et la chance que les Italiens cherchent dans leur vie quotidienne. Depuis des générations, le 10eLotto a été un moyen de rêver en grand et d'oser un peu plus.
-                        Pourquoi Jouer Avec Nous :
-                        Choisissez notre plateforme pour une expérience de jeu inégalée. Nous offrons un environnement sûr et fiable pour vivre l'excitation du 10eLotto. Avec des graphismes captivants, des tirages en temps réel et des prix alléchants, nous sommes là pour rendre votre voyage dans le monde du 10eLotto inoubliable.
-                        Rêvez en Grand avec le 10eLotto :
-                        Le 10eLotto est plus qu'un jeu de hasard, c'est une chance de réaliser vos rêves. Rejoignez-nous et plongez dans la tradition populaire italienne, où la chance sourit à ceux qui osent jouer. Avec le 10eLotto, chaque tirage est une opportunité de transformer votre destin. Jouez avec nous et commencez votre voyage vers la fortune dès aujourd'hui !`}</Typography>
+                >{`Home page: Welcome to the captivating world of 10eLotto! Explore the Italian tradition of games of chance with us and experience the magic of this unique experience. 10eLotto is not just a game, it's a fascinating ritual that has captured the imagination of Italians for years. Discover the tradition and luck surrounding this extraordinary game.
+                        Who We Are: We are passionate about 10eLotto and want to share with you our enthusiasm for this game, which has deep roots in Italian culture. Our mission is to offer an immersive gaming experience, celebrating tradition and the chance to win big prizes.
+                        The 10eLotto Tradition: 10eLotto is more than just a game: it is an integral part of popular Italian tradition. With daily draws and the chance to win even without guessing all the numbers, this game embodies the hope and luck that Italians seek in their daily lives. For generations, 10eLotto has been a way to dream big and dare a little more.
+                        Why Play With Us:
+                        Choose our platform for an unmatched gaming experience. We offer a safe and reliable environment to enjoy the excitement of 10eLotto. With captivating graphics, real-time draws and enticing prizes, we are here to make your journey through the world of 10eLotto unforgettable.
+                        Dream Big with 10eLotto:
+                        10eLotto is more than a game of chance, it's a chance to make your dreams come true. Join us and dive into popular Italian tradition, where luck smiles on those who dare to play. With 10eLotto, every draw is an opportunity to change your destiny. Play with us and start your journey to fortune today!`}</Typography>
             </Box>
         </Box>
     </>

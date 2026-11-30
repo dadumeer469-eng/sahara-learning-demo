@@ -82,14 +82,14 @@ function CarouselItem({ item }: { item: string }) {
                         className="bannerBigText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        JEUX DE
+                        CASINO
                     </Typography>
                     <Typography
                         variant="h1"
                         className="bannerBigText"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgb(161 161 161 / 75%)' }}
                     >
-                        CASINO
+                        GAMES
                     </Typography>
                 </Stack>
 
@@ -102,7 +102,7 @@ function CarouselItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        {`Obtenez jusqu'à 100% de bonus `}
+                        {`Get up to 100% welcome bonus `}
                     </Typography>
                     <Typography
                         variant="h3"
@@ -112,7 +112,7 @@ function CarouselItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        de bienvenue sur les sports et le casino
+                        on sports and casino
                     </Typography>
                 </Stack>
             </Box>
@@ -149,22 +149,22 @@ function CarouselMobileItem({ item }: { item: string }) {
                         color="#D9B80B"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        JEUX DE
+                        CASINO
                     </Typography>
                     <Typography
                         variant="h3"
                         sx={{ textShadow: '0 0 3px rgba(0, 0, 0, 0.75), 0 0 10px rgba(0, 0, 0, 0.75)' }}
                     >
-                        CASINO
+                        GAMES
                     </Typography>
                 </Stack>
 
                 <Stack>
                     <Typography fontSize="13px" color="#FFFFFF" fontWeight={500} lineHeight="15.23px">
-                        {`Obtenez jusqu'à 100% de bonus de`}
+                        {`Get up to 100% welcome bonus`}
                     </Typography>
                     <Typography fontSize="13px" color="#FFFFFF" fontWeight={500} lineHeight="15.23px">
-                        bienvenue sur les sports et le casino
+                        on sports and casino
                     </Typography>
                 </Stack>
 
@@ -180,7 +180,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        S’inscrire
+                        Sign up
                     </Button>
                     <Button
                         variant="contained"
@@ -193,7 +193,7 @@ function CarouselMobileItem({ item }: { item: string }) {
                             whiteSpace: 'nowrap'
                         }}
                     >
-                        Se connecter
+                        Log in
                     </Button>
                 </Stack>
             </Box>

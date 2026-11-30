@@ -62,7 +62,7 @@ const CasinoCategories = () => {
                             />
                             <Stack>
                                 <Typography fontSize={24} fontWeight={500}>
-                                    {fcustomCurrency(jackpot)} crédits
+                                    {fcustomCurrency(jackpot)} credits
                                 </Typography>
                                 <Typography
                                     fontSize={16}
@@ -70,7 +70,7 @@ const CasinoCategories = () => {
                                     color="#748194"
                                     sx={{ whiteSpace: 'nowrap' }}
                                 >
-                                    Cagnotte démo totale
+                                    Total demo jackpot
                                 </Typography>
                             </Stack>
                         </Stack>
@@ -98,7 +98,7 @@ const CasinoCategories = () => {
                             />
                             <Stack>
                                 <Typography fontSize={24} fontWeight={500}>
-                                    {fcustomCurrency(jackpot)} crédits
+                                    {fcustomCurrency(jackpot)} credits
                                 </Typography>
                                 <Typography
                                     fontSize={16}
@@ -106,7 +106,7 @@ const CasinoCategories = () => {
                                     color="#748194"
                                     sx={{ whiteSpace: 'nowrap' }}
                                 >
-                                    Cagnotte démo totale
+                                    Total demo jackpot
                                 </Typography>
                             </Stack>
                         </Stack>
@@ -134,7 +134,7 @@ const CasinoCategories = () => {
                             />
                             <Stack>
                                 <Typography fontSize={24} fontWeight={500}>
-                                    {fcustomCurrency(jackpot)} crédits
+                                    {fcustomCurrency(jackpot)} credits
                                 </Typography>
                                 <Typography
                                     fontSize={16}
@@ -142,7 +142,7 @@ const CasinoCategories = () => {
                                     color="#748194"
                                     sx={{ whiteSpace: 'nowrap' }}
                                 >
-                                    Cagnotte démo totale
+                                    Total demo jackpot
                                 </Typography>
                             </Stack>
                         </Stack>
@@ -183,7 +183,7 @@ const CasinoCategories = () => {
                             />
                             <Stack>
                                 <Typography fontSize={13} fontWeight={800} whiteSpace="nowrap">
-                                    {fcustomCurrency(jackpot)} crédits
+                                    {fcustomCurrency(jackpot)} credits
                                 </Typography>
                                 <Typography
                                     fontSize={11}
@@ -191,7 +191,7 @@ const CasinoCategories = () => {
                                     color="#D5B50B"
                                     sx={{ whiteSpace: 'nowrap' }}
                                 >
-                                    Cagnotte démo
+                                    Demo jackpot
                                 </Typography>
                             </Stack>
                         </Stack>
@@ -209,7 +209,7 @@ const CasinoCategories = () => {
                             }}
                         >
                             <Typography sx={{ fontWeight: 800, bgcolor: '#D9B80B' }} fontSize={10}>
-                                MINEURE
+                                MINOR
                             </Typography>
                         </Stack>
                     </Box>
@@ -235,7 +235,7 @@ const CasinoCategories = () => {
                             />
                             <Stack>
                                 <Typography fontSize={13} fontWeight={800} whiteSpace="nowrap">
-                                    {fcustomCurrency(jackpot)} crédits
+                                    {fcustomCurrency(jackpot)} credits
                                 </Typography>
                                 <Typography
                                     fontSize={11}
@@ -243,7 +243,7 @@ const CasinoCategories = () => {
                                     color="#D5B50B"
                                     sx={{ whiteSpace: 'nowrap' }}
                                 >
-                                    Cagnotte démo
+                                    Demo jackpot
                                 </Typography>
                             </Stack>
                         </Stack>
@@ -287,7 +287,7 @@ const CasinoCategories = () => {
                             />
                             <Stack>
                                 <Typography fontSize={13} fontWeight={800} whiteSpace="nowrap">
-                                    {fcustomCurrency(jackpot)} crédits
+                                    {fcustomCurrency(jackpot)} credits
                                 </Typography>
                                 <Typography
                                     fontSize={11}
@@ -295,7 +295,7 @@ const CasinoCategories = () => {
                                     color="#D5B50B"
                                     sx={{ whiteSpace: 'nowrap' }}
                                 >
-                                    Cagnotte démo
+                                    Demo jackpot
                                 </Typography>
                             </Stack>
                         </Stack>

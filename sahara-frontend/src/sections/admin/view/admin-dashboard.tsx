@@ -95,7 +95,7 @@ const REFRESH_MS = 30000;
 
 function formatDateTime(iso: string): string {
     try {
-        return new Date(iso).toLocaleString('fr-FR', {
+        return new Date(iso).toLocaleString('en-US', {
             day: '2-digit',
             month: 'short',
             hour: '2-digit',
@@ -107,7 +107,7 @@ function formatDateTime(iso: string): string {
 }
 
 function formatCredits(n: number): string {
-    return `${Number(n || 0).toLocaleString('fr-FR')} crédits`;
+    return `${Number(n || 0).toLocaleString('en-US')} credits`;
 }
 
 function errorMessage(error: unknown): string {
@@ -120,13 +120,13 @@ function errorMessage(error: unknown): string {
     if (error instanceof Error) {
         return error.message;
     }
-    return 'Une erreur est survenue.';
+    return 'An error occurred.';
 }
 
 function betStatusLabel(status: string): string {
-    if (status === 'open') return 'Ouvert';
-    if (status === 'won') return 'Gagné';
-    if (status === 'lost') return 'Perdu';
+    if (status === 'open') return 'Open';
+    if (status === 'won') return 'Won';
+    if (status === 'lost') return 'Lost';
     return status;
 }
 
@@ -223,7 +223,7 @@ export default function AdminDashboard() {
     const handleTopup = async (target: AdminUser) => {
         const amount = Math.floor(Number(topupAmounts[target.id] || 0));
         if (!amount || amount <= 0 || amount > 100000) {
-            setTopupMsg('Montant invalide — entre 1 et 100 000 crédits.');
+            setTopupMsg('Invalid amount — between 1 and 100,000 credits.');
             return;
         }
         setTopupBusy(target.id);
@@ -235,7 +235,7 @@ export default function AdminDashboard() {
                 prev.map((u) => (u.id === target.id ? { ...u, balance: newBalance } : u))
             );
             setTopupAmounts((prev) => ({ ...prev, [target.id]: '' }));
-            setTopupMsg(`${formatCredits(amount)} crédités à ${target.email} — nouveau solde : ${formatCredits(newBalance)}.`);
+            setTopupMsg(`${formatCredits(amount)} credited to ${target.email} — new balance: ${formatCredits(newBalance)}.`);
             loadData(false);
         } catch (error) {
             setTopupMsg(errorMessage(error));
@@ -262,13 +262,12 @@ export default function AdminDashboard() {
                 <Card>
                     <CardContent>
                         <Stack spacing={2}>
-                            <Typography variant="h4">Panneau d&apos;administration</Typography>
+                            <Typography variant="h4">Admin panel</Typography>
                             <Typography variant="body2" color="text.secondary">
-                                Connectez-vous avec un compte administrateur pour voir les utilisateurs, les
-                                paris et les transactions de la démo.
+                                Log in with an administrator account to see the demo users, bets and transactions.
                             </Typography>
                             <Alert severity="info">
-                                Démo uniquement — crédits virtuels, aucun argent réel, aucun paiement.
+                                Demo only — virtual credits, no real money, no payments.
                             </Alert>
                             {loginError && <Alert severity="error">{loginError}</Alert>}
                             <TextField
@@ -279,7 +278,7 @@ export default function AdminDashboard() {
                                 fullWidth
                             />
                             <TextField
-                                label="Mot de passe"
+                                label="Password"
                                 type="password"
                                 value={password}
                                 onChange={(e) => setPassword(e.target.value)}
@@ -294,7 +293,7 @@ export default function AdminDashboard() {
                                 disabled={loginBusy || !email.trim() || !password}
                                 onClick={handleLogin}
                             >
-                                {loginBusy ? 'Connexion…' : 'Se connecter'}
+                                {loginBusy ? 'Logging in…' : 'Log in'}
                             </Button>
                         </Stack>
                     </CardContent>
@@ -309,17 +308,16 @@ export default function AdminDashboard() {
                 <Card>
                     <CardContent>
                         <Stack spacing={2}>
-                            <Typography variant="h4">Accès refusé</Typography>
+                            <Typography variant="h4">Access denied</Typography>
                             <Alert severity="warning">
-                                Ce compte ({String(user?.email || '')}) n&apos;est pas administrateur. Seul un
-                                compte administrateur peut voir ce panneau.
+                                This account ({String(user?.email || '')}) is not an administrator. Only an administrator account can view this panel.
                             </Alert>
                             <Box sx={{ display: 'flex', gap: 1 }}>
                                 <Button variant="contained" href="/">
-                                    Retour à l&apos;accueil
+                                    Back to home
                                 </Button>
                                 <Button variant="outlined" onClick={() => logout()}>
-                                    Se déconnecter
+                                    Log out
                                 </Button>
                             </Box>
                         </Stack>
@@ -337,12 +335,12 @@ export default function AdminDashboard() {
 
     const statCards = stats
         ? [
-              { label: 'Utilisateurs inscrits', value: String(stats.users) },
-              { label: 'Paris ouverts', value: String(stats.openBets) },
-              { label: 'Paris réglés', value: String(stats.settledBets) },
-              { label: 'Volume misé', value: formatCredits(stats.totalStaked) },
-              { label: 'Crédits en circulation', value: formatCredits(stats.totalBalance) },
-              { label: 'Crédits offerts (top-up)', value: formatCredits(stats.totalTopup) }
+              { label: 'Registered users', value: String(stats.users) },
+              { label: 'Open bets', value: String(stats.openBets) },
+              { label: 'Settled bets', value: String(stats.settledBets) },
+              { label: 'Total staked', value: formatCredits(stats.totalStaked) },
+              { label: 'Credits in circulation', value: formatCredits(stats.totalBalance) },
+              { label: 'Credits granted (top-up)', value: formatCredits(stats.totalTopup) }
           ]
         : [];
 
@@ -350,25 +348,24 @@ export default function AdminDashboard() {
         <Container sx={{ py: 4 }}>
             <Stack spacing={3}>
                 <Box sx={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 1 }}>
-                    <Typography variant="h4">Panneau d&apos;administration</Typography>
+                    <Typography variant="h4">Admin panel</Typography>
                     <Stack direction="row" spacing={1} alignItems="center">
                         {lastUpdated && (
                             <Typography variant="caption" color="text.secondary">
-                                Mis à jour à {lastUpdated.toLocaleTimeString('fr-FR')}
+                                Updated at {lastUpdated.toLocaleTimeString('en-US')}
                             </Typography>
                         )}
                         <Button variant="outlined" size="small" onClick={() => loadData(true)} disabled={dataLoading}>
-                            Actualiser
+                            Refresh
                         </Button>
                         <Button variant="outlined" size="small" onClick={() => logout()}>
-                            Se déconnecter
+                            Log out
                         </Button>
                     </Stack>
                 </Box>
 
                 <Alert severity="info">
-                    Démo uniquement — tous les soldes sont des crédits virtuels. Aucun argent réel, aucun
-                    paiement, aucun retrait. Connecté en tant que {String(user?.email || '')} (administrateur).
+                    Demo only — all balances are virtual credits. No real money, no payments, no withdrawals. Logged in as {String(user?.email || '')} (administrator).
                 </Alert>
 
                 {dataError && <Alert severity="error">{dataError}</Alert>}
@@ -400,34 +397,34 @@ export default function AdminDashboard() {
                                 <Card>
                                     <CardContent>
                                         <Typography variant="h6" sx={{ mb: 1 }}>
-                                            Données en direct (Cricbuzz)
+                                            Live data (Cricbuzz)
                                         </Typography>
                                         {stats ? (
                                             <Stack spacing={0.5}>
                                                 <Typography variant="body2">
                                                     Poller :{' '}
                                                     {stats.poller?.running ? (
-                                                        <Chip label="En cours" color="success" size="small" />
+                                                        <Chip label="Running" color="success" size="small" />
                                                     ) : (
-                                                        <Chip label="Arrêté" color="default" size="small" />
+                                                        <Chip label="Stopped" color="default" size="small" />
                                                     )}
                                                 </Typography>
                                                 <Typography variant="body2" color="text.secondary">
-                                                    Dernier succès :{' '}
+                                                    Last success: {' '}
                                                     {stats.poller?.lastOkAt ? formatDateTime(stats.poller.lastOkAt) : '—'}
                                                 </Typography>
                                                 <Typography variant="body2" color="text.secondary">
-                                                    Matchs suivis : {stats.poller?.lastCounts?.matches ?? '—'} — Source :{' '}
+                                                    Matches tracked: {stats.poller?.lastCounts?.matches ?? '—'} — Source: {' '}
                                                     {stats.poller?.source || '—'}
                                                 </Typography>
                                                 <Typography variant="body2" color="text.secondary">
-                                                    Matchs : {stats.events.live} en direct · {stats.events.upcoming} à venir ·{' '}
-                                                    {stats.events.finished} terminés
+                                                    Matches: {stats.events.live} live · {stats.events.upcoming} upcoming ·{' '}
+                                                    {stats.events.finished} finished
                                                 </Typography>
                                             </Stack>
                                         ) : (
                                             <Typography variant="body2" color="text.secondary">
-                                                Aucune donnée.
+                                                No data.
                                             </Typography>
                                         )}
                                     </CardContent>
@@ -437,7 +434,7 @@ export default function AdminDashboard() {
                                 <Card>
                                     <CardContent>
                                         <Typography variant="h6" sx={{ mb: 1 }}>
-                                            Match en direct
+                                            Live match
                                         </Typography>
                                         {liveMatch ? (
                                             <Stack spacing={0.5}>
@@ -450,7 +447,7 @@ export default function AdminDashboard() {
                                             </Stack>
                                         ) : (
                                             <Typography variant="body2" color="text.secondary">
-                                                Aucun match en direct pour le moment.
+                                                No live matches right now.
                                             </Typography>
                                         )}
                                     </CardContent>
@@ -463,11 +460,11 @@ export default function AdminDashboard() {
                         <Card>
                             <CardContent>
                                 <Typography variant="h6" sx={{ mb: 2 }}>
-                                    Utilisateurs ({users.length})
+                                    Users ({users.length})
                                 </Typography>
                                 {users.length === 0 ? (
                                     <Typography variant="body2" color="text.secondary">
-                                        Aucun utilisateur.
+                                        No users.
                                     </Typography>
                                 ) : (
                                     <TableContainer>
@@ -475,11 +472,11 @@ export default function AdminDashboard() {
                                             <TableHead>
                                                 <TableRow>
                                                     <TableCell>E-mail</TableCell>
-                                                    <TableCell>Nom d&apos;utilisateur</TableCell>
-                                                    <TableCell>Solde</TableCell>
-                                                    <TableCell>Rôle</TableCell>
-                                                    <TableCell>Inscrit le</TableCell>
-                                                    <TableCell>Créditer (démo)</TableCell>
+                                                    <TableCell>Username</TableCell>
+                                                    <TableCell>Balance</TableCell>
+                                                    <TableCell>Role</TableCell>
+                                                    <TableCell>Registered on</TableCell>
+                                                    <TableCell>Credit (demo)</TableCell>
                                                 </TableRow>
                                             </TableHead>
                                             <TableBody>
@@ -490,7 +487,7 @@ export default function AdminDashboard() {
                                                         <TableCell>{formatCredits(u.balance)}</TableCell>
                                                         <TableCell>
                                                             <Chip
-                                                                label={u.role === 'admin' ? 'Admin' : 'Utilisateur'}
+                                                                label={u.role === 'admin' ? 'Admin' : 'User'}
                                                                 color={u.role === 'admin' ? 'primary' : 'default'}
                                                                 size="small"
                                                             />
@@ -501,7 +498,7 @@ export default function AdminDashboard() {
                                                                 <TextField
                                                                     size="small"
                                                                     type="number"
-                                                                    placeholder="Montant"
+                                                                    placeholder="Amount"
                                                                     value={topupAmounts[u.id] || ''}
                                                                     onChange={(e) =>
                                                                         setTopupAmounts((prev) => ({
@@ -518,7 +515,7 @@ export default function AdminDashboard() {
                                                                     disabled={topupBusy === u.id}
                                                                     onClick={() => handleTopup(u)}
                                                                 >
-                                                                    Créditer
+                                                                    Credit
                                                                 </Button>
                                                             </Stack>
                                                         </TableCell>
@@ -534,25 +531,25 @@ export default function AdminDashboard() {
                         <Card>
                             <CardContent>
                                 <Typography variant="h6" sx={{ mb: 2 }}>
-                                    Paris ({bets.length})
+                                    Bets ({bets.length})
                                 </Typography>
                                 {bets.length === 0 ? (
                                     <Typography variant="body2" color="text.secondary">
-                                        Aucun pari.
+                                        No bets.
                                     </Typography>
                                 ) : (
                                     <TableContainer>
                                         <Table size="small">
                                             <TableHead>
                                                 <TableRow>
-                                                    <TableCell>Utilisateur</TableCell>
+                                                    <TableCell>User</TableCell>
                                                     <TableCell>Match</TableCell>
-                                                    <TableCell>Marché</TableCell>
-                                                    <TableCell>Sélection</TableCell>
-                                                    <TableCell>Mise</TableCell>
-                                                    <TableCell>Cote</TableCell>
-                                                    <TableCell>Gain potentiel</TableCell>
-                                                    <TableCell>Statut</TableCell>
+                                                    <TableCell>Market</TableCell>
+                                                    <TableCell>Selection</TableCell>
+                                                    <TableCell>Stake</TableCell>
+                                                    <TableCell>Odds</TableCell>
+                                                    <TableCell>Potential win</TableCell>
+                                                    <TableCell>Status</TableCell>
                                                     <TableCell>Date</TableCell>
                                                 </TableRow>
                                             </TableHead>
@@ -586,21 +583,21 @@ export default function AdminDashboard() {
                         <Card>
                             <CardContent>
                                 <Typography variant="h6" sx={{ mb: 2 }}>
-                                    Transactions du portefeuille ({txns.length})
+                                    Wallet transactions ({txns.length})
                                 </Typography>
                                 {txns.length === 0 ? (
                                     <Typography variant="body2" color="text.secondary">
-                                        Aucune transaction.
+                                        No transactions.
                                     </Typography>
                                 ) : (
                                     <TableContainer>
                                         <Table size="small">
                                             <TableHead>
                                                 <TableRow>
-                                                    <TableCell>Utilisateur</TableCell>
+                                                    <TableCell>User</TableCell>
                                                     <TableCell>Type</TableCell>
-                                                    <TableCell>Montant</TableCell>
-                                                    <TableCell>Solde après</TableCell>
+                                                    <TableCell>Amount</TableCell>
+                                                    <TableCell>Balance after</TableCell>
                                                     <TableCell>Note</TableCell>
                                                     <TableCell>Date</TableCell>
                                                 </TableRow>

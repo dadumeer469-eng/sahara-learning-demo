@@ -178,7 +178,7 @@ const HomeLive = () => {
                 p: (theme) => theme.spacing(5, 1, 5, 1)
             }}
         >
-            <Typography variant="h3">JEUX DE CASINO</Typography>
+            <Typography variant="h3">CASINO GAMES</Typography>
             <Box sx={{ border: '5px solid #D9B80B', width: 155 }} />
             <Stack spacing={1.5} mt={3} direction="row">
                 {imagList.map((item: any, key: any) => (

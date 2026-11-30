@@ -19,33 +19,29 @@ export default function DemoNotice({ gameName }: { gameName?: string }) {
             <CardContent>
                 <Stack spacing={2}>
                     <Typography variant="h6" sx={{ fontWeight: 700 }}>
-                        {gameName ? `${gameName} — non disponible en démo` : 'Jeu non disponible en démo'}
+                        {gameName ? `${gameName} — not available in demo` : 'Game not available in demo'}
                     </Typography>
                     <Alert severity="info">
-                        Ce jeu vient d&apos;un fournisseur (Pragmatic Play, Evolution, Riseup…)
-                        qui n&apos;est pas connecté à cette démo d&apos;apprentissage. Les vrais
-                        jeux fournisseurs demandent un contrat commercial et un compte opérateur —
-                        aucun n&apos;est branché ici, et aucun argent réel n&apos;est en jeu.
+                        This game comes from a provider (Pragmatic Play, Evolution, Riseup…) that is not connected to this learning demo. Real provider games require a commercial contract and an operator account — none is connected here, and no real money is involved.
                     </Alert>
                     <Typography variant="body2" color="text.secondary">
-                        En attendant, essayez nos jeux démo intégrés (crédits virtuels, 100 %
-                        navigateur) ou pariez sur les matchs réels :
+                        Meanwhile, try our built-in demo games (virtual credits, 100% in-browser) or bet on real matches:
                     </Typography>
                     <Stack direction="row" spacing={1} flexWrap="wrap">
                         <Button variant="contained" component={RouterLink} to="/aviator">
-                            Aviator démo
+                            Aviator demo
                         </Button>
                         <Button variant="contained" component={RouterLink} to="/chicken">
-                            Chicken démo
+                            Chicken demo
                         </Button>
                         <Button variant="contained" component={RouterLink} to="/racing">
-                            Course démo
+                            Racing demo
                         </Button>
                         <Button variant="contained" component={RouterLink} to="/turbogame">
-                            Turbo démo
+                            Turbo demo
                         </Button>
                         <Button variant="outlined" component={RouterLink} to="/sports">
-                            Sports — matchs en direct
+                            Sports — live matches
                         </Button>
                     </Stack>
                 </Stack>

@@ -125,7 +125,7 @@ const Login = ({ onLoginStatus, onPassReset, onHandleClose }: Props) => {
                                     }}
                                     onClick={onLoginStatus}
                                 >
-                                    S’incrire
+                                    Sign up
                                 </Button>
                             </Stack>
                             <Box component="img" src="/assets/icons/auth/bx_x.svg" onClick={onHandleClose} />
