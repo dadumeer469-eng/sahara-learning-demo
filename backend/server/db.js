@@ -151,6 +151,42 @@ CREATE TABLE IF NOT EXISTS promo_grants (
   created_at TEXT NOT NULL,
   PRIMARY KEY (promotion_id, user_id)
 );
+-- ------------------------------------------------------------ agent hierarchy
+-- Master-admin system (see MASTER_ADMIN_RESEARCH.md §13). Roles:
+-- 'admin' = master admin (top), 'agent' = agent, 'user' = player.
+-- Every agent and player has exactly one parent (users.parent_id);
+-- the master admin's parent is NULL. credit_limit = max credits the
+-- account may hold/extend down the tree; commission_pct = the account's
+-- commission rate (a child can never exceed its parent's rate).
+-- commission_entries is the commission ledger: 'commission' rows are
+-- posted when a weekly settlement is generated; 'reversal' rows are
+-- posted when a settled bet is later corrected (history is never
+-- edited — a correction posts a reversing entry). settlements stores
+-- one generated statement per agent per ISO week.
+CREATE TABLE IF NOT EXISTS commission_entries (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  period TEXT NOT NULL,                        -- ISO week, e.g. 2026-W48
+  source_bet_id TEXT,
+  ggr INTEGER NOT NULL,                       -- downline settled GGR the entry is based on
+  rate REAL NOT NULL,                         -- differential rate applied (%)
+  amount INTEGER NOT NULL,                    -- signed commission, virtual credits
+  kind TEXT NOT NULL DEFAULT 'commission',    -- commission | reversal
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settlements (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT NOT NULL,
+  period TEXT NOT NULL,
+  turnover INTEGER NOT NULL,
+  ggr INTEGER NOT NULL,
+  rate REAL NOT NULL,
+  commission INTEGER NOT NULL,
+  balance_carried_forward INTEGER NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE (agent_id, period)
+);
 `);
 
 // Migration for DBs created before the simulated live-cricket engine:
@@ -158,6 +194,21 @@ CREATE TABLE IF NOT EXISTS promo_grants (
 const eventCols = db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
 if (!eventCols.includes('live_state')) {
   db.exec('ALTER TABLE events ADD COLUMN live_state TEXT');
+}
+
+// Migration: agent hierarchy columns (MASTER_ADMIN_RESEARCH.md §13).
+const hierCols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name);
+if (!hierCols.includes('parent_id')) {
+  db.exec('ALTER TABLE users ADD COLUMN parent_id TEXT');
+}
+if (!hierCols.includes('credit_limit')) {
+  db.exec('ALTER TABLE users ADD COLUMN credit_limit INTEGER NOT NULL DEFAULT 0');
+}
+if (!hierCols.includes('commission_pct')) {
+  db.exec('ALTER TABLE users ADD COLUMN commission_pct REAL NOT NULL DEFAULT 0');
+}
+if (!hierCols.includes('max_win')) {
+  db.exec('ALTER TABLE users ADD COLUMN max_win INTEGER');
 }
 
 // Migration: users.is_bot flags the two internal exchange liquidity bots
@@ -207,6 +258,7 @@ if (!limitCols.includes('tag')) {
 for (const [k, v] of [
   ['commission_pct', '0'], ['min_stake', '10'], ['max_stake', '100000'],
   ['site_max_stake', '100000'], ['maintenance_mode', '0'], ['announcement', ''],
+  ['commission_ceiling', '50'], ['liability_ceiling', '500000'], ['site_max_win', '500000'],
 ]) {
   db.prepare('INSERT OR IGNORE INTO admin_settings (key, value) VALUES (?, ?)').run(k, v);
 }
@@ -234,10 +286,44 @@ if (!demoExists) {
 // real money or real user data; the whole site is virtual credits only.
 const adminExists = db.prepare('SELECT id FROM users WHERE email = ?').get('admin@sahara.local');
 if (!adminExists) {
-  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, commission_pct, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run('user-admin', 'admin@sahara.local', 'admin', 'Admin', 'Sahara', 'PK', 'DEMO',
-      hashPassword('admin1234'), 0, 'admin', new Date().toISOString());
+      hashPassword('admin1234'), 0, 'admin', 50, new Date().toISOString());
+} else {
+  // Master admin's own rate is the top of the differential chain
+  // (default 50% — see commission_ceiling). Only backfill when unset.
+  db.prepare("UPDATE users SET commission_pct = 50 WHERE id = 'user-admin' AND COALESCE(commission_pct, 0) = 0").run();
+}
+
+// Seed a demo AGENT for the agent panel (/admin as agent@sahara.local):
+// agent@sahara.local / agent1234, parent = master admin, credit limit
+// 100,000, commission 30% (below the 50% ceiling), 20,000 balance to
+// allocate to players. DEMO ONLY — see ADMIN.md at the repo root.
+const agentExists = db.prepare('SELECT id FROM users WHERE email = ?').get('agent@sahara.local');
+if (!agentExists) {
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, parent_id, credit_limit, commission_pct, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('user-agent', 'agent@sahara.local', 'demoagent', 'Demo', 'Agent', 'PK', 'DEMO',
+      hashPassword('agent1234'), 20000, 'agent', 'user-admin', 100000, 30, new Date().toISOString());
+  db.prepare(`INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at)
+              VALUES (?,?,?,?,?,?,?)`)
+    .run('txn-seed-agent', 'user-agent', 'bonus', 20000, 20000,
+      'Demo agent float (virtual, demo only)', new Date().toISOString());
+}
+
+// Seed one demo PLAYER under the demo agent so the agent panel has a
+// downline to show: player@sahara.local / player1234, 5,000 credits.
+const agentPlayerExists = db.prepare('SELECT id FROM users WHERE email = ?').get('player@sahara.local');
+if (!agentPlayerExists) {
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, parent_id, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('user-agent-player', 'player@sahara.local', 'demoplayer1', 'Demo', 'Player 1', 'PK', 'DEMO',
+      hashPassword('player1234'), 5000, 'user', 'user-agent', new Date().toISOString());
+  db.prepare(`INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at)
+              VALUES (?,?,?,?,?,?,?)`)
+    .run('txn-seed-agent-player', 'user-agent-player', 'bonus', 5000, 5000,
+      'Demo player credits under demo agent (virtual, demo only)', new Date().toISOString());
 }
 
 // Exchange liquidity bots (DEMO ONLY — see server/exchange.js). A fresh

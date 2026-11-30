@@ -16,6 +16,7 @@ const { db } = require('./db');
 const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
 const { CASINO_GAMES, PROMOTIONS, CATEGORIES, RANKING } = require('./seed');
 const { settleEvent, settleEventVoid, settleLineBets } = require('./settle');
+const agents = require('./agents');
 const { createRealDataPoller } = require('./realdata');
 const exchange = require('./exchange');
 
@@ -55,6 +56,9 @@ function publicUser(u) {
     country: u.country, currency: u.currency, role: u.role || 'user',
     balance: u.balance, // virtual play credits
     blocked: Boolean(u.blocked),
+    parentId: u.parent_id || null,
+    creditLimit: u.credit_limit || 0,
+    commissionPct: u.commission_pct || 0,
     isVirtualAccount: true,
     createdAt: u.created_at,
   };
@@ -71,6 +75,27 @@ function requireUser(req, res) {
   if (!user) { send(res, 401, { error: 'Unauthorized — login required (demo auth)' }); return null; }
   // A blocked user's existing token stops working immediately.
   if (user.blocked) { send(res, 403, { error: 'This account has been blocked by the admin (demo)' }); return null; }
+  // Kill-switch: a blocked AGENT freezes its whole downline instantly —
+  // every player under it is refused, even though the player row itself
+  // is not blocked (research §3/§6).
+  const frozen = agents.blockedAncestor(db, user);
+  if (frozen && frozen.id !== user.id) {
+    send(res, 403, { error: 'Your agent account has been frozen by the admin — betting is paused (demo)' });
+    return null;
+  }
+  return user;
+}
+
+// Staff guard: master admin OR agent. The role is read from the users
+// table (server-side), never from the token. Agents see only their own
+// downline — every staff endpoint must scope with agents.visibleIds()
+// (see the per-route scoping below); master-only routes keep
+// requireAdmin.
+function requireStaff(req, res) {
+  const user = requireUser(req, res); if (!user) return null;
+  if (user.role !== 'admin' && user.role !== 'agent') {
+    send(res, 403, { error: 'Admin access required (demo)' }); return null;
+  }
   return user;
 }
 
@@ -100,6 +125,7 @@ function changeBalance(user, amount, type, note) {
 const SETTING_DEFAULTS = {
   commission_pct: 0, min_stake: 10, max_stake: 100000,
   site_max_stake: 100000, maintenance_mode: 0, announcement: '',
+  commission_ceiling: 50, liability_ceiling: 500000, site_max_win: 500000,
 };
 function getSetting(key) {
   try {
@@ -118,6 +144,9 @@ function getSettings() {
     siteMaxStake: getSetting('site_max_stake'),
     maintenanceMode: getSetting('maintenance_mode') === 1,
     announcement: getSetting('announcement') || '',
+    commissionCeiling: getSetting('commission_ceiling'),
+    liabilityCeiling: getSetting('liability_ceiling'),
+    siteMaxWin: getSetting('site_max_win'),
   };
 }
 // Audit log: best-effort, never throws — a logging failure must never
@@ -148,7 +177,10 @@ const adminUserRow = (u) => ({
   id: u.id, email: u.email, username: u.username,
   balance: u.balance, role: u.role || 'user', blocked: Boolean(u.blocked),
   createdAt: u.created_at,
-  maxStake: u.max_stake ?? null, vip: Boolean(u.vip), tag: u.tag ?? null,
+  maxStake: u.max_stake ?? null, maxWin: u.max_win ?? null,
+  vip: Boolean(u.vip), tag: u.tag ?? null,
+  parentId: u.parent_id || null, parentEmail: u.parent_email || null,
+  creditLimit: u.credit_limit || 0, commissionPct: u.commission_pct || 0,
 });
 const adminBetRow = (r) => ({
   ...betRow(r), userEmail: r.user_email || null,
@@ -311,13 +343,18 @@ route('POST', '/users/mailsend', async (req, res) => {
 // (requireAdmin, server-side). The demo admin account is seeded in
 // server/db.js: admin@sahara.local / admin1234 — see ADMIN.md.
 route('GET', '/admin/stats', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
-  const users = db.prepare('SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0').get().c;
-  const openBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE status = 'open'").get().c;
-  const settledBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE status IN ('won', 'lost')").get().c;
-  const totalStaked = db.prepare('SELECT COALESCE(SUM(stake), 0) s FROM bets').get().s;
-  const totalTopup = db.prepare("SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE type = 'topup'").get().s;
-  const totalBalance = db.prepare('SELECT COALESCE(SUM(balance), 0) s FROM users WHERE COALESCE(is_bot, 0) = 0').get().s;
+  const staff = requireStaff(req, res); if (!staff) return;
+  // Agents see only their downline; master sees everything (null = all).
+  const ids = agents.visibleIds(db, staff);
+  const inScope = ids ? `AND id IN (${ids.map(() => '?').join(',')})` : '';
+  const inScopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
+  const args = ids || [];
+  const users = db.prepare(`SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}`).get(...args).c;
+  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE status = 'open' ${inScopeBets}`).get(...args).c;
+  const settledBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE status IN ('won', 'lost') ${inScopeBets}`).get(...args).c;
+  const totalStaked = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE 1 = 1 ${inScopeBets}`).get(...args).s;
+  const totalTopup = db.prepare(`SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE type = 'topup' ${inScopeBets.replace(/user_id/g, 'user_id')}`).get(...args).s;
+  const totalBalance = db.prepare(`SELECT COALESCE(SUM(balance), 0) s FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}`).get(...args).s;
   const eventCounts = { live: 0, upcoming: 0, finished: 0 };
   for (const r of db.prepare('SELECT status, COUNT(*) c FROM events GROUP BY status').all()) {
     if (r.status in eventCounts) eventCounts[r.status] = r.c;
@@ -330,24 +367,35 @@ route('GET', '/admin/stats', (req, res) => {
 });
 
 route('GET', '/admin/users', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   // Internal exchange liquidity bots (is_bot = 1) are not people — excluded.
-  const rows = db.prepare(`SELECT id, email, username, balance, COALESCE(role, 'user') AS role,
-                            COALESCE(blocked, 0) AS blocked, created_at
-                            FROM users WHERE COALESCE(is_bot, 0) = 0 ORDER BY created_at DESC`).all();
+  const ids = agents.visibleIds(db, staff);
+  const scope = ids ? `AND u.id IN (${ids.map(() => '?').join(',')})` : '';
+  const rows = db.prepare(`SELECT u.id, u.email, u.username, u.balance, COALESCE(u.role, 'user') AS role,
+                            COALESCE(u.blocked, 0) AS blocked, u.created_at, u.parent_id,
+                            u.credit_limit, u.commission_pct,
+                            p.email AS parent_email
+                            FROM users u LEFT JOIN users p ON p.id = u.parent_id
+                            WHERE COALESCE(u.is_bot, 0) = 0 ${scope} ORDER BY u.created_at DESC`)
+    .all(...(ids || []));
   return send(res, 200, rows.map((u) => ({
     id: u.id, email: u.email, username: u.username,
     balance: u.balance, role: u.role, blocked: Boolean(u.blocked), createdAt: u.created_at,
+    parentId: u.parent_id || null, parentEmail: u.parent_email || null,
+    creditLimit: u.credit_limit || 0, commissionPct: u.commission_pct || 0,
   })));
 });
 
 route('GET', '/admin/bets', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  const scope = ids ? `AND b.user_id IN (${ids.map(() => '?').join(',')})` : '';
   const rows = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
                             FROM bets b
                             LEFT JOIN users u ON u.id = b.user_id
                             LEFT JOIN events e ON e.id = b.event_id
-                            ORDER BY b.created_at DESC LIMIT 500`).all();
+                            WHERE 1 = 1 ${scope}
+                            ORDER BY b.created_at DESC LIMIT 500`).all(...(ids || []));
   return send(res, 200, rows.map((r) => ({
     ...betRow(r), userEmail: r.user_email,
     eventLabel: (r.home && r.away) ? `${r.home} vs ${r.away}` : r.event_id,
@@ -356,36 +404,52 @@ route('GET', '/admin/bets', (req, res) => {
 });
 
 route('GET', '/admin/transactions', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  const scope = ids ? `AND t.user_id IN (${ids.map(() => '?').join(',')})` : '';
   const rows = db.prepare(`SELECT t.*, u.email AS user_email
                             FROM transactions t
                             LEFT JOIN users u ON u.id = t.user_id
-                            WHERE COALESCE(u.is_bot, 0) = 0
-                            ORDER BY t.created_at DESC LIMIT 500`).all();
+                            WHERE COALESCE(u.is_bot, 0) = 0 ${scope}
+                            ORDER BY t.created_at DESC LIMIT 500`).all(...(ids || []));
   return send(res, 200, rows.map((r) => ({ ...txnRow(r), userEmail: r.user_email })));
 });
 
 route('POST', '/admin/topup', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts (demo)' });
+  // Agents top up only their own players, and only up to their
+  // remaining credit (child credit can never exceed the parent's).
+  if (!agents.isMaster(staff)) {
+    if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
+      return send(res, 403, { error: 'you can only top up players in your own downline (demo)' });
+    }
+  }
   const amount = Math.floor(Number(b.amount));
   if (!amount || amount <= 0 || amount > 100000) {
     return send(res, 400, { error: 'amount must be 1..100000 virtual credits' });
   }
+  if (!agents.isMaster(staff) && amount > agents.remainingCredit(db, staff)) {
+    return send(res, 400, { error: 'amount exceeds your remaining credit limit (demo)' });
+  }
   const balance = changeBalance(target, amount, 'topup', 'Admin demo top-up of play credits (no real payment)');
-  logAdmin(admin, 'topup', `${target.email} +${amount}`);
+  logAdmin(staff, 'topup', `${target.email} +${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
-// ---- admin-only user creation (public self-registration is disabled) ----
-// POST /admin/users — create a regular user. Role is ALWAYS 'user': an
-// admin can never be created through this endpoint.
-route('POST', '/admin/users', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
-  const b = await readBody(req);
+// ---- admin/staff account creation (hierarchy-aware) -------------------
+// POST /admin/users — create an agent or a player. Master admin creates
+// agents (role 'agent', parent = master) and players (role 'user',
+// parent = the named agent, or the master when no agent is named).
+// An AGENT calling this endpoint creates only players under itself.
+// Backend-enforced caps (research §1): child commission % <= parent's %,
+// child credit <= parent's remaining credit. Public self-registration
+// stays disabled — accounts are created here only.
+async function createAccountRoute(req, res, caller, preBody) {
+  const b = preBody || await readBody(req);
   const email = String(b.email || '').trim();
   const password = String(b.password || '');
   const name = typeof b.name === 'string' ? b.name.trim() : '';
@@ -394,31 +458,82 @@ route('POST', '/admin/users', async (req, res) => {
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
     return send(res, 400, { error: 'An account with this email already exists (demo)' });
   }
+  const wantRole = String(b.role || 'user').toLowerCase();
+  const role = agents.isMaster(caller)
+    ? (wantRole === 'agent' ? 'agent' : 'user')
+    : 'user'; // agents create players only, never agents
   const initialBalance = b.initialBalance === undefined ? 0 : b.initialBalance;
   if (!Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
     return send(res, 400, { error: 'initialBalance must be an integer 0..100000 virtual credits' });
+  }
+  // Resolve the parent: agent -> itself; master creating an agent ->
+  // master; master creating a player -> the named agent, else master.
+  let parent = null;
+  if (role === 'agent') {
+    parent = caller; // master admin is the agent's parent
+  } else if (!agents.isMaster(caller)) {
+    parent = caller;
+  } else if (b.parentId) {
+    parent = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.parentId));
+    if (!parent || parent.role !== 'agent') {
+      return send(res, 400, { error: 'parentId must be an existing agent (demo)' });
+    }
+  } else {
+    parent = caller;
+  }
+  const commissionPct = b.commissionPct === undefined ? (role === 'agent' ? 0 : 0) : b.commissionPct;
+  if (typeof commissionPct !== 'number' || commissionPct < 0 || commissionPct > 100) {
+    return send(res, 400, { error: 'commissionPct must be a number 0..100' });
+  }
+  if (role === 'agent') {
+    if (commissionPct > getSetting('commission_ceiling')) {
+      return send(res, 400, { error: `agent commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling (demo)` });
+    }
+    if (commissionPct > (parent.commission_pct || 0)) {
+      return send(res, 400, { error: 'agent commission cannot exceed the parent commission (demo)' });
+    }
+  }
+  const creditLimit = b.creditLimit === undefined ? 0 : b.creditLimit;
+  if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
+    return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 virtual credits' });
+  }
+  if (role === 'agent' && !agents.isMaster(caller)) {
+    return send(res, 403, { error: 'agents cannot create agents (demo)' });
+  }
+  // A player's initial balance is credit from the parent — it must fit
+  // the parent's remaining credit (master admin is uncapped).
+  if (role === 'user' && initialBalance > 0 && !agents.isMaster(parent)) {
+    if (initialBalance > agents.remainingCredit(db, parent)) {
+      return send(res, 400, { error: 'initial balance exceeds the parent agent remaining credit (demo)' });
+    }
   }
   const user = {
     id: id('user'), email, username: name || String(email).split('@')[0],
     firstname: name, lastname: '', country: '', currency: 'DEMO',
     balance: initialBalance, created_at: nowIso(),
   };
-  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, parent_id, credit_limit, commission_pct, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(user.id, user.email, user.username, user.firstname, user.lastname, user.country, user.currency,
-      hashPassword(password), user.balance, 'user', user.created_at);
+      hashPassword(password), user.balance, role, parent.id, creditLimit, commissionPct, user.created_at);
   if (initialBalance > 0) {
     recordTxn(user.id, 'bonus', initialBalance, initialBalance, 'Initial play credits set by admin');
   }
-  logAdmin(admin, 'user.create', `${email} (initial ${initialBalance})`);
+  logAdmin(caller, role === 'agent' ? 'agent.create' : 'user.create',
+    `${email} (role ${role}, parent ${parent.email}, initial ${initialBalance})`);
   const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
   return send(res, 201, { user: publicUser(fresh) });
+}
+
+route('POST', '/admin/users', async (req, res) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  return createAccountRoute(req, res, staff);
 });
 
 // PATCH /admin/users/:id/block — toggle the blocked flag. The admin
 // account and the internal exchange bots can never be blocked.
 route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   if (typeof b.blocked !== 'boolean') {
     return send(res, 400, { error: 'blocked must be a boolean' });
@@ -428,8 +543,17 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'the admin account and internal bot accounts cannot be blocked (demo)' });
   }
+  // Agents block only players in their own downline (never another
+  // agent, never a sibling branch). Blocking an agent freezes its whole
+  // downline — see requireUser's blocked-ancestor check.
+  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+    return send(res, 403, { error: 'you can only block accounts in your own downline (demo)' });
+  }
+  if (!agents.isMaster(staff) && target.role === 'agent') {
+    return send(res, 403, { error: 'agents cannot block other agents (demo)' });
+  }
   db.prepare('UPDATE users SET blocked = ? WHERE id = ?').run(b.blocked ? 1 : 0, target.id);
-  logAdmin(admin, b.blocked ? 'user.block' : 'user.unblock', target.email);
+  logAdmin(staff, b.blocked ? 'user.block' : 'user.unblock', target.email);
   const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
   return send(res, 200, { user: publicUser(fresh) });
 });
@@ -437,7 +561,7 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
 // POST /admin/deduct — subtract virtual credits from a user. Refuses
 // invalid amounts, missing users, admin/bot targets, and overdrafts.
 route('POST', '/admin/deduct', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   const amount = b.amount;
   if (!Number.isInteger(amount) || amount <= 0) {
@@ -448,11 +572,14 @@ route('POST', '/admin/deduct', async (req, res) => {
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts (demo)' });
   }
+  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+    return send(res, 403, { error: 'you can only deduct from players in your own downline (demo)' });
+  }
   if (amount > target.balance) {
     return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
   }
   const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits (demo)');
-  logAdmin(admin, 'deduct', `${target.email} -${amount}`);
+  logAdmin(staff, 'deduct', `${target.email} -${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -464,30 +591,48 @@ route('POST', '/admin/deduct', async (req, res) => {
 // endpoint — an open bet blocks deletion, and a settled bet left behind
 // simply keeps its user_id.
 route('DELETE', '/admin/users/:id', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'the admin account and internal bot accounts cannot be deleted (demo)' });
   }
-  const openBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE user_id = ? AND status IN ('open', 'pending')").get(target.id).c;
+  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+    return send(res, 403, { error: 'you can only delete accounts in your own downline (demo)' });
+  }
+  // Delete only with no open bets and no balance (research §5/§13).
+  // For an agent, the whole downline must be empty and flat.
+  const scopeIds = target.role === 'agent' ? agents.downlineIds(db, target.id) : [target.id];
+  const ph = scopeIds.map(() => '?').join(',');
+  if (target.balance > 0) {
+    return send(res, 400, { error: 'cannot delete an account with a remaining balance — deduct it first (demo)' });
+  }
+  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE user_id IN (${ph}) AND status IN ('open', 'pending')`).get(...scopeIds).c;
   if (openBets > 0) {
     return send(res, 400, { error: 'cannot delete a user with open bets (demo)' });
   }
   // Open exchange exposure: resting unmatched offers (escrow still held)
   // or matched pairs not yet settled. Either blocks deletion.
   const openOffers = db.prepare(`SELECT COUNT(*) c FROM exchange_offers
-                                  WHERE user_id = ? AND (status IN ('open', 'partially_matched') OR escrow_held > 0)`)
-    .get(target.id).c;
+                                  WHERE user_id IN (${ph}) AND (status IN ('open', 'partially_matched') OR escrow_held > 0)`)
+    .get(...scopeIds).c;
   const openPairs = db.prepare(`SELECT COUNT(*) c FROM exchange_pairs
-                                 WHERE (backer_id = ? OR layer_id = ?) AND status = 'open'`)
-    .get(target.id, target.id).c;
+                                 WHERE (backer_id IN (${ph}) OR layer_id IN (${ph})) AND status = 'open'`)
+    .get(...scopeIds, ...scopeIds).c;
   if (openOffers > 0 || openPairs > 0) {
     return send(res, 400, { error: 'cannot delete a user with open exchange offers or matched pairs (demo)' });
   }
+  // An agent with players still under it cannot be deleted — the
+  // downline must be removed (or moved) first.
+  if (target.role === 'agent') {
+    const kids = db.prepare('SELECT COUNT(*) c FROM users WHERE parent_id = ?').get(target.id).c;
+    if (kids > 0) {
+      return send(res, 400, { error: 'cannot delete an agent that still has players — delete or move them first (demo)' });
+    }
+  }
   db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
-  logAdmin(admin, 'user.delete', target.email);
+  logAdmin(staff, 'user.delete', target.email);
   return send(res, 200, { success: true });
 });
 
@@ -529,7 +674,9 @@ route('POST', '/wallet/topup-request', async (req, res) => {
 });
 
 const topupRequestRow = (r, email) => ({
-  id: r.id, userId: r.user_id, userEmail: email || null, amount: r.amount,
+  id: r.id, userId: r.user_id, userEmail: email || null,
+  agentEmail: r.agent_email || null,
+  amount: r.amount,
   status: r.status, note: r.note || null, createdAt: r.created_at,
   decidedAt: r.decided_at || null, decidedBy: r.decided_by || null,
 });
@@ -547,30 +694,37 @@ const ggrSql = (where) => `SELECT COALESCE(-SUM(CASE WHEN type = 'bet_stake' THE
   FROM transactions ${where}`;
 
 route('GET', '/admin/overview', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
-  const totalUsers = db.prepare('SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0').get().c;
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
+  const scopeUsers = ids ? `AND id IN (${ids.map(() => '?').join(',')})` : '';
+  const args = ids || [];
+  const totalUsers = db.prepare(`SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0 ${scopeUsers}`).get(...args).c;
   const activeToday = db.prepare(`
     SELECT COUNT(*) c FROM (
-      SELECT user_id FROM bets WHERE date(created_at) = date('now')
-      UNION SELECT user_id FROM transactions WHERE date(created_at) = date('now')
-    )`).get().c;
-  const turnover = db.prepare('SELECT COALESCE(SUM(stake), 0) s FROM bets').get().s
-    + db.prepare('SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs').get().s;
-  const turnoverToday = db.prepare("SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE date(created_at) = date('now')").get().s
-    + db.prepare("SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs WHERE date(created_at) = date('now')").get().s;
-  const openBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE status = 'open'").get().c;
-  const openExposure = db.prepare("SELECT COALESCE(SUM(potential_return - stake), 0) s FROM bets WHERE status = 'open'").get().s
-    + db.prepare("SELECT COALESCE(SUM(liability), 0) s FROM exchange_pairs WHERE status = 'open'").get().s;
-  const ggr = db.prepare(ggrSql('')).get().ggr;
-  const ggrToday = db.prepare(ggrSql("WHERE date(created_at) = date('now')")).get().ggr;
+      SELECT user_id FROM bets WHERE date(created_at) = date('now') ${scopeBets}
+      UNION SELECT user_id FROM transactions WHERE date(created_at) = date('now') ${scopeBets}
+    )`).get(...args, ...args).c;
+  const turnover = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE 1 = 1 ${scopeBets}`).get(...args).s
+    + db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs WHERE 1 = 1 ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(...args).s;
+  const turnoverToday = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE date(created_at) = date('now') ${scopeBets}`).get(...args).s
+    + db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs WHERE date(created_at) = date('now') ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(...args).s;
+  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).c;
+  const openExposure = db.prepare(`SELECT COALESCE(SUM(potential_return - stake), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s
+    + db.prepare(`SELECT COALESCE(SUM(liability), 0) s FROM exchange_pairs WHERE status = 'open' ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(...args).s;
+  const ggr = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')})` : '')).get(...args).ggr;
+  const ggrToday = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = date('now')` : "WHERE date(created_at) = date('now')")).get(...args).ggr;
   const eventCounts = { live: 0, upcoming: 0, finished: 0 };
   for (const r of db.prepare("SELECT status, COUNT(*) c FROM events WHERE id LIKE 'cbz-%' GROUP BY status").all()) {
     if (r.status in eventCounts) eventCounts[r.status] = r.c;
   }
   const txns = db.prepare(`SELECT t.*, u.email AS user_email FROM transactions t
                             LEFT JOIN users u ON u.id = t.user_id
-                            ORDER BY t.created_at DESC LIMIT 10`).all();
-  const audits = db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT 10').all();
+                            WHERE 1 = 1 ${scopeBets.replace(/user_id/g, 't.user_id')}
+                            ORDER BY t.created_at DESC LIMIT 10`).all(...args);
+  const audits = agents.isMaster(staff)
+    ? db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT 10').all()
+    : db.prepare('SELECT * FROM admin_audit_log WHERE admin_id = ? ORDER BY created_at DESC LIMIT 10').all(staff.id);
   const recentActivity = [
     ...txns.map((t) => ({
       id: t.id, kind: 'txn',
@@ -592,9 +746,14 @@ route('GET', '/admin/overview', (req, res) => {
 });
 
 route('GET', '/admin/users/:id', (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target || target.is_bot) return send(res, 404, { error: 'user not found' });
+  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+    return send(res, 403, { error: 'this account is not in your downline (demo)' });
+  }
+  const parent = target.parent_id ? db.prepare('SELECT email FROM users WHERE id = ?').get(target.parent_id) : null;
+  const targetWithParent = { ...target, parent_email: parent ? parent.email : null };
   const bets = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
                             FROM bets b LEFT JOIN users u ON u.id = b.user_id
                             LEFT JOIN events e ON e.id = b.event_id
@@ -606,7 +765,7 @@ route('GET', '/admin/users/:id', (req, res, params) => {
   const escrowHeld = db.prepare(`SELECT COALESCE(SUM(escrow_held), 0) s FROM exchange_offers
                                   WHERE user_id = ? AND status IN ('open', 'partially_matched')`).get(target.id).s;
   return send(res, 200, {
-    user: adminUserRow(target),
+    user: adminUserRow(targetWithParent),
     bets: bets.map(adminBetRow),
     transactions: txns.map(txnRow),
     exposure: { openStake: exp.openStake, openBets: exp.openBets, maxPayout: exp.maxPayout, escrowHeld },
@@ -614,12 +773,15 @@ route('GET', '/admin/users/:id', (req, res, params) => {
 });
 
 route('PATCH', '/admin/users/:id/limits', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'limits cannot be set on the admin account or internal bot accounts (demo)' });
+  }
+  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+    return send(res, 403, { error: 'you can only set limits for players in your own downline (demo)' });
   }
   const sets = []; const vals = [];
   if ('maxStake' in b) {
@@ -628,6 +790,13 @@ route('PATCH', '/admin/users/:id/limits', async (req, res, params) => {
       return send(res, 400, { error: 'maxStake must be null, 0 (no limit) or an integer 1..1000000' });
     }
     sets.push('max_stake = ?'); vals.push(v === null || v === 0 ? null : v);
+  }
+  if ('maxWin' in b) {
+    const v = b.maxWin;
+    if (v !== null && (!Number.isInteger(v) || (v !== 0 && (v < 1 || v > 10000000)))) {
+      return send(res, 400, { error: 'maxWin must be null, 0 (no limit) or an integer 1..10000000' });
+    }
+    sets.push('max_win = ?'); vals.push(v === null || v === 0 ? null : v);
   }
   if ('vip' in b) {
     if (typeof b.vip !== 'boolean') return send(res, 400, { error: 'vip must be a boolean' });
@@ -640,10 +809,10 @@ route('PATCH', '/admin/users/:id/limits', async (req, res, params) => {
     }
     sets.push('tag = ?'); vals.push(v);
   }
-  if (!sets.length) return send(res, 400, { error: 'nothing to update — send maxStake, vip or tag' });
+  if (!sets.length) return send(res, 400, { error: 'nothing to update — send maxStake, maxWin, vip or tag' });
   db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, target.id);
   const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
-  logAdmin(admin, 'user.limits', `${fresh.email} maxStake=${fresh.max_stake ?? 'none'} vip=${Boolean(fresh.vip)} tag=${fresh.tag ?? ''}`);
+  logAdmin(staff, 'user.limits', `${fresh.email} maxStake=${fresh.max_stake ?? 'none'} maxWin=${fresh.max_win ?? 'none'} vip=${Boolean(fresh.vip)} tag=${fresh.tag ?? ''}`);
   return send(res, 200, { user: adminUserRow(fresh) });
 });
 
@@ -731,14 +900,17 @@ route('POST', '/admin/events/:id/settle', async (req, res, params) => {
 });
 
 route('GET', '/admin/exposure', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
+  const args = ids || [];
   const events = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
   const perEvent = events.map((ev) => {
     const bets = db.prepare(`SELECT COUNT(*) AS openBets, COALESCE(SUM(stake), 0) AS staked,
                               COALESCE(SUM(potential_return - stake), 0) AS maxPayout
-                              FROM bets WHERE event_id = ? AND status = 'open'`).get(ev.id);
+                              FROM bets WHERE event_id = ? AND status = 'open' ${scopeBets}`).get(ev.id, ...args);
     const pairLiability = db.prepare(`SELECT COALESCE(SUM(liability), 0) s FROM exchange_pairs
-                                       WHERE event_id = ? AND status = 'open'`).get(ev.id).s;
+                                       WHERE event_id = ? AND status = 'open' ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(ev.id, ...args).s;
     return {
       eventId: ev.id, label: `${ev.home} vs ${ev.away}`, league: ev.league || null,
       status: ev.status, openBets: bets.openBets, staked: bets.staked,
@@ -759,17 +931,19 @@ route('GET', '/admin/exposure', (req, res) => {
   };
   for (const r of db.prepare(`SELECT b.stake, b.potential_return, u.email FROM bets b
                                JOIN users u ON u.id = b.user_id
-                               WHERE b.status = 'open' AND COALESCE(u.is_bot, 0) = 0`).all()) {
+                               WHERE b.status = 'open' AND COALESCE(u.is_bot, 0) = 0 ${scopeBets.replace(/user_id/g, 'b.user_id')}`).all(...args)) {
     add(r.email, r.stake, r.potential_return - r.stake);
   }
-  for (const r of db.prepare(`SELECT p.stake, p.liability, ub.email AS backer_email, ul.email AS layer_email,
+  for (const r of db.prepare(`SELECT p.stake, p.liability, p.backer_id, p.layer_id, ub.email AS backer_email, ul.email AS layer_email,
                                ub.is_bot AS backer_bot, ul.is_bot AS layer_bot
                                FROM exchange_pairs p
                                LEFT JOIN users ub ON ub.id = p.backer_id
                                LEFT JOIN users ul ON ul.id = p.layer_id
-                               WHERE p.status = 'open'`).all()) {
+                               WHERE p.status = 'open' ${scopeBets.replace(/user_id/g, 'p.backer_id')}`).all(...args)) {
     if (!r.backer_bot) add(r.backer_email, r.stake, r.liability);
-    if (!r.layer_bot) add(r.layer_email, r.liability, r.stake);
+    // The layer side is only counted when the layer is in the viewer's
+    // downline (an agent must never see another branch's exposure).
+    if (!r.layer_bot && (!ids || ids.includes(r.layer_id))) add(r.layer_email, r.liability, r.stake);
   }
   const topBackers = [...backers.values()].sort((a, b) => b.openStake - a.openStake).slice(0, 10);
   return send(res, 200, {
@@ -779,21 +953,31 @@ route('GET', '/admin/exposure', (req, res) => {
 });
 
 route('GET', '/admin/topup-requests', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const status = queryParams(req).get('status');
+  const ids = agents.visibleIds(db, staff);
+  const scope = ids ? `AND t.user_id IN (${ids.map(() => '?').join(',')})` : '';
+  const args = ids || [];
   const rows = (status === 'pending' || status === 'approved' || status === 'rejected')
-    ? db.prepare(`SELECT t.*, u.email AS user_email FROM topup_requests t
-                   LEFT JOIN users u ON u.id = t.user_id WHERE t.status = ? ORDER BY t.created_at DESC`).all(status)
-    : db.prepare(`SELECT t.*, u.email AS user_email FROM topup_requests t
-                   LEFT JOIN users u ON u.id = t.user_id ORDER BY t.created_at DESC`).all();
+    ? db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
+                   LEFT JOIN users u ON u.id = t.user_id
+                   LEFT JOIN users p ON p.id = u.parent_id
+                   WHERE t.status = ? ${scope} ORDER BY t.created_at DESC`).all(status, ...args)
+    : db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
+                   LEFT JOIN users u ON u.id = t.user_id
+                   LEFT JOIN users p ON p.id = u.parent_id
+                   WHERE 1 = 1 ${scope} ORDER BY t.created_at DESC`).all(...args);
   return send(res, 200, rows.map((r) => topupRequestRow(r, r.user_email)));
 });
 
 route('POST', '/admin/topup-requests/:id/approve', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   await readBody(req);
   const request = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(String(params.id || ''));
   if (!request) return send(res, 404, { error: 'top-up request not found' });
+  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, request.user_id)) {
+    return send(res, 403, { error: 'this request is not from your downline (demo)' });
+  }
   if (request.status !== 'pending') {
     return send(res, 400, { error: `only pending requests can be approved (this one is ${request.status})` });
   }
@@ -801,28 +985,31 @@ route('POST', '/admin/topup-requests/:id/approve', async (req, res, params) => {
   if (!target) return send(res, 400, { error: 'user not found' });
   const balance = changeBalance(target, request.amount, 'topup', 'Approved demo top-up request');
   db.prepare('UPDATE topup_requests SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?')
-    .run('approved', nowIso(), admin.email, request.id);
+    .run('approved', nowIso(), staff.email, request.id);
   const fresh = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(request.id);
-  logAdmin(admin, 'topup.approve', `${target.email} +${request.amount}`);
+  logAdmin(staff, 'topup.approve', `${target.email} +${request.amount}`);
   return send(res, 200, { request: topupRequestRow(fresh, target.email), balance });
 });
 
 route('POST', '/admin/topup-requests/:id/reject', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   if (b.note !== undefined && (typeof b.note !== 'string' || b.note.length > 200)) {
     return send(res, 400, { error: 'note must be a string of at most 200 characters' });
   }
   const request = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(String(params.id || ''));
   if (!request) return send(res, 404, { error: 'top-up request not found' });
+  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, request.user_id)) {
+    return send(res, 403, { error: 'this request is not from your downline (demo)' });
+  }
   if (request.status !== 'pending') {
     return send(res, 400, { error: `only pending requests can be rejected (this one is ${request.status})` });
   }
   db.prepare('UPDATE topup_requests SET status = ?, note = ?, decided_at = ?, decided_by = ? WHERE id = ?')
-    .run('rejected', typeof b.note === 'string' ? b.note : request.note, nowIso(), admin.email, request.id);
+    .run('rejected', typeof b.note === 'string' ? b.note : request.note, nowIso(), staff.email, request.id);
   const fresh = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(request.id);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(request.user_id);
-  logAdmin(admin, 'topup.reject', `${target ? target.email : request.user_id} ${request.amount}`);
+  logAdmin(staff, 'topup.reject', `${target ? target.email : request.user_id} ${request.amount}`);
   return send(res, 200, { request: topupRequestRow(fresh, target ? target.email : null) });
 });
 
@@ -891,40 +1078,44 @@ route('POST', '/admin/promotions/:id/grant', async (req, res, params) => {
 });
 
 route('GET', '/admin/reports', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const daysParam = Number(queryParams(req).get('days'));
   const days = daysParam === 7 || daysParam === 30 || daysParam === 90 ? daysParam : 30;
   const startDate = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
+  const ids = agents.visibleIds(db, staff);
+  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
+  const args = ids || [];
   const daily = [];
   for (let i = days - 1; i >= 0; i -= 1) {
     daily.push({ date: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10), turnover: 0, ggr: 0, bets: 0 });
   }
   const byDate = new Map(daily.map((d) => [d.date, d]));
   for (const r of db.prepare(`SELECT date(created_at) AS d, COALESCE(SUM(stake), 0) AS s, COUNT(*) AS c
-                               FROM bets WHERE date(created_at) >= ? GROUP BY d`).all(startDate)) {
+                               FROM bets WHERE date(created_at) >= ? ${scopeBets} GROUP BY d`).all(startDate, ...args)) {
     const row = byDate.get(r.d); if (row) { row.turnover += r.s; row.bets += r.c; }
   }
   for (const r of db.prepare(`SELECT date(created_at) AS d, COALESCE(SUM(stake), 0) AS s
-                               FROM exchange_pairs WHERE date(created_at) >= ? GROUP BY d`).all(startDate)) {
+                               FROM exchange_pairs WHERE date(created_at) >= ? ${scopeBets.replace(/user_id/g, 'backer_id')} GROUP BY d`).all(startDate, ...args)) {
     const row = byDate.get(r.d); if (row) row.turnover += r.s;
   }
   for (const r of db.prepare(`SELECT date(created_at) AS d,
                                COALESCE(-SUM(CASE WHEN type = 'bet_stake' THEN amount END), 0)
                                - COALESCE(SUM(CASE WHEN type = 'bet_win' THEN amount END), 0) AS g
                                FROM transactions WHERE type IN ('bet_stake', 'bet_win')
-                               AND date(created_at) >= ? GROUP BY d`).all(startDate)) {
+                               AND date(created_at) >= ? ${scopeBets} GROUP BY d`).all(startDate, ...args)) {
     const row = byDate.get(r.d); if (row) row.ggr = r.g;
   }
   const netSql = `SELECT u.email AS email,
     COALESCE(SUM(CASE WHEN t.type = 'bet_win' THEN t.amount WHEN t.type = 'bet_stake' THEN t.amount ELSE 0 END), 0) AS net
     FROM transactions t JOIN users u ON u.id = t.user_id
     WHERE t.type IN ('bet_stake', 'bet_win') AND COALESCE(u.is_bot, 0) = 0
+    ${ids ? `AND t.user_id IN (${ids.map(() => '?').join(',')})` : ''}
     AND date(t.created_at) >= ? GROUP BY u.id, u.email`;
   // Net uses signed ledger amounts (bet_stake negative, bet_win
   // positive), so net = SUM(bet_win) + SUM(bet_stake) = wins - stakes.
-  const topWinners = db.prepare(`${netSql} HAVING net > 0 ORDER BY net DESC LIMIT 10`).all(startDate)
+  const topWinners = db.prepare(`${netSql} HAVING net > 0 ORDER BY net DESC LIMIT 10`).all(...args, startDate)
     .map((r) => ({ email: r.email, net: r.net }));
-  const topLosers = db.prepare(`${netSql} HAVING net < 0 ORDER BY net ASC LIMIT 10`).all(startDate)
+  const topLosers = db.prepare(`${netSql} HAVING net < 0 ORDER BY net ASC LIMIT 10`).all(...args, startDate)
     .map((r) => ({ email: r.email, net: r.net }));
   return send(res, 200, { daily, topWinners, topLosers });
 });
@@ -936,6 +1127,9 @@ const SETTING_VALIDATORS = {
   site_max_stake: (v) => Number.isInteger(v) && v >= 1 && v <= 1000000,
   maintenance_mode: (v) => v === 0 || v === 1 || typeof v === 'boolean',
   announcement: (v) => typeof v === 'string' && v.length <= 200,
+  commission_ceiling: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 90,
+  liability_ceiling: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
+  site_max_win: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
 };
 
 route('GET', '/admin/settings', (req, res) => {
@@ -975,6 +1169,503 @@ route('GET', '/admin/audit-log', (req, res) => {
     id: r.id, adminEmail: r.admin_email || null, action: r.action,
     detail: r.detail || null, createdAt: r.created_at,
   })));
+});
+
+// ------------------------------------------------------------ master-admin
+// hierarchy endpoints (research §13). All staff-guarded; master-only
+// routes use requireAdmin, agent-scoped routes use requireStaff +
+// agents.isInDownline() checks. Every amount is virtual demo credits.
+
+// Who am I in the tree — the frontend uses this to pick the master panel
+// vs the agent panel, and to show the agent's own credit/commission.
+route('GET', '/admin/me', (req, res) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const parent = staff.parent_id ? db.prepare('SELECT email FROM users WHERE id = ?').get(staff.parent_id) : null;
+  return send(res, 200, {
+    id: staff.id, email: staff.email, username: staff.username, role: staff.role,
+    parentId: staff.parent_id || null, parentEmail: parent ? parent.email : null,
+    balance: staff.balance, creditLimit: staff.credit_limit || 0,
+    commissionPct: staff.commission_pct || 0,
+    remainingCredit: agents.isMaster(staff) ? null : agents.remainingCredit(db, staff),
+    blocked: Boolean(staff.blocked),
+  });
+});
+
+// ---- Agents (master admin only for create/credit/limits) --------------
+route('GET', '/admin/agents', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const period = queryParams(req).get('period') || agents.currentPeriod();
+  const rows = db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY created_at DESC").all();
+  return send(res, 200, rows.map((a) => {
+    const s = agents.agentStats(db, a, period);
+    const ov = agents.masterOverride(db, a, s.ggr);
+    return { ...s, masterOverride: ov.amount, masterRate: ov.masterRate };
+  }));
+});
+
+// POST /admin/agents — same account creation as POST /admin/users with
+// role 'agent' forced (master only).
+route('POST', '/admin/agents', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  return createAccountRoute(req, res, admin, { ...b, role: 'agent' });
+});
+
+route('GET', '/admin/agents/:id', (req, res, params) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'agent not found' });
+  if (!agents.isMaster(staff) && staff.id !== target.id) {
+    return send(res, 403, { error: 'agents can only view their own record (demo)' });
+  }
+  const period = queryParams(req).get('period') || agents.currentPeriod();
+  const stats = agents.agentStats(db, target, period);
+  const ids = agents.downlineIds(db, target.id);
+  const ph = ids.map(() => '?').join(',');
+  const players = db.prepare(`SELECT u.*, p.email AS parent_email FROM users u
+                               LEFT JOIN users p ON p.id = u.parent_id
+                               WHERE u.id IN (${ph}) AND COALESCE(u.role, 'user') = 'user'
+                               ORDER BY u.created_at DESC`).all(...ids).map(adminUserRow);
+  const bets = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
+                            FROM bets b LEFT JOIN users u ON u.id = b.user_id
+                            LEFT JOIN events e ON e.id = b.event_id
+                            WHERE b.user_id IN (${ph}) ORDER BY b.created_at DESC LIMIT 100`).all(...ids)
+    .map((r) => ({
+      ...betRow(r), userEmail: r.user_email,
+      eventLabel: (r.home && r.away) ? `${r.home} vs ${r.away}` : r.event_id,
+      league: r.league || null,
+    }));
+  const exposurePerEvent = db.prepare(`SELECT b.event_id, e.home, e.away,
+      COUNT(*) AS openBets, COALESCE(SUM(b.stake), 0) AS staked,
+      COALESCE(SUM(b.potential_return - b.stake), 0) AS exposure
+      FROM bets b LEFT JOIN events e ON e.id = b.event_id
+      WHERE b.user_id IN (${ph}) AND b.status = 'open' GROUP BY b.event_id`).all(...ids)
+    .map((r) => ({
+      eventId: r.event_id, label: r.home && r.away ? `${r.home} vs ${r.away}` : r.event_id,
+      openBets: r.openBets, staked: r.staked, exposure: r.exposure,
+    }));
+  const ov = agents.masterOverride(db, target, stats.ggr);
+  return send(res, 200, {
+    agent: { ...stats, masterOverride: ov.amount, masterRate: ov.masterRate },
+    players, bets, exposurePerEvent,
+    settlement: computeSettlement(db, target, period),
+  });
+});
+
+// Credit top-up / top-down for an agent (master only). Top-up moves
+// credits from the master to the agent: the agent's balance grows but
+// can never exceed its credit limit. Top-down pulls credits back.
+route('POST', '/admin/agents/:id/credit', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'agent not found' });
+  const direction = b.direction === 'topdown' ? 'topdown' : 'topup';
+  const amount = Math.floor(Number(b.amount));
+  if (!amount || amount <= 0 || amount > 1000000) {
+    return send(res, 400, { error: 'amount must be an integer 1..1000000 virtual credits' });
+  }
+  const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
+  if (direction === 'topup') {
+    if (target.balance + amount > (target.credit_limit || 0)) {
+      return send(res, 400, { error: 'top-up would exceed the agent credit limit (demo)' });
+    }
+    const balance = changeBalance(target, amount, 'agent_credit', `Agent credit top-up by master${reason ? `: ${reason}` : ''}`);
+    logAdmin(admin, 'agent.credit.topup', `${target.email} +${amount}${reason ? ` — ${reason}` : ''}`);
+    return send(res, 200, { agentId: target.id, email: target.email, balance });
+  }
+  if (amount > target.balance) {
+    return send(res, 400, { error: 'top-down exceeds the agent balance (demo)' });
+  }
+  const balance = changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by master${reason ? `: ${reason}` : ''}`);
+  logAdmin(admin, 'agent.credit.topdown', `${target.email} -${amount}${reason ? ` — ${reason}` : ''}`);
+  return send(res, 200, { agentId: target.id, email: target.email, balance });
+});
+
+// Agent limits (master only): credit limit and commission %. Caps: a
+// commission above the ceiling or above the master's own rate is
+// refused; a credit limit below what the agent already extended is
+// refused.
+route('PATCH', '/admin/agents/:id/limits', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'agent not found' });
+  const sets = []; const vals = [];
+  if ('creditLimit' in b) {
+    const v = b.creditLimit;
+    if (!Number.isInteger(v) || v < 0 || v > 10000000) {
+      return send(res, 400, { error: 'creditLimit must be an integer 0..10000000' });
+    }
+    if (v < agents.creditUsed(db, target.id)) {
+      return send(res, 400, { error: 'credit limit cannot go below the credit already extended (demo)' });
+    }
+    sets.push('credit_limit = ?'); vals.push(v);
+  }
+  if ('commissionPct' in b) {
+    const v = b.commissionPct;
+    if (typeof v !== 'number' || v < 0 || v > 100) {
+      return send(res, 400, { error: 'commissionPct must be a number 0..100' });
+    }
+    if (v > getSetting('commission_ceiling')) {
+      return send(res, 400, { error: `commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling (demo)` });
+    }
+    if (v > (admin.commission_pct || 0)) {
+      return send(res, 400, { error: 'commission cannot exceed the master admin rate (demo)' });
+    }
+    sets.push('commission_pct = ?'); vals.push(v);
+  }
+  if (!sets.length) return send(res, 400, { error: 'nothing to update — send creditLimit or commissionPct' });
+  db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, target.id);
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+  logAdmin(admin, 'agent.limits', `${fresh.email} creditLimit=${fresh.credit_limit} commissionPct=${fresh.commission_pct}`);
+  return send(res, 200, { agent: agents.agentStats(db, fresh) });
+});
+
+// ---- Players (scoped list; creation goes through POST /admin/users) ---
+route('GET', '/admin/players', (req, res) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  const scope = ids ? `AND u.id IN (${ids.map(() => '?').join(',')})` : '';
+  const rows = db.prepare(`SELECT u.*, p.email AS parent_email FROM users u
+                            LEFT JOIN users p ON p.id = u.parent_id
+                            WHERE COALESCE(u.role, 'user') = 'user' AND COALESCE(u.is_bot, 0) = 0 ${scope}
+                            ORDER BY u.created_at DESC`).all(...(ids || []));
+  return send(res, 200, rows.map((u) => {
+    const open = db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(stake), 0) AS stake,
+                              COALESCE(SUM(potential_return - stake), 0) AS exposure
+                              FROM bets WHERE user_id = ? AND status = 'open'`).get(u.id);
+    return { ...adminUserRow(u), agentEmail: u.parent_email || null, openBets: open.n, openStake: open.stake, openExposure: open.exposure };
+  }));
+});
+
+// ---- Settlements & commission ------------------------------------------
+// A weekly statement for one agent, computed live from settled bets
+// (source of truth). commission = round(GGR × rate / 100) once, at the
+// period total. balanceCarriedForward = previous stored period's carried
+// forward + this period's commission (0 when nothing was stored yet).
+function computeSettlement(db, agent, period) {
+  const ids = agents.downlineIds(db, agent.id);
+  const playerIds = db.prepare(`SELECT id FROM users WHERE id IN (${ids.map(() => '?').join(',')}) AND COALESCE(role, 'user') = 'user'`)
+    .all(...ids).map((r) => r.id);
+  const settled = agents.settledStats(db, playerIds, period);
+  const rate = agent.commission_pct || 0;
+  const commission = Math.round(settled.ggr * rate / 100);
+  const prev = db.prepare(`SELECT balance_carried_forward FROM settlements
+                            WHERE agent_id = ? AND period < ? ORDER BY period DESC LIMIT 1`)
+    .get(agent.id, period);
+  const carriedForward = (prev ? prev.balance_carried_forward : 0) + commission;
+  const stored = db.prepare('SELECT * FROM settlements WHERE agent_id = ? AND period = ?').get(agent.id, period);
+  const ov = agents.masterOverride(db, agent, settled.ggr);
+  return {
+    agentId: agent.id, agentEmail: agent.email, period,
+    turnover: settled.turnover, ggr: settled.ggr, settledBets: settled.settledBets,
+    rate, commission, balanceCarriedForward: carriedForward,
+    masterOverride: ov.amount, masterRate: ov.masterRate,
+    generated: Boolean(stored), generatedAt: stored ? stored.created_at : null,
+  };
+}
+
+route('GET', '/admin/settlements', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const period = queryParams(req).get('period') || agents.currentPeriod();
+  const rows = db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY email").all();
+  return send(res, 200, rows.map((a) => computeSettlement(db, a, period)));
+});
+
+route('GET', '/admin/settlements/:agentId', (req, res, params) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
+  if (!target) return send(res, 404, { error: 'agent not found' });
+  if (!agents.isMaster(staff) && staff.id !== target.id) {
+    return send(res, 403, { error: 'agents can only view their own settlement (demo)' });
+  }
+  const period = queryParams(req).get('period') || agents.currentPeriod();
+  const entries = db.prepare('SELECT * FROM commission_entries WHERE agent_id = ? AND period = ? ORDER BY created_at')
+    .all(target.id, period).map((r) => ({
+      id: r.id, period: r.period, sourceBetId: r.source_bet_id || null,
+      ggr: r.ggr, rate: r.rate, amount: r.amount, kind: r.kind,
+      note: r.note || null, createdAt: r.created_at,
+    }));
+  return send(res, 200, { ...computeSettlement(db, target, period), entries });
+});
+
+// Generate (post) a settlement: stores the statement and one commission
+// ledger entry for the period. Idempotent — regenerating replaces the
+// stored statement and its commission entry (reversals are kept: they
+// are separate 'reversal' rows and are never deleted).
+route('POST', '/admin/settlements/:agentId/generate', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
+  if (!target) return send(res, 404, { error: 'agent not found' });
+  const period = typeof b.period === 'string' && agents.periodRange(b.period) ? b.period : agents.currentPeriod();
+  const stmt = computeSettlement(db, target, period);
+  db.prepare(`INSERT INTO settlements (id, agent_id, period, turnover, ggr, rate, commission, balance_carried_forward, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?)
+              ON CONFLICT(agent_id, period) DO UPDATE SET turnover = excluded.turnover, ggr = excluded.ggr,
+                rate = excluded.rate, commission = excluded.commission,
+                balance_carried_forward = excluded.balance_carried_forward, created_at = excluded.created_at`)
+    .run(id('settle'), target.id, period, stmt.turnover, stmt.ggr, stmt.rate, stmt.commission,
+      stmt.balanceCarriedForward, nowIso());
+  db.prepare("DELETE FROM commission_entries WHERE agent_id = ? AND period = ? AND kind = 'commission'")
+    .run(target.id, period);
+  db.prepare(`INSERT INTO commission_entries (id, agent_id, period, source_bet_id, ggr, rate, amount, kind, note, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?)`)
+    .run(id('comm'), target.id, period, null, stmt.ggr, stmt.rate, stmt.commission, 'commission',
+      `Weekly settlement ${period}`, nowIso());
+  logAdmin(admin, 'settlement.generate', `${target.email} ${period} turnover=${stmt.turnover} ggr=${stmt.ggr} commission=${stmt.commission}`);
+  return send(res, 200, { ...computeSettlement(db, target, period), entries: [] });
+});
+
+// CSV export of one agent's settlement (master or the agent itself).
+route('GET', '/admin/settlements/:agentId/export', (req, res, params) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
+  if (!target) return send(res, 404, { error: 'agent not found' });
+  if (!agents.isMaster(staff) && staff.id !== target.id) {
+    return send(res, 403, { error: 'agents can only export their own settlement (demo)' });
+  }
+  const period = queryParams(req).get('period') || agents.currentPeriod();
+  const stmt = computeSettlement(db, target, period);
+  const rows = [
+    ['Agent', 'Period', 'Turnover', 'GGR', 'Rate %', 'Commission', 'Balance carried forward', 'Master override'],
+    [target.email, period, stmt.turnover, stmt.ggr, stmt.rate, stmt.commission, stmt.balanceCarriedForward, stmt.masterOverride],
+  ];
+  const csv = rows.map((r) => r.map((c) => `"${String(c).replace(/"/g, '""')}"`).join(',')).join('\n');
+  res.writeHead(200, {
+    'Content-Type': 'text/csv; charset=utf-8',
+    'Content-Disposition': `attachment; filename="sahara-settlement-${target.email}-${period}.csv"`,
+    'Access-Control-Allow-Origin': '*',
+  });
+  res.end(csv);
+});
+
+// ---- Risk (scoped): per-agent exposure, top selections, liability -----
+// ceiling warning, unsettled-but-finished queue --------------------------
+route('GET', '/admin/risk', (req, res) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  const scopeBets = ids ? `AND b.user_id IN (${ids.map(() => '?').join(',')})` : '';
+  const args = ids || [];
+  const totalExposure = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
+                                     FROM bets b WHERE b.status = 'open' ${scopeBets}`).get(...args).s;
+  const perEvent = db.prepare(`SELECT b.event_id, e.home, e.away, e.status,
+      COUNT(*) AS openBets, COALESCE(SUM(b.stake), 0) AS staked,
+      COALESCE(SUM(b.potential_return - b.stake), 0) AS exposure
+      FROM bets b LEFT JOIN events e ON e.id = b.event_id
+      WHERE b.status = 'open' ${scopeBets} GROUP BY b.event_id ORDER BY exposure DESC`).all(...args)
+    .map((r) => ({
+      eventId: r.event_id, label: r.home && r.away ? `${r.home} vs ${r.away}` : r.event_id,
+      status: r.status, openBets: r.openBets, staked: r.staked, exposure: r.exposure,
+    }));
+  const perAgent = (agents.isMaster(staff)
+    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0").all()
+    : [staff]).map((a) => {
+      const downIds = agents.downlineIds(db, a.id);
+      const open = agents.openExposure(db, downIds);
+      return { agentId: a.id, agentEmail: a.email, ...open };
+    });
+  const topSelections = db.prepare(`SELECT b.event_id, e.home, e.away, b.market, b.selection,
+      COUNT(*) AS bets, COALESCE(SUM(b.stake), 0) AS stake,
+      COALESCE(SUM(b.potential_return), 0) AS potentialPayout,
+      COALESCE(SUM(b.potential_return - b.stake), 0) AS netExposure
+      FROM bets b LEFT JOIN events e ON e.id = b.event_id
+      WHERE b.status = 'open' ${scopeBets}
+      GROUP BY b.event_id, b.market, b.selection ORDER BY stake DESC LIMIT 20`).all(...args)
+    .map((r) => ({
+      eventId: r.event_id, eventLabel: r.home && r.away ? `${r.home} vs ${r.away}` : r.event_id,
+      market: r.market, selection: r.selection, bets: r.bets, stake: r.stake,
+      potentialPayout: r.potentialPayout, netExposure: r.netExposure,
+    }));
+  const unsettledFinished = db.prepare(`SELECT e.id, e.home, e.away,
+      COUNT(b.id) AS openBets, COALESCE(SUM(b.stake), 0) AS openStake
+      FROM events e JOIN bets b ON b.event_id = e.id
+      WHERE e.status = 'finished' AND b.status = 'open' ${scopeBets.replace(/b\.user_id/g, 'b.user_id')}
+      GROUP BY e.id ORDER BY openStake DESC`).all(...args)
+    .map((r) => ({
+      eventId: r.id, label: r.home && r.away ? `${r.home} vs ${r.away}` : r.id,
+      openBets: r.openBets, openStake: r.openStake,
+    }));
+  const ceiling = getSetting('liability_ceiling');
+  return send(res, 200, {
+    totalExposure, liabilityCeiling: ceiling,
+    liabilityWarning: ceiling > 0 && totalExposure >= ceiling * 0.8,
+    liabilityBreached: ceiling > 0 && totalExposure >= ceiling,
+    perEvent, perAgent, topSelections, unsettledFinished,
+  });
+});
+
+// ---- Dashboard: today's book (scoped) ----------------------------------
+route('GET', '/admin/dashboard', (req, res) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
+  const args = ids || [];
+  const today = new Date().toISOString().slice(0, 10);
+  const turnoverToday = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(today, ...args).s;
+  const betsPlaced = db.prepare(`SELECT COUNT(*) c FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(today, ...args).c;
+  const potentialPayout = db.prepare(`SELECT COALESCE(SUM(potential_return), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s;
+  const openLiability = db.prepare(`SELECT COALESCE(SUM(potential_return - stake), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s;
+  const liabilityLive = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
+                                     FROM bets b JOIN events e ON e.id = b.event_id
+                                     WHERE b.status = 'open' AND e.status = 'live' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...args).s;
+  const liabilityPreMatch = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
+                                     FROM bets b JOIN events e ON e.id = b.event_id
+                                     WHERE b.status = 'open' AND e.status = 'upcoming' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...args).s;
+  const ggrToday = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = date('now')` : "WHERE date(created_at) = date('now')")).get(...args).ggr;
+  const trend = [];
+  for (let i = 6; i >= 0; i -= 1) {
+    const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
+    const t = db.prepare(`SELECT COALESCE(SUM(stake), 0) s, COUNT(*) c FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(d, ...args);
+    const g = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = ?` : 'WHERE date(created_at) = ?')).get(...args, d).ggr;
+    trend.push({ date: d, turnover: t.s, bets: t.c, ggr: g });
+  }
+  const topMarkets = db.prepare(`SELECT b.market, COUNT(*) AS bets, COALESCE(SUM(b.stake), 0) AS turnover
+      FROM bets b WHERE date(b.created_at) >= date('now', '-7 days') ${scopeBets}
+      GROUP BY b.market ORDER BY turnover DESC LIMIT 5`).all(...args)
+    .map((r) => ({ market: r.market, bets: r.bets, turnover: r.turnover }));
+  const topPlayers = db.prepare(`SELECT u.email AS email, COUNT(*) AS bets, COALESCE(SUM(b.stake), 0) AS turnover
+      FROM bets b JOIN users u ON u.id = b.user_id
+      WHERE date(b.created_at) = date('now') ${scopeBets.replace(/user_id/g, 'b.user_id')}
+      GROUP BY u.id, u.email ORDER BY turnover DESC LIMIT 5`).all(...args)
+    .map((r) => ({ email: r.email, bets: r.bets, turnover: r.turnover }));
+  const unsettledFinished = db.prepare(`SELECT COUNT(*) c FROM events e JOIN bets b ON b.event_id = e.id
+      WHERE e.status = 'finished' AND b.status = 'open' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...args).c;
+  const leaderboard = (agents.isMaster(staff)
+    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0").all()
+    : [staff]).map((a) => {
+      const s = agents.agentStats(db, a);
+      return {
+        agentId: a.id, agentEmail: a.email, playersCount: s.playersCount,
+        turnover: s.turnover, ggr: s.ggr, openExposure: s.openExposure,
+        commissionEarned: s.commissionEarned,
+      };
+    }).sort((x, y) => y.turnover - x.turnover);
+  return send(res, 200, {
+    turnoverToday, betsPlaced, potentialPayout, openLiability,
+    liabilityLive, liabilityPreMatch, ggrToday,
+    trend, topMarkets, topPlayers, unsettledFinished, leaderboard,
+  });
+});
+
+// ---- Per-agent P&L report (master) --------------------------------------
+route('GET', '/admin/reports/agents', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const period = queryParams(req).get('period') || agents.currentPeriod();
+  const rows = db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY email").all();
+  return send(res, 200, rows.map((a) => {
+    const s = agents.agentStats(db, a, period);
+    const ov = agents.masterOverride(db, a, s.ggr);
+    return {
+      agentId: a.id, agentEmail: a.email, period,
+      playersCount: s.playersCount, turnover: s.turnover,
+      settledTurnover: s.settledTurnover, ggr: s.ggr,
+      commissionPct: s.commissionPct, commissionEarned: s.commissionEarned,
+      masterOverride: ov.amount, openExposure: s.openExposure,
+      balance: s.balance, creditLimit: s.creditLimit, creditUsed: s.creditUsed,
+    };
+  }));
+});
+
+// ---- Manual settle / correct a single bet (master) ----------------------
+// Manual settle: an open bet is settled as won/lost/void when the feed
+// cannot settle it. Correct: a SETTLED bet's result is changed — the
+// balance is adjusted by the difference and a REVERSING commission
+// entry is posted for every agent whose settlement for that period was
+// already generated. History is never edited: the bet keeps its id and
+// the correction is audit-logged with before/after.
+const betPayout = (bet) => (bet.status === 'won' ? Math.round(bet.potential_return)
+  : (bet.status === 'void' || bet.status === 'refunded') ? bet.stake : 0);
+const betGgrContribution = (bet) => bet.stake - betPayout(bet);
+
+route('POST', '/admin/bets/:id/settle', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const result = String(b.result || '').toLowerCase();
+  if (!['won', 'lost', 'void'].includes(result)) {
+    return send(res, 400, { error: 'result must be won, lost or void (demo)' });
+  }
+  const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
+  if (!bet) return send(res, 404, { error: 'bet not found' });
+  if (bet.status !== 'open') {
+    return send(res, 400, { error: `only open bets can be settled manually (this bet is ${bet.status})` });
+  }
+  const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
+  const status = result === 'void' ? 'void' : result;
+  db.prepare("UPDATE bets SET status = ?, settled_at = ? WHERE id = ?").run(status, nowIso(), bet.id);
+  let paid = 0;
+  if (owner) {
+    if (result === 'won') { paid = Math.round(bet.potential_return); changeBalance(owner, paid, 'bet_win', `Bet ${bet.id} manually settled as won by admin`); }
+    if (result === 'void') { paid = bet.stake; changeBalance(owner, paid, 'refund', `Bet ${bet.id} manually settled as void by admin`); }
+  }
+  logAdmin(admin, 'bet.settle', `${bet.id} ${bet.status} -> ${status} paid=${paid}`);
+  const fresh = db.prepare('SELECT * FROM bets WHERE id = ?').get(bet.id);
+  return send(res, 200, { bet: betRow(fresh), paid });
+});
+
+route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const result = String(b.result || '').toLowerCase();
+  const reason = typeof b.reason === 'string' ? b.reason.trim().slice(0, 200) : '';
+  if (!['won', 'lost', 'void'].includes(result)) {
+    return send(res, 400, { error: 'result must be won, lost or void (demo)' });
+  }
+  if (!reason) return send(res, 400, { error: 'reason is required for a correction (demo)' });
+  const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
+  if (!bet) return send(res, 404, { error: 'bet not found' });
+  if (!['won', 'lost', 'void', 'refunded'].includes(bet.status)) {
+    return send(res, 400, { error: `only settled bets can be corrected (this bet is ${bet.status})` });
+  }
+  const newStatus = result === 'void' ? 'void' : result;
+  if (newStatus === bet.status || (newStatus === 'void' && bet.status === 'refunded')) {
+    return send(res, 400, { error: 'correction must change the result (demo)' });
+  }
+  const oldPayout = betPayout(bet);
+  const newBet = { ...bet, status: newStatus };
+  const newPayout = betPayout(newBet);
+  const delta = newPayout - oldPayout;
+  const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
+  if (owner && delta !== 0) {
+    changeBalance(owner, delta, 'correction', `Bet ${bet.id} corrected ${bet.status} -> ${newStatus} by admin: ${reason}`);
+  }
+  db.prepare('UPDATE bets SET status = ?, settled_at = ? WHERE id = ?').run(newStatus, nowIso(), bet.id);
+  // Reversing commission entries: only for agents whose settlement for
+  // the original settlement week was already generated — otherwise the
+  // live computation already reflects the correction.
+  const period = bet.settled_at ? agents.isoWeek(new Date(bet.settled_at)) : agents.currentPeriod();
+  const deltaGgr = betGgrContribution(newBet) - betGgrContribution(bet);
+  if (deltaGgr !== 0 && owner) {
+    let cur = owner;
+    const seen = new Set();
+    while (cur && cur.parent_id && !seen.has(cur.id)) {
+      seen.add(cur.id);
+      const parent = db.prepare('SELECT * FROM users WHERE id = ?').get(cur.parent_id);
+      if (!parent) break;
+      if (parent.role === 'agent' || parent.role === 'admin') {
+        const hasSettlement = db.prepare('SELECT 1 FROM settlements WHERE agent_id = ? AND period = ?')
+          .get(parent.id, period);
+        if (hasSettlement) {
+          const rate = parent.role === 'admin'
+            ? Math.max(0, (parent.commission_pct || 0) - (cur.commission_pct || 0))
+            : (parent.commission_pct || 0);
+          const amount = -Math.round(deltaGgr * rate / 100);
+          if (amount !== 0) {
+            db.prepare(`INSERT INTO commission_entries (id, agent_id, period, source_bet_id, ggr, rate, amount, kind, note, created_at)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)`)
+              .run(id('comm'), parent.id, period, bet.id, deltaGgr, rate, amount, 'reversal',
+                `Correction of bet ${bet.id}: ${reason}`, nowIso());
+          }
+        }
+      }
+      cur = parent;
+      if (parent.role === 'admin') break;
+    }
+  }
+  logAdmin(admin, 'bet.correct', `${bet.id} ${bet.status} -> ${newStatus} delta=${delta} — ${reason}`);
+  const fresh = db.prepare('SELECT * FROM bets WHERE id = ?').get(bet.id);
+  return send(res, 200, { bet: betRow(fresh), delta });
 });
 
 // ---- sports events + betting (demo API surface; the frontend opens an
@@ -1032,9 +1723,13 @@ route('POST', '/bets', async (req, res) => {
   const limitErr = stakeLimitError(user, stakeInt);
   if (limitErr) return send(res, limitErr.status, { error: limitErr.error });
   if (stakeInt > user.balance) return send(res, 400, { error: 'Insufficient virtual balance — top up demo credits first' });
+  const potentialReturn = Math.round(stakeInt * sel.odds * 100) / 100;
+  if (user.max_win != null && potentialReturn > user.max_win) {
+    return send(res, 400, { error: `potential win exceeds your per-account max win of ${user.max_win} virtual credits` });
+  }
   const bet = {
     id: id('bet'), user_id: user.id, event_id: ev.id, market: mkt.name, selection: sel.name,
-    odds: sel.odds, stake: stakeInt, potential_return: Math.round(stakeInt * sel.odds * 100) / 100,
+    odds: sel.odds, stake: stakeInt, potential_return: potentialReturn,
     status: 'open', created_at: nowIso(), settled_at: null,
   };
   db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)

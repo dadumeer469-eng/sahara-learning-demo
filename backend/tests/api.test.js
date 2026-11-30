@@ -283,6 +283,14 @@ test('delete refuses a user with open bets, and deletes a clean user', async () 
   assert.equal(refused.status, 400);
   // Settle the bet by reporting the match Complete, then deletion works.
   ingest(fakeRealPayload({ matchId: 880003, state: 'Complete', status: 'Real Alpha won by 10 runs' }));
+  // Hierarchy rule: delete needs a zero balance too — deduct the
+  // remaining credits first (the bettor still holds 5000 - 100 + winnings).
+  const detail = await call('GET', `/admin/users/${uid}`, null, adminToken);
+  assert.equal(detail.status, 200);
+  const bal = detail.data.user.balance;
+  assert.ok(bal > 0);
+  const deducted = await call('POST', '/admin/deduct', { userId: uid, amount: bal }, adminToken);
+  assert.equal(deducted.status, 200);
   const deleted = await call('DELETE', `/admin/users/${uid}`, null, adminToken);
   assert.equal(deleted.status, 200);
   assert.equal(deleted.data.success, true);
