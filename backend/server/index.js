@@ -1941,6 +1941,98 @@ const pruneScraped = () => {
   db.prepare('DELETE FROM scraped_rates WHERE updated_at < ?').run(cutoff);
 };
 
+// ---- multi-sport live feed (GET /sports/live-all) ----------------------
+// The scraper does not send a sport field yet (a later scraper update
+// will); until then the sport is inferred from the stored snapshot only —
+// nothing is invented, only what the scraper stored is served.
+// Heuristic, in order (documented so the frontend can rely on it):
+//  1. data.sport, when present and one of cricket|football|tennis|other,
+//     is trusted as-is.
+//  2. Tennis: player names are stored "Surname, Firstname" ("Rencheli, A").
+//     A comma in BOTH names is a strong signal; one comma plus a
+//     tennis-like league/title (ATP/WTA/Challenger/ITF/Open/tennis) is
+//     enough.
+//  3. Football: league/title matches a known football competition
+//     (Serie A/B, Premier League, La Liga, Bundesliga, Ligue 1, Champions
+//     League, Europa League, FA Cup) or either side is a known football
+//     club (short list below — e.g. AC Milan makes Cagliari vs AC Milan
+//     football).
+//  4. Cricket: league/title mentions a cricket format/competition
+//     (Test/ODI/T20/IPL/BBL/PSL/Hundred/Shield/Championship/Trophy/Cup)
+//     or either side is a known cricket team (national sides + common
+//     domestic/franchise sides).
+//  5. Anything ambiguous defaults to 'other' rather than guessing wrong
+//     (e.g. a "Cup" league with no recognisable team is not forced into
+//     cricket). The two known live cases are covered explicitly by the
+//     lists above: New Zealand vs India -> cricket, Cagliari vs AC Milan
+//     -> football.
+const SPORTS = ['cricket', 'football', 'tennis', 'other'];
+const FOOTBALL_CLUBS = [
+  'ac milan', 'inter', 'juventus', 'napoli', 'roma', 'lazio', 'atalanta',
+  'cagliari', 'real madrid', 'barcelona', 'atletico madrid', 'sevilla',
+  'valencia', 'manchester united', 'manchester city', 'liverpool',
+  'arsenal', 'chelsea', 'tottenham', 'bayern munich',
+  'borussia dortmund', 'paris saint-germain', 'psg', 'ajax', 'porto',
+  'benfica', 'celtic', 'rangers',
+];
+const CRICKET_TEAMS = [
+  'new zealand', 'india', 'australia', 'england', 'pakistan',
+  'south africa', 'bangladesh', 'sri lanka', 'west indies', 'zimbabwe',
+  'ireland', 'afghanistan', 'netherlands', 'scotland', 'nepal', 'usa',
+  'mumbai indians', 'chennai super kings', 'royal challengers bengaluru',
+  'kolkata knight riders', 'delhi capitals', 'punjab kings',
+  'rajasthan royals', 'sunrisers hyderabad', 'lucknow super giants',
+  'gujarat titans', 'abu dhabi knight riders', 'mi emirates',
+  'desert vipers', 'sharjah warriors', 'dubai capitals',
+  'gulf giants', 'lahore qalandars', 'karachi kings',
+  'islamabad united', 'peshawar zalmi', 'quetta gladiators',
+  'multan sultans',
+];
+const hasCommaName = (name) => typeof name === 'string' && name.includes(',');
+const nameMatches = (name, list) => {
+  const n = String(name || '').trim().toLowerCase();
+  return list.some((t) => n === t || n.includes(t) || t.includes(n) && n.length > 3);
+};
+const inferSport = (snapshot) => {
+  const d = snapshot || {};
+  if (SPORTS.includes(d.sport)) return d.sport;
+  const home = String(d.home || '');
+  const away = String(d.away || '');
+  const league = String(d.league || '');
+  const title = String(d.title || '');
+  const leagueTitle = `${league} ${title}`;
+  // Tennis: "Surname, Firstname" player names.
+  const commas = (hasCommaName(home) ? 1 : 0) + (hasCommaName(away) ? 1 : 0);
+  if (commas >= 2) return 'tennis';
+  if (commas === 1 && /atp|wta|challenger|\bitf\b|tennis|grand slam|\bopen\b/i.test(leagueTitle)) return 'tennis';
+  // Football: known competition or known club.
+  if (/serie\s*[ab]?|premier league|la liga|bundesliga|ligue\s*1|champions league|europa|fa cup|copa del rey|eredivisie|primeira liga/i.test(leagueTitle)) return 'football';
+  if (nameMatches(home, FOOTBALL_CLUBS) || nameMatches(away, FOOTBALL_CLUBS)) return 'football';
+  // Cricket: known format/competition or known team.
+  if (/trophy|\bcup\b|\btest\b|\bodi\b|t20|ipl|\bbbl\b|\bpsl\b|hundred|shield|championship|super smash|big bash/i.test(leagueTitle)) return 'cricket';
+  if (nameMatches(home, CRICKET_TEAMS) || nameMatches(away, CRICKET_TEAMS)) return 'cricket';
+  return 'other';
+};
+
+const liveAllRow = (r) => {
+  const base = scrapedRow(r);
+  const data = base.data;
+  return {
+    matchKey: base.matchKey,
+    home: base.home,
+    away: base.away,
+    title: typeof data.title === 'string' && data.title ? data.title : null,
+    sport: inferSport(data),
+    league: typeof data.league === 'string' && data.league ? data.league : null,
+    venue: typeof data.venue === 'string' && data.venue ? data.venue : null,
+    receivedAt: base.receivedAt,
+    ageSec: base.ageSec,
+    matchOdds: data.matchOdds && typeof data.matchOdds === 'object' ? data.matchOdds : null,
+    data,
+  };
+};
+const SPORT_ORDER = { cricket: 0, football: 1, tennis: 2, other: 3 };
+
 route('POST', '/api/scraped-rates', async (req, res) => {
   if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
     return send(res, 401, { error: 'missing or wrong X-Scraper-Key' });
@@ -1981,6 +2073,20 @@ route('GET', '/api/scraped-rates/:key', (req, res, params) => {
     .get(String(params.key || '').toLowerCase());
   if (!row) return send(res, 404, { error: 'no scraped snapshot for this match' });
   return send(res, 200, scrapedRow(row));
+});
+
+// Public multi-sport live feed: latest scraped snapshot per match, with
+// an inferred sport per match (see inferSport above). Same 2h lazy prune
+// as GET /api/scraped-rates. Sorted cricket first, then football, tennis,
+// other; freshest first within a sport. No auth (public read, same as
+// GET /api/scraped-rates). Only serves what the scraper stored — no
+// invented odds, scores or matches.
+route('GET', '/sports/live-all', (req, res) => {
+  pruneScraped();
+  const rows = db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all();
+  const feed = rows.map(liveAllRow);
+  feed.sort((a, b) => (SPORT_ORDER[a.sport] - SPORT_ORDER[b.sport]) || (a.ageSec - b.ageSec));
+  return send(res, 200, feed);
 });
 
 // ---- LIVE cricket — REAL matches only (Crex feed, see realdata.js)
@@ -2143,4 +2249,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, realdata };
+module.exports = { server, realdata, inferSport };
