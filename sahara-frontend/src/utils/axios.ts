@@ -126,5 +126,12 @@ export const endpoints = {
     },
     recently: {
         get: '/dashboard/get-recentlygames'
+    },
+    admin: {
+        stats: '/admin/stats',
+        users: '/admin/users',
+        bets: '/admin/bets',
+        transactions: '/admin/transactions',
+        topup: '/admin/topup'
     }
 };

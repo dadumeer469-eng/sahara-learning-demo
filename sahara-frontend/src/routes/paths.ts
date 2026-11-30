@@ -40,5 +40,6 @@ export const paths = {
     promotions: '/promotions',
     contact_us: '/contact-us',
     turbogame: '/turbogame',
-    italianlottery: '/italianlottery'
+    italianlottery: '/italianlottery',
+    admin: '/admin'
 };

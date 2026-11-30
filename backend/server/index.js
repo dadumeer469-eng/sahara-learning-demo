@@ -52,7 +52,7 @@ function publicUser(u) {
     id: u.id, email: u.email, username: u.username,
     firstname: u.firstname, lastname: u.lastname,
     displayName: `${u.firstname || ''} ${u.lastname || ''}`.trim() || u.username,
-    country: u.country, currency: u.currency, role: 'user',
+    country: u.country, currency: u.currency, role: u.role || 'user',
     balance: u.balance, // virtual play credits
     isVirtualAccount: true,
     createdAt: u.created_at,
@@ -68,6 +68,14 @@ function getUser(req) {
 function requireUser(req, res) {
   const user = getUser(req);
   if (!user) { send(res, 401, { error: 'Unauthorized — login required (demo auth)' }); return null; }
+  return user;
+}
+
+// Admin guard: the role is read from the users table (server-side), never
+// from the token payload or anything the client sends. Non-admins get 403.
+function requireAdmin(req, res) {
+  const user = requireUser(req, res); if (!user) return null;
+  if (user.role !== 'admin') { send(res, 403, { error: 'Admin access required (demo)' }); return null; }
   return user;
 }
 
@@ -237,6 +245,78 @@ route('POST', '/users/getTransaction', myTransactions); // exact frontend endpoi
 route('POST', '/users/mailsend', async (req, res) => {
   await readBody(req);
   return send(res, 200, { success: true, mocked: true, note: 'Demo: no email is actually sent.' });
+});
+
+// ---- ADMIN PANEL (DEMO ONLY — virtual play credits, no real money) ------
+// Every route here requires a logged-in user whose users.role is 'admin'
+// (requireAdmin, server-side). The demo admin account is seeded in
+// server/db.js: admin@sahara.local / admin1234 — see ADMIN.md.
+route('GET', '/admin/stats', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const users = db.prepare('SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0').get().c;
+  const openBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE status = 'open'").get().c;
+  const settledBets = db.prepare("SELECT COUNT(*) c FROM bets WHERE status IN ('won', 'lost')").get().c;
+  const totalStaked = db.prepare('SELECT COALESCE(SUM(stake), 0) s FROM bets').get().s;
+  const totalTopup = db.prepare("SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE type = 'topup'").get().s;
+  const totalBalance = db.prepare('SELECT COALESCE(SUM(balance), 0) s FROM users WHERE COALESCE(is_bot, 0) = 0').get().s;
+  const eventCounts = { live: 0, upcoming: 0, finished: 0 };
+  for (const r of db.prepare('SELECT status, COUNT(*) c FROM events GROUP BY status').all()) {
+    if (r.status in eventCounts) eventCounts[r.status] = r.c;
+  }
+  return send(res, 200, {
+    users, openBets, settledBets, totalStaked, totalTopup, totalBalance,
+    events: eventCounts, poller: realdata.status(),
+    currency: 'DEMO', virtual: true,
+  });
+});
+
+route('GET', '/admin/users', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  // Internal exchange liquidity bots (is_bot = 1) are not people — excluded.
+  const rows = db.prepare(`SELECT id, email, username, balance, COALESCE(role, 'user') AS role, created_at
+                            FROM users WHERE COALESCE(is_bot, 0) = 0 ORDER BY created_at DESC`).all();
+  return send(res, 200, rows.map((u) => ({
+    id: u.id, email: u.email, username: u.username,
+    balance: u.balance, role: u.role, createdAt: u.created_at,
+  })));
+});
+
+route('GET', '/admin/bets', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const rows = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
+                            FROM bets b
+                            LEFT JOIN users u ON u.id = b.user_id
+                            LEFT JOIN events e ON e.id = b.event_id
+                            ORDER BY b.created_at DESC LIMIT 500`).all();
+  return send(res, 200, rows.map((r) => ({
+    ...betRow(r), userEmail: r.user_email,
+    eventLabel: (r.home && r.away) ? `${r.home} vs ${r.away}` : r.event_id,
+    league: r.league || null,
+  })));
+});
+
+route('GET', '/admin/transactions', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const rows = db.prepare(`SELECT t.*, u.email AS user_email
+                            FROM transactions t
+                            LEFT JOIN users u ON u.id = t.user_id
+                            WHERE COALESCE(u.is_bot, 0) = 0
+                            ORDER BY t.created_at DESC LIMIT 500`).all();
+  return send(res, 200, rows.map((r) => ({ ...txnRow(r), userEmail: r.user_email })));
+});
+
+route('POST', '/admin/topup', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
+  if (!target) return send(res, 404, { error: 'user not found' });
+  if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts (demo)' });
+  const amount = Math.floor(Number(b.amount));
+  if (!amount || amount <= 0 || amount > 100000) {
+    return send(res, 400, { error: 'amount must be 1..100000 virtual credits' });
+  }
+  const balance = changeBalance(target, amount, 'topup', 'Admin demo top-up of play credits (no real payment)');
+  return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
 // ---- sports events + betting (demo API surface; the frontend opens an

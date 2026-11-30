@@ -3,7 +3,10 @@
 // built on node:crypto. Demo secret only; this is a local learning project.
 const crypto = require('node:crypto');
 
-const JWT_SECRET = process.env.SAHARA_JWT_SECRET || 'demo-secret-for-local-learning-only';
+const JWT_SECRET = process.env.JWT_SECRET || process.env.SAHARA_JWT_SECRET || 'demo-secret-for-local-learning-only';
+// NOTE: Railway hosts this backend with JWT_SECRET set; SAHARA_JWT_SECRET is
+// kept as a fallback so older local setups keep working. The dev fallback
+// above is used only when neither is set (local learning only).
 const TOKEN_TTL_SECONDS = 3 * 24 * 3600; // ~3 days, like the template expects
 
 function hashPassword(password) {
@@ -27,6 +30,7 @@ function signToken(user) {
   const now = Math.floor(Date.now() / 1000);
   const payload = b64url(JSON.stringify({
     sub: user.id, id: user.id, email: user.email, username: user.username,
+    role: user.role || 'user',
     iat: now, exp: now + TOKEN_TTL_SECONDS,
   }));
   const sig = crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${payload}`).digest('base64url');

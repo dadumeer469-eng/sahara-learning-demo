@@ -5,6 +5,7 @@ import { extraRoutes } from './extra';
 
 import { authRoutes } from './auth';
 import { sportsRoutes } from './sports';
+import { adminRoutes } from './admin';
 import { openGames } from './opengame';
 
 // ----------------------------------------------------------------------
@@ -22,6 +23,9 @@ export default function Router() {
 
         // Sports routes
         ...sportsRoutes,
+
+        // Admin routes
+        ...adminRoutes,
 
         // Open Game routes
         ...openGames,

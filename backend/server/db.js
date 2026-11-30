@@ -113,6 +113,14 @@ if (!userCols.includes('is_bot')) {
   db.exec('ALTER TABLE users ADD COLUMN is_bot INTEGER NOT NULL DEFAULT 0');
 }
 
+// Migration: users.role — 'user' (default) or 'admin'. The admin panel
+// (GET /admin/*, POST /admin/topup — see server/index.js requireAdmin)
+// requires role 'admin'; the role is enforced server-side from this column,
+// never from anything the client claims.
+if (!userCols.includes('role')) {
+  db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
+}
+
 // NOTE (2026-11-30, Meer's order): the hand-seeded fake fixtures are no
 // longer seeded at all. The events table is populated ONLY by the real
 // Cricbuzz feed poller (server/realdata.js, ids "cbz-*").
@@ -128,6 +136,18 @@ if (!demoExists) {
               VALUES (?,?,?,?,?,?,?)`)
     .run('txn-seed-demo', 'user-demo', 'bonus', 10000, 10000,
       'Welcome play credits (virtual, demo only)', new Date().toISOString());
+}
+
+// Seed a demo ADMIN account for the admin panel (/admin):
+// admin@sahara.local / admin1234, 0 play credits, role 'admin'.
+// DEMO ONLY — see ADMIN.md at the repo root. Never give this account
+// real money or real user data; the whole site is virtual credits only.
+const adminExists = db.prepare('SELECT id FROM users WHERE email = ?').get('admin@sahara.local');
+if (!adminExists) {
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('user-admin', 'admin@sahara.local', 'admin', 'Admin', 'Sahara', 'PK', 'DEMO',
+      hashPassword('admin1234'), 0, 'admin', new Date().toISOString());
 }
 
 // Exchange liquidity bots (DEMO ONLY — see server/exchange.js). A fresh
