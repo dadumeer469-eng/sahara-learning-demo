@@ -314,17 +314,6 @@ route('GET', '/wallet', (req, res) => {
     note: 'Play credits only — not real money, cannot be withdrawn.' });
 });
 
-route('POST', '/wallet/topup', async (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
-  const b = await readBody(req);
-  const amount = Math.floor(Number(b.amount));
-  if (!amount || amount <= 0 || amount > 100000) {
-    return send(res, 400, { error: 'amount must be 1..100000 virtual credits' });
-  }
-  const balance = changeBalance(user, amount, 'topup', 'Demo top-up of play credits (no real payment)');
-  return send(res, 200, { balance, currency: 'DEMO', virtual: true });
-});
-
 const myTransactions = (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   const rows = db.prepare('SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC').all(user.id);
@@ -583,6 +572,55 @@ route('POST', '/admin/deduct', async (req, res) => {
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
+// POST /admin/users/:id/credit — the admin panel's single add/withdraw
+// endpoint (2026-12-01: user self top-up is gone, money moves ONLY
+// through the admin panel). Body {amount, reason?}: a positive amount
+// ADDS funds, a negative amount WITHDRAWS them. Master admin: any
+// player or agent. An agent: only players in its own downline, and an
+// add must fit its remaining credit (child credit can never exceed the
+// parent's — research §1). Guards: a withdrawal can never take a
+// balance below 0; topping up an agent can never exceed that agent's
+// credit limit; the admin account and internal bots are never targets.
+// Every call writes a wallet transaction row (via changeBalance) and an
+// audit-log entry with before/after balances.
+route('POST', '/admin/users/:id/credit', async (req, res, params) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const b = await readBody(req);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'user not found' });
+  if (target.role === 'admin' || target.is_bot) {
+    return send(res, 400, { error: 'cannot adjust the admin account or internal bot accounts (demo)' });
+  }
+  const amount = b.amount;
+  if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 1000000) {
+    return send(res, 400, { error: 'amount must be a non-zero integer -1000000..1000000 virtual credits' });
+  }
+  const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
+  if (!agents.isMaster(staff)) {
+    if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
+      return send(res, 403, { error: 'you can only adjust players in your own downline (demo)' });
+    }
+    if (amount > 0 && amount > agents.remainingCredit(db, staff)) {
+      return send(res, 400, { error: 'amount exceeds your remaining credit limit (demo)' });
+    }
+  } else if (target.role === 'agent' && amount > 0) {
+    // Master topping up an agent: balance can never exceed the agent's
+    // credit limit (same cap as POST /admin/agents/:id/credit).
+    if (target.balance + amount > (target.credit_limit || 0)) {
+      return send(res, 400, { error: 'top-up would exceed the agent credit limit (demo)' });
+    }
+  }
+  if (amount < 0 && -amount > target.balance) {
+    return send(res, 400, { error: 'withdrawal exceeds the user balance — balance cannot go below 0' });
+  }
+  const before = target.balance;
+  const balance = changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
+    `Admin credit adjustment by ${staff.email}${reason ? `: ${reason}` : ''}`);
+  logAdmin(staff, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
+    `${target.email} ${amount > 0 ? '+' : ''}${amount} (balance ${before} -> ${balance})${reason ? ` — ${reason}` : ''}`);
+  return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
+});
+
 // DELETE /admin/users/:id — delete a user. Refuses the admin account and
 // internal bots (403), and any user with open bets or open exchange
 // exposure (400). Only the user row is removed; the user's wallet
@@ -636,50 +674,147 @@ route('DELETE', '/admin/users/:id', async (req, res, params) => {
   return send(res, 200, { success: true });
 });
 
+// POST /admin/users/:id/role — role promotion / demotion (2026-12-01).
+// Master admin only. Body {role, parentId?, commissionPct?, creditLimit?}
+// where role is one of player | agent | master_admin (stored as user /
+// agent / admin). Rules (MASTER_ADMIN_RESEARCH.md §1/§13):
+//  - player -> agent: parent defaults to the acting master admin;
+//    commissionPct must be <= the parent's commission AND <= the
+//    commission_ceiling setting; creditLimit must be <= the parent's
+//    remaining credit (master is uncapped, so this binds only when a
+//    non-master parent exists).
+//  - -> master_admin: creates an ADDITIONAL root admin (parent NULL).
+//    The response says so plainly.
+//  - agent -> player (demotion): refused with 400 while the agent still
+//    has downline players/agents, open bets/offers, or a non-zero
+//    balance (mirrors the DELETE guards).
+//  - a master admin is never demoted through this endpoint, and nobody
+//    can change their own role. Every change writes an audit-log entry
+//    with the before/after role.
+route('POST', '/admin/users/:id/role', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  if (!target) return send(res, 404, { error: 'user not found' });
+  if (target.is_bot) {
+    return send(res, 400, { error: 'cannot change the role of internal bot accounts (demo)' });
+  }
+  if (target.id === admin.id) {
+    return send(res, 400, { error: 'you cannot change your own role (demo)' });
+  }
+  const want = String(b.role || '').toLowerCase();
+  const roleMap = { player: 'user', agent: 'agent', master_admin: 'admin' };
+  if (!roleMap[want]) {
+    return send(res, 400, { error: 'role must be one of player, agent, master_admin (demo)' });
+  }
+  const newRole = roleMap[want];
+  const oldRole = target.role || 'user';
+  if (newRole === oldRole) {
+    return send(res, 400, { error: `user is already a ${want} (demo)` });
+  }
+  if (oldRole === 'admin') {
+    return send(res, 400, { error: 'a master admin cannot be demoted (demo)' });
+  }
+  const ceiling = getSetting('commission_ceiling');
+
+  if (newRole === 'agent') {
+    // Parent defaults to the acting master admin; a named parent must
+    // be that same master admin (agents sit directly under the master —
+    // sub-agents are a later phase, research §13).
+    if (b.parentId !== undefined && b.parentId !== null && String(b.parentId) !== admin.id) {
+      return send(res, 400, { error: 'an agent\'s parent must be the acting master admin (demo)' });
+    }
+    const commissionPct = b.commissionPct === undefined ? (target.commission_pct || 0) : b.commissionPct;
+    if (typeof commissionPct !== 'number' || commissionPct < 0 || commissionPct > 100) {
+      return send(res, 400, { error: 'commissionPct must be a number 0..100' });
+    }
+    if (commissionPct > ceiling) {
+      return send(res, 400, { error: `agent commission cannot exceed the ${ceiling}% ceiling (demo)` });
+    }
+    if (commissionPct > (admin.commission_pct || 0)) {
+      return send(res, 400, { error: 'agent commission cannot exceed the parent commission (demo)' });
+    }
+    const creditLimit = b.creditLimit === undefined ? (target.credit_limit || 0) : b.creditLimit;
+    if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
+      return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 virtual credits' });
+    }
+    if (creditLimit > agents.remainingCredit(db, admin)) {
+      return send(res, 400, { error: 'credit limit exceeds the parent remaining credit (demo)' });
+    }
+    db.prepare("UPDATE users SET role = 'agent', parent_id = ?, commission_pct = ?, credit_limit = ? WHERE id = ?")
+      .run(admin.id, commissionPct, creditLimit, target.id);
+    logAdmin(admin, 'user.role.promote',
+      `${target.email} ${oldRole} -> agent (parent ${admin.email}, commission ${commissionPct}%, credit limit ${creditLimit})`);
+    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+    return send(res, 200, { user: publicUser(fresh) });
+  }
+
+  if (newRole === 'admin') {
+    const commissionPct = b.commissionPct === undefined ? (admin.commission_pct || 0) : b.commissionPct;
+    if (typeof commissionPct !== 'number' || commissionPct < 0 || commissionPct > 100) {
+      return send(res, 400, { error: 'commissionPct must be a number 0..100' });
+    }
+    if (commissionPct > ceiling) {
+      return send(res, 400, { error: `commission cannot exceed the ${ceiling}% ceiling (demo)` });
+    }
+    const creditLimit = b.creditLimit === undefined ? (target.credit_limit || 0) : b.creditLimit;
+    if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
+      return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 virtual credits' });
+    }
+    db.prepare("UPDATE users SET role = 'admin', parent_id = NULL, commission_pct = ?, credit_limit = ? WHERE id = ?")
+      .run(commissionPct, creditLimit, target.id);
+    logAdmin(admin, 'user.role.promote', `${target.email} ${oldRole} -> master_admin (additional root admin)`);
+    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+    return send(res, 200, {
+      user: publicUser(fresh),
+      note: 'Additional root admin created — this account now has full master-admin access (demo).',
+    });
+  }
+
+  // Demotion: agent -> player. Same guards as DELETE (research §5/§13):
+  // no downline, no balance, no open bets, no open exchange exposure.
+  const kids = db.prepare('SELECT COUNT(*) c FROM users WHERE parent_id = ?').get(target.id).c;
+  if (kids > 0) {
+    return send(res, 400, { error: 'cannot demote an agent that still has players or agents under it — move or delete them first (demo)' });
+  }
+  if (target.balance > 0) {
+    return send(res, 400, { error: 'cannot demote an agent with a remaining balance — withdraw it first (demo)' });
+  }
+  const scopeIds = agents.downlineIds(db, target.id);
+  const ph = scopeIds.map(() => '?').join(',');
+  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE user_id IN (${ph}) AND status IN ('open', 'pending')`).get(...scopeIds).c;
+  if (openBets > 0) {
+    return send(res, 400, { error: 'cannot demote an agent with open bets (demo)' });
+  }
+  const openOffers = db.prepare(`SELECT COUNT(*) c FROM exchange_offers
+                                  WHERE user_id IN (${ph}) AND (status IN ('open', 'partially_matched') OR escrow_held > 0)`)
+    .get(...scopeIds).c;
+  const openPairs = db.prepare(`SELECT COUNT(*) c FROM exchange_pairs
+                                 WHERE (backer_id IN (${ph}) OR layer_id IN (${ph})) AND status = 'open'`)
+    .get(...scopeIds, ...scopeIds).c;
+  if (openOffers > 0 || openPairs > 0) {
+    return send(res, 400, { error: 'cannot demote an agent with open exchange offers or matched pairs (demo)' });
+  }
+  db.prepare("UPDATE users SET role = 'user', commission_pct = 0, credit_limit = 0 WHERE id = ?").run(target.id);
+  logAdmin(admin, 'user.role.demote', `${target.email} agent -> player`);
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+  return send(res, 200, { user: publicUser(fresh) });
+});
+
 // ---- NEW ADMIN PANEL endpoints (overview, limits, void, markets,
-//      exposure, top-up requests, promotions, reports, settings, audit)
-//      All admin-only (requireAdmin) except GET /api/settings (public)
-//      and POST /wallet/topup-request (logged-in user, not admin).
+//      exposure, promotions, reports, settings, audit)
+//      All admin-only (requireAdmin) except GET /api/settings (public).
+//      User self top-up is REMOVED (2026-12-01, owner's order): money
+//      moves ONLY through the admin panel — POST /admin/users/:id/credit
+//      (any user), POST /admin/agents/:id/credit (agents), POST
+//      /admin/topup (add) and POST /admin/deduct (subtract). The old
+//      POST /wallet/topup and POST /wallet/topup-request routes and the
+//      /admin/topup-requests approve/reject flow were deleted with it;
+//      the topup_requests table is left in place (harmless) for history.
 
 // Public settings — the frontend reads limits/maintenance/announcement
 // without logging in. Same shape as GET /admin/settings.
 route('GET', '/api/settings', (req, res) => send(res, 200, getSettings()));
-
-// User-side entry point for a demo top-up: the user asks, the admin
-// approves (POST /admin/topup-requests/:id/approve) or rejects it.
-route('POST', '/wallet/topup-request', async (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
-  if (user.role === 'admin') {
-    return send(res, 403, { error: 'admins do not request demo top-ups' });
-  }
-  const b = await readBody(req);
-  const amount = b.amount;
-  if (!Number.isInteger(amount) || amount < 1 || amount > 100000) {
-    return send(res, 400, { error: 'amount must be an integer 1..100000 virtual credits' });
-  }
-  const pending = db.prepare("SELECT id FROM topup_requests WHERE user_id = ? AND status = 'pending'").get(user.id);
-  if (pending) {
-    return send(res, 400, { error: 'you already have a pending top-up request (demo)' });
-  }
-  const request = {
-    id: id('topup-req'), user_id: user.id, amount,
-    status: 'pending', note: typeof b.note === 'string' ? b.note.slice(0, 200) : null,
-    created_at: nowIso(), decided_at: null, decided_by: null,
-  };
-  db.prepare(`INSERT INTO topup_requests (id, user_id, amount, status, note, created_at, decided_at, decided_by)
-              VALUES (?,?,?,?,?,?,?,?)`)
-    .run(request.id, request.user_id, request.amount, request.status, request.note,
-      request.created_at, request.decided_at, request.decided_by);
-  return send(res, 201, { request: topupRequestRow(request, user.email) });
-});
-
-const topupRequestRow = (r, email) => ({
-  id: r.id, userId: r.user_id, userEmail: email || null,
-  agentEmail: r.agent_email || null,
-  amount: r.amount,
-  status: r.status, note: r.note || null, createdAt: r.created_at,
-  decidedAt: r.decided_at || null, decidedBy: r.decided_by || null,
-});
 const promoRow = (r) => ({
   id: r.id, title: r.title, description: r.description || null,
   bonusAmount: r.bonus_amount, active: Boolean(r.active),
@@ -950,67 +1085,6 @@ route('GET', '/admin/exposure', (req, res) => {
     totalExposure: perEvent.reduce((s, e) => s + e.exposure, 0),
     perEvent, topBackers,
   });
-});
-
-route('GET', '/admin/topup-requests', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const status = queryParams(req).get('status');
-  const ids = agents.visibleIds(db, staff);
-  const scope = ids ? `AND t.user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const args = ids || [];
-  const rows = (status === 'pending' || status === 'approved' || status === 'rejected')
-    ? db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
-                   LEFT JOIN users u ON u.id = t.user_id
-                   LEFT JOIN users p ON p.id = u.parent_id
-                   WHERE t.status = ? ${scope} ORDER BY t.created_at DESC`).all(status, ...args)
-    : db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
-                   LEFT JOIN users u ON u.id = t.user_id
-                   LEFT JOIN users p ON p.id = u.parent_id
-                   WHERE 1 = 1 ${scope} ORDER BY t.created_at DESC`).all(...args);
-  return send(res, 200, rows.map((r) => topupRequestRow(r, r.user_email)));
-});
-
-route('POST', '/admin/topup-requests/:id/approve', async (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  await readBody(req);
-  const request = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(String(params.id || ''));
-  if (!request) return send(res, 404, { error: 'top-up request not found' });
-  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, request.user_id)) {
-    return send(res, 403, { error: 'this request is not from your downline (demo)' });
-  }
-  if (request.status !== 'pending') {
-    return send(res, 400, { error: `only pending requests can be approved (this one is ${request.status})` });
-  }
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(request.user_id);
-  if (!target) return send(res, 400, { error: 'user not found' });
-  const balance = changeBalance(target, request.amount, 'topup', 'Approved demo top-up request');
-  db.prepare('UPDATE topup_requests SET status = ?, decided_at = ?, decided_by = ? WHERE id = ?')
-    .run('approved', nowIso(), staff.email, request.id);
-  const fresh = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(request.id);
-  logAdmin(staff, 'topup.approve', `${target.email} +${request.amount}`);
-  return send(res, 200, { request: topupRequestRow(fresh, target.email), balance });
-});
-
-route('POST', '/admin/topup-requests/:id/reject', async (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const b = await readBody(req);
-  if (b.note !== undefined && (typeof b.note !== 'string' || b.note.length > 200)) {
-    return send(res, 400, { error: 'note must be a string of at most 200 characters' });
-  }
-  const request = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(String(params.id || ''));
-  if (!request) return send(res, 404, { error: 'top-up request not found' });
-  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, request.user_id)) {
-    return send(res, 403, { error: 'this request is not from your downline (demo)' });
-  }
-  if (request.status !== 'pending') {
-    return send(res, 400, { error: `only pending requests can be rejected (this one is ${request.status})` });
-  }
-  db.prepare('UPDATE topup_requests SET status = ?, note = ?, decided_at = ?, decided_by = ? WHERE id = ?')
-    .run('rejected', typeof b.note === 'string' ? b.note : request.note, nowIso(), staff.email, request.id);
-  const fresh = db.prepare('SELECT * FROM topup_requests WHERE id = ?').get(request.id);
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(request.user_id);
-  logAdmin(staff, 'topup.reject', `${target ? target.email : request.user_id} ${request.amount}`);
-  return send(res, 200, { request: topupRequestRow(fresh, target ? target.email : null) });
 });
 
 route('GET', '/admin/promotions', (req, res) => {
@@ -1722,7 +1796,7 @@ route('POST', '/bets', async (req, res) => {
   if (!stakeInt || stakeInt <= 0) return send(res, 400, { error: 'stake must be a positive number of play credits' });
   const limitErr = stakeLimitError(user, stakeInt);
   if (limitErr) return send(res, limitErr.status, { error: limitErr.error });
-  if (stakeInt > user.balance) return send(res, 400, { error: 'Insufficient virtual balance — top up demo credits first' });
+  if (stakeInt > user.balance) return send(res, 400, { error: 'Insufficient virtual balance — ask the admin for credits (demo)' });
   const potentialReturn = Math.round(stakeInt * sel.odds * 100) / 100;
   if (user.max_win != null && potentialReturn > user.max_win) {
     return send(res, 400, { error: `potential win exceeds your per-account max win of ${user.max_win} virtual credits` });

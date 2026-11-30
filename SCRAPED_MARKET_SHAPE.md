@@ -55,6 +55,7 @@ pruned by mistake. `ageSec` still tells you how fresh each item is.
   "matchKey": "abu-dhabi-knight-riders-vs-mi-emirates",
   "home": "Abu Dhabi Knight Riders",
   "away": "MI Emirates",
+  "sport": "cricket",                          // string, 'cricket' | 'football' | 'tennis' | 'other'
   "title": "Abu Dhabi Knight Riders vs MI Emirates", // string | null
   "league": "International League T20 2026",  // string | null (best-effort, may be null)
   "venue": "Zayed Cricket Stadium",           // string | null (best-effort, may be null)
@@ -143,6 +144,48 @@ pruned by mistake. `ageSec` still tells you how fresh each item is.
   "updatedAt": "2026-11-30T15:30:00.000Z"       // ISO string, scraper snapshot time
 }
 ```
+
+## `sport` (scraper v1.2.2)
+
+Every pushed snapshot carries `"sport"`: `'cricket' | 'football' |
+'tennis' | 'other'`. The backend trusts `data.sport` when present
+(`GET /sports/live-all` falls back to its own `inferSport()` only when
+the field is missing), so what the scraper sends is what the site
+shows. How the scraper decides, in order:
+
+1. **In-Play list section heading** — the list groups matches under
+   sport headings (Cricket / Soccer / Tennis); each discovered link
+   inherits its section's sport (`extractMatchLinks` in
+   `scraper/server.js`). A heading only counts when a match link
+   follows it before the next heading, so the left menu's sport items
+   (Cricket / Soccer / Tennis / FancyBet in a row, no link between
+   them) never qualify as sections.
+2. **Inference fallback** — when the list has no usable sport grouping
+   (link comes back `'other'`), the scraper infers from the resolved
+   team names + league with the SAME rules as the backend's
+   `inferSport()`: tennis = "Surname, First" comma names; football =
+   known competition or known club; cricket = format/competition
+   keyword or known team; anything ambiguous → `'other'`, never a
+   guess. The two copies of the lists must be kept in sync
+   (`scraper/server.js` `FOOTBALL_CLUBS` / `CRICKET_TEAMS` ↔
+   `backend/server/index.js`).
+
+Related v1.2.2 fix: Match Odds selections that are generic market
+words (Over/Under, Yes/No, Draw, …) no longer become `home`/`away`
+— the win-probability / list-title teams win instead (live cases
+fixed: `over-vs-under`, `braga-b-vs-over`, `hyderabad-v-vs-over`).
+The raw `matchOdds.selections` array is unchanged (it still lists
+the Over/Under rows as scraped); only the resolved `home`/`away` /
+`matchKey` / `title` use the real teams. Display badges on team
+names (`Hyderabad (V)`) are stripped in the same step.
+
+Section-heading matching is case/spacing/punctuation tolerant
+(`"MATCH ODDS:"`, `"MatchOdds"`, `"FancyBet"`, `"Match Odds | Live"`
+all parse in mock tests). Real-DOM verification is still pending:
+the reference site is IP-blocked from this network, so the parser
+and the sport-section grouping have only been verified against mock
+pages — they need a text dump of the real market page + In-Play list
+page from the owner's PC before they can be called fixed.
 
 ## Frontend notes
 

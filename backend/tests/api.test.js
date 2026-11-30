@@ -74,17 +74,17 @@ test('public self-registration is disabled (403)', async () => {
 });
 
 // Accounts are created by the admin only. The learner account used by
-// the tests below is created here (5,000 initial play credits).
+// the tests below is created here (6,000 initial play credits).
 test('admin creates a user; the new user can log in with it', async () => {
   const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
   assert.equal(adminLogin.status, 200);
   adminToken = adminLogin.data.accessToken;
   const created = await call('POST', '/admin/users', {
-    email: 'learner@example.com', password: 'secret123', name: 'learner', initialBalance: 5000,
+    email: 'learner@example.com', password: 'secret123', name: 'learner', initialBalance: 6000,
   }, adminToken);
   assert.equal(created.status, 201);
   assert.equal(created.data.user.email, 'learner@example.com');
-  assert.equal(created.data.user.balance, 5000);
+  assert.equal(created.data.user.balance, 6000);
   assert.equal(created.data.user.role, 'user');
   assert.equal(created.data.user.blocked, false);
   const r = await call('POST', '/auth/login', { email: 'learner@example.com', password: 'secret123' });
@@ -100,12 +100,13 @@ test('login + /auth/me round-trip', async () => {
   assert.equal(me.data.user.email, 'learner@example.com');
 });
 
-test('wallet top-up adds virtual credits and records a transaction', async () => {
-  const r = await call('POST', '/wallet/topup', { amount: 1000 }, token);
-  assert.equal(r.status, 200);
-  assert.equal(r.data.balance, 6000);
-  const tx = await call('POST', '/users/getTransaction', {}, token);
-  assert.ok(Array.isArray(tx.data) && tx.data.length >= 2);
+// User self top-up is REMOVED (2026-12-01): money moves ONLY through
+// the admin panel. Both user money endpoints are gone (404).
+test('user self top-up endpoints are removed', async () => {
+  assert.equal((await call('POST', '/wallet/topup', { amount: 1000 }, token)).status, 404);
+  assert.equal((await call('POST', '/wallet/topup-request', { amount: 1000 }, token)).status, 404);
+  assert.equal((await call('GET', '/admin/topup-requests', null, adminToken)).status, 404);
+  assert.equal((await call('POST', '/admin/topup-requests/x/approve', {}, adminToken)).status, 404);
 });
 
 test('events list exposes only REAL matches (ingested via the feed path)', async () => {
@@ -151,10 +152,21 @@ test('casino catalog + providers respond in frontend shapes', async () => {
   assert.ok(games.data.length >= 5 && games.data[0].gameid);
 });
 
-test('seeded demo user can log in', async () => {
-  const r = await call('POST', '/auth/login', { email: 'demo@sahara.local', password: 'demo1234' });
-  assert.equal(r.status, 200);
-  assert.equal(r.data.user.balance, 10000);
+// The seeded demo logins are REMOVED (2026-12-01): demo@, agent@ and
+// player@sahara.local must all fail to log in, while the master admin
+// still works.
+test('seeded demo logins are removed; master admin still logs in', async () => {
+  for (const [email, password] of [
+    ['demo@sahara.local', 'demo1234'],
+    ['agent@sahara.local', 'agent1234'],
+    ['player@sahara.local', 'player1234'],
+  ]) {
+    const r = await call('POST', '/auth/login', { email, password });
+    assert.equal(r.status, 401, `${email} must not log in any more`);
+  }
+  const admin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
+  assert.equal(admin.status, 200);
+  assert.equal(admin.data.user.role, 'admin');
 });
 
 // ------------------------------------------- real-only exposure (2026-11-30)
@@ -242,7 +254,7 @@ test('block toggle refuses the admin account and bot accounts', async () => {
   assert.equal(adminBlock.status, 403);
   const botBlock = await call('PATCH', '/admin/users/user-bot-1/block', { blocked: true }, adminToken);
   assert.equal(botBlock.status, 403);
-  const badBody = await call('PATCH', '/admin/users/user-demo/block', { blocked: 'yes' }, adminToken);
+  const badBody = await call('PATCH', '/admin/users/user-nope/block', { blocked: 'yes' }, adminToken);
   assert.equal(badBody.status, 400);
 });
 

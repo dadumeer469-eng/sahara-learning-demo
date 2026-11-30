@@ -117,7 +117,7 @@ test('overview shape + counts', async () => {
     'openExposure', 'ggr', 'ggrToday', 'liveEvents', 'upcomingEvents', 'finishedEvents', 'recentActivity']) {
     assert.ok(k in r.data, `overview missing ${k}`);
   }
-  assert.ok(r.data.totalUsers >= 2); // learner + demo (bots excluded)
+  assert.ok(r.data.totalUsers >= 2); // admin + learner (bots excluded)
   assert.equal(r.data.upcomingEvents, 0); // no events ingested yet in this DB
   assert.ok(Array.isArray(r.data.recentActivity));
   assert.equal((await call('GET', '/admin/overview', null, token)).status, 403);
@@ -264,32 +264,15 @@ test('exposure shape', async () => {
   await call('POST', `/admin/bets/${bet.data.bet.id}/void`, { reason: 'test cleanup' }, adminToken);
 });
 
-test('top-up request create / approve / reject flow (incl. duplicate pending)', async () => {
-  const before = await wallet();
-  const created = await call('POST', '/wallet/topup-request', { amount: 500 }, token);
-  assert.equal(created.status, 201);
-  assert.equal(created.data.request.status, 'pending');
-  assert.equal(created.data.request.amount, 500);
-  // A second pending request is refused while the first is open.
-  assert.equal((await call('POST', '/wallet/topup-request', { amount: 100 }, token)).status, 400);
-  assert.equal((await call('POST', '/wallet/topup-request', { amount: 0 }, token)).status, 400);
-  const pending = await call('GET', '/admin/topup-requests?status=pending', null, adminToken);
-  assert.ok(pending.data.some((r) => r.id === created.data.request.id));
-  const approved = await call('POST', `/admin/topup-requests/${created.data.request.id}/approve`, {}, adminToken);
-  assert.equal(approved.status, 200);
-  assert.equal(approved.data.request.status, 'approved');
-  assert.equal(approved.data.balance, before + 500);
-  assert.equal(await wallet(), before + 500);
-  // Approving again is refused.
-  assert.equal((await call('POST', `/admin/topup-requests/${created.data.request.id}/approve`, {}, adminToken)).status, 400);
-  // Reject flow.
-  const second = await call('POST', '/wallet/topup-request', { amount: 700 }, token);
-  assert.equal(second.status, 201);
-  const rejected = await call('POST', `/admin/topup-requests/${second.data.request.id}/reject`, { note: 'no (test)' }, adminToken);
-  assert.equal(rejected.status, 200);
-  assert.equal(rejected.data.request.status, 'rejected');
-  assert.equal(await wallet(), before + 500); // no credit on reject
-  assert.equal((await call('POST', `/admin/topup-requests/${second.data.request.id}/reject`, {}, adminToken)).status, 400);
+// The top-up request flow is REMOVED (2026-12-01): users can no longer
+// request credits and there is nothing for the admin to approve — money
+// moves ONLY through the admin panel (POST /admin/users/:id/credit,
+// covered in tests/admin-payments-roles.test.js).
+test('top-up request endpoints are gone (admin credit flow replaces them)', async () => {
+  assert.equal((await call('POST', '/wallet/topup-request', { amount: 500 }, token)).status, 404);
+  assert.equal((await call('GET', '/admin/topup-requests?status=pending', null, adminToken)).status, 404);
+  assert.equal((await call('POST', '/admin/topup-requests/nope/approve', {}, adminToken)).status, 404);
+  assert.equal((await call('POST', '/admin/topup-requests/nope/reject', {}, adminToken)).status, 404);
 });
 
 test('promotions: create, grant, double-grant refusal, inactive refusal', async () => {

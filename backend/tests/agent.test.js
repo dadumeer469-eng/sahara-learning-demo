@@ -51,7 +51,8 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
   },
 });
 
-let base; let adminToken; let agentToken; let agentId;
+let base; let adminToken; let agentToken; let agentId; let agentEmail;
+let playerId; let playerEmail;
 let eventSeq = 991000;
 const call = async (method, p, body, auth, raw) => {
   const res = await fetch(base + p, {
@@ -84,16 +85,29 @@ before(async () => {
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
   adminToken = await loginAs('admin@sahara.local', 'admin1234');
-  agentToken = await loginAs('agent@sahara.local', 'agent1234');
-  agentId = 'user-agent';
+  // No demo accounts are seeded any more (2026-12-01): the agent and
+  // its downline player these tests use are created here, through the
+  // same admin endpoints the panel uses (agent: 30% commission, 100,000
+  // credit limit, 20,000 float; player: 5,000 credits under it).
+  const agent = await call('POST', '/admin/agents',
+    { email: 'seedagent@example.com', password: 'agent1234', commissionPct: 30, creditLimit: 100000, initialBalance: 20000 }, adminToken);
+  assert.equal(agent.status, 201, `create test agent: ${JSON.stringify(agent.data)}`);
+  agentId = agent.data.user.id;
+  agentEmail = agent.data.user.email;
+  const player = await call('POST', '/admin/users',
+    { email: 'seedplayer@example.com', password: 'player1234', parentId: agentId, initialBalance: 5000 }, adminToken);
+  assert.equal(player.status, 201, `create test player: ${JSON.stringify(player.data)}`);
+  playerId = player.data.user.id;
+  playerEmail = player.data.user.email;
+  agentToken = await loginAs(agentEmail, 'agent1234');
 });
 after(() => server.close());
 
-test('seeded demo agent: /admin/me shows the agent tree position', async () => {
+test('created test agent: /admin/me shows the agent tree position', async () => {
   const me = await call('GET', '/admin/me', null, agentToken);
   assert.equal(me.status, 200);
   assert.equal(me.data.role, 'agent');
-  assert.equal(me.data.email, 'agent@sahara.local');
+  assert.equal(me.data.email, agentEmail);
   assert.equal(me.data.parentEmail, 'admin@sahara.local');
   assert.equal(me.data.creditLimit, 100000);
   assert.equal(me.data.commissionPct, 30);
@@ -119,23 +133,23 @@ test('master creates agents; commission above the ceiling is refused', async () 
     { email: 'notagent@example.com', password: 'secret123', role: 'agent' }, agentToken);
   assert.equal(forced.status, 201);
   assert.equal(forced.data.user.role, 'user');
-  assert.equal(forced.data.user.parentId, 'user-agent');
+  assert.equal(forced.data.user.parentId, agentId);
 });
 
 test('agent creates players under itself; initial balance cannot exceed remaining credit', async () => {
-  // Seeded agent: limit 100000, used = seeded player 5000 + the player
+  // Test agent: limit 100000, used = test player 5000 + the player
   // created in the previous test (0 balance) -> remaining ~95000.
   const over = await call('POST', '/admin/users',
     { email: 'whale@example.com', password: 'secret123', initialBalance: 99999 }, agentToken);
   assert.equal(over.status, 400);
   const player = await makePlayer('agentplayer@example.com', 5000, agentToken);
   assert.equal(player.role, 'user');
-  assert.equal(player.parentId, 'user-agent');
+  assert.equal(player.parentId, agentId);
   // Master assigning a player to a named agent.
   const assigned = await call('POST', '/admin/users',
-    { email: 'assigned@example.com', password: 'secret123', parentId: 'user-agent', initialBalance: 1000 }, adminToken);
+    { email: 'assigned@example.com', password: 'secret123', parentId: agentId, initialBalance: 1000 }, adminToken);
   assert.equal(assigned.status, 201);
-  assert.equal(assigned.data.user.parentId, 'user-agent');
+  assert.equal(assigned.data.user.parentId, agentId);
   assert.equal((await call('POST', '/admin/users',
     { email: 'badparent@example.com', password: 'secret123', parentId: 'user-admin' }, adminToken)).status, 400);
 });
@@ -144,8 +158,8 @@ test('visibility scoping: agent sees only its downline; master settings stay mas
   const list = await call('GET', '/admin/users', null, agentToken);
   assert.equal(list.status, 200);
   const emails = list.data.map((u) => u.email);
-  assert.ok(emails.includes('agent@sahara.local'));
-  assert.ok(emails.includes('player@sahara.local'));
+  assert.ok(emails.includes(agentEmail));
+  assert.ok(emails.includes(playerEmail));
   assert.ok(emails.includes('agentplayer@example.com'));
   assert.ok(!emails.includes('admin@sahara.local'), 'agent must not see the master admin row');
   // A player created by the master with no agent parent is not in the downline.
@@ -158,19 +172,19 @@ test('visibility scoping: agent sees only its downline; master settings stay mas
   assert.equal((await call('GET', '/admin/audit-log', null, agentToken)).status, 403);
   // Agent cannot fetch the outsider's detail.
   assert.equal((await call('GET', `/admin/users/${outsider.data.user.id}`, null, agentToken)).status, 403);
-  const own = await call('GET', '/admin/users/user-agent-player', null, agentToken);
+  const own = await call('GET', `/admin/users/${playerId}`, null, agentToken);
   assert.equal(own.status, 200);
-  assert.equal(own.data.user.parentId, 'user-agent');
+  assert.equal(own.data.user.parentId, agentId);
 });
 
 test('agents list + detail carry downline stats (master view)', async () => {
   const list = await call('GET', '/admin/agents', null, adminToken);
   assert.equal(list.status, 200);
-  const demo = list.data.find((a) => a.email === 'agent@sahara.local');
+  const demo = list.data.find((a) => a.email === agentEmail);
   assert.ok(demo);
   assert.equal(demo.commissionPct, 30);
   assert.equal(demo.creditLimit, 100000);
-  assert.ok(demo.playersCount >= 3); // seeded player + 2 created above
+  assert.ok(demo.playersCount >= 3); // test player + 2 created above
   assert.ok(demo.creditUsed >= 6000); // 5000 + 1000 (+0-balance players)
   assert.equal(demo.remainingCredit, 100000 - demo.creditUsed);
   const detail = await call('GET', `/admin/agents/${agentId}`, null, adminToken);
@@ -210,7 +224,7 @@ test('agent top-up of own player is capped by remaining credit; other branches a
   const players = (await call('GET', '/admin/players', null, agentToken)).data;
   const own = players.find((p) => p.email === 'agentplayer@example.com');
   assert.ok(own);
-  assert.equal(own.agentEmail, 'agent@sahara.local');
+  assert.equal(own.agentEmail, agentEmail);
   const up = await call('POST', '/admin/topup', { userId: own.id, amount: 500 }, agentToken);
   assert.equal(up.status, 200);
   assert.equal(up.data.balance, 5500);
@@ -390,14 +404,14 @@ test('dashboard + per-agent reports (master)', async () => {
     assert.ok(k in dash.data, `dashboard missing ${k}`);
   }
   assert.equal(dash.data.trend.length, 7);
-  assert.ok(dash.data.leaderboard.some((a) => a.agentEmail === 'agent@sahara.local'));
+  assert.ok(dash.data.leaderboard.some((a) => a.agentEmail === agentEmail));
   const agentDash = await call('GET', '/admin/dashboard', null, agentToken);
   assert.equal(agentDash.status, 200);
   assert.ok(agentDash.data.leaderboard.length === 1, 'agent sees only its own leaderboard row');
   const rep = await call('GET', '/admin/reports/agents', null, adminToken);
   assert.equal(rep.status, 200);
   assert.ok(rep.data.length >= 1);
-  const row = rep.data.find((a) => a.agentEmail === 'agent@sahara.local');
+  const row = rep.data.find((a) => a.agentEmail === agentEmail);
   assert.ok(row && 'ggr' in row && 'commissionEarned' in row && 'masterOverride' in row);
   assert.equal((await call('GET', '/admin/reports/agents', null, agentToken)).status, 403);
 });
@@ -419,6 +433,6 @@ test('delete rules: balance must be zero; agent with players cannot be deleted',
   await call('POST', '/admin/deduct', { userId: player.id, amount: 100 }, adminToken);
   assert.equal((await call('DELETE', `/admin/users/${player.id}`, null, adminToken)).status, 200);
   const list = (await call('GET', '/admin/agents', null, adminToken)).data;
-  const demo = list.find((a) => a.email === 'agent@sahara.local');
+  const demo = list.find((a) => a.email === agentEmail);
   assert.equal((await call('DELETE', `/admin/users/${demo.id}`, null, adminToken)).status, 400);
 });

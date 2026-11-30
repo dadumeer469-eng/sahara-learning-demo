@@ -267,18 +267,11 @@ for (const [k, v] of [
 // longer seeded at all. The events table is populated ONLY by the real
 // Crex feed poller (server/realdata.js, ids "cbz-*").
 
-// Seed a demo user: demo@sahara.local / demo1234 with 10,000 play credits.
-const demoExists = db.prepare('SELECT id FROM users WHERE email = ?').get('demo@sahara.local');
-if (!demoExists) {
-  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run('user-demo', 'demo@sahara.local', 'demoplayer', 'Demo', 'Player', 'PK', 'DEMO',
-      hashPassword('demo1234'), 10000, new Date().toISOString());
-  db.prepare(`INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at)
-              VALUES (?,?,?,?,?,?,?)`)
-    .run('txn-seed-demo', 'user-demo', 'bonus', 10000, 10000,
-      'Welcome play credits (virtual, demo only)', new Date().toISOString());
-}
+// NOTE (2026-12-01, owner's order — demo logins retired): the seeded
+// demo accounts (demo@, agent@, player@sahara.local) are GONE. No demo
+// user/agent/player is seeded any more. Accounts are created only by the
+// master admin via POST /admin/users (see ADMIN.md). The master admin
+// below is the only seeded login.
 
 // Seed a demo ADMIN account for the admin panel (/admin):
 // admin@sahara.local / admin1234, 0 play credits, role 'admin'.
@@ -297,34 +290,8 @@ if (!adminExists) {
 }
 
 // Seed a demo AGENT for the agent panel (/admin as agent@sahara.local):
-// agent@sahara.local / agent1234, parent = master admin, credit limit
-// 100,000, commission 30% (below the 50% ceiling), 20,000 balance to
-// allocate to players. DEMO ONLY — see ADMIN.md at the repo root.
-const agentExists = db.prepare('SELECT id FROM users WHERE email = ?').get('agent@sahara.local');
-if (!agentExists) {
-  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, parent_id, credit_limit, commission_pct, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run('user-agent', 'agent@sahara.local', 'demoagent', 'Demo', 'Agent', 'PK', 'DEMO',
-      hashPassword('agent1234'), 20000, 'agent', 'user-admin', 100000, 30, new Date().toISOString());
-  db.prepare(`INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at)
-              VALUES (?,?,?,?,?,?,?)`)
-    .run('txn-seed-agent', 'user-agent', 'bonus', 20000, 20000,
-      'Demo agent float (virtual, demo only)', new Date().toISOString());
-}
-
-// Seed one demo PLAYER under the demo agent so the agent panel has a
-// downline to show: player@sahara.local / player1234, 5,000 credits.
-const agentPlayerExists = db.prepare('SELECT id FROM users WHERE email = ?').get('player@sahara.local');
-if (!agentPlayerExists) {
-  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, parent_id, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run('user-agent-player', 'player@sahara.local', 'demoplayer1', 'Demo', 'Player 1', 'PK', 'DEMO',
-      hashPassword('player1234'), 5000, 'user', 'user-agent', new Date().toISOString());
-  db.prepare(`INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at)
-              VALUES (?,?,?,?,?,?,?)`)
-    .run('txn-seed-agent-player', 'user-agent-player', 'bonus', 5000, 5000,
-      'Demo player credits under demo agent (virtual, demo only)', new Date().toISOString());
-}
+// REMOVED 2026-12-01 (owner's order — demo logins retired). Agents are
+// created by the master admin via POST /admin/agents only.
 
 // Exchange liquidity bots (DEMO ONLY — see server/exchange.js). A fresh
 // exchange has no other users, so the book would be empty; these two
@@ -347,6 +314,25 @@ for (const n of [1, 2]) {
       .run(`txn-seed-bot-${n}`, `user-bot-${n}`, 'bonus', BOT_BALANCE, BOT_BALANCE,
         'Exchange liquidity bot float (virtual play credits, demo only)', new Date().toISOString());
   }
+}
+
+// ONE-TIME REMOVAL (2026-12-01, owner's order — demo logins retired):
+// removing the seed code above only stops NEW databases getting the
+// demo accounts. A live database created earlier still holds the rows,
+// so delete them here: demo@sahara.local, agent@sahara.local and
+// player@sahara.local stop logging in the moment this code deploys.
+// Any accounts left under the demo agent are re-parented to the master
+// admin first so no downline is orphaned. Their past transactions and
+// bets stay in the tables (same as the DELETE /admin/users/:id rule —
+// history is kept for the audit trail, listed with no e-mail after
+// deletion). The master admin and the two internal liquidity bots are
+// untouched. Idempotent: after the first run there is nothing to delete.
+const demoAgentRow = db.prepare('SELECT id FROM users WHERE email = ?').get('agent@sahara.local');
+if (demoAgentRow) {
+  db.prepare("UPDATE users SET parent_id = 'user-admin' WHERE parent_id = ?").run(demoAgentRow.id);
+}
+for (const demoEmail of ['demo@sahara.local', 'agent@sahara.local', 'player@sahara.local']) {
+  db.prepare('DELETE FROM users WHERE email = ?').run(demoEmail);
 }
 
 module.exports = { db };
