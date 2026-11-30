@@ -1745,6 +1745,91 @@ route('GET', '/bets', (req, res) => {
   return send(res, 200, rows.map(betRow));
 });
 
+// ---- fail-closed scraped-rate validation for exchange offers --------
+// Owner's rule (2026-11-30): a user offer may be placed ONLY at a price
+// that MATCHES the live scraped rate from the reference site
+// (wbhbhks5x3.xyz), and ONLY while a FRESH scraped snapshot exists for
+// that match. Scraper down, snapshot stale, selection suspended, or
+// price moved -> the offer is rejected (409). The exchange NEVER falls
+// back to model odds for bet acceptance.
+//
+// This lives at the HTTP ROUTE layer on purpose: the two internal
+// liquidity bots call exchange.createOffer directly (refreshBotLiquidity)
+// and must keep posting when no scraped data exists (the owner's PC
+// scraper is not running yet — blocking bots would empty the book).
+// createOffer itself is unchanged and performs no scraped-rate check.
+//
+// Freshness: ageSec <= 60 (seconds since received_at) — the same value
+// as the frontend display rule SCRAPED_FRESH_MAX_AGE_SEC in
+// src/scraped.ts. The scraper pushes on change (<= every 2s), so a
+// healthy snapshot is a few seconds old; anything older means the feed
+// is dead and betting on that match must pause.
+//
+// Price tolerance: |requested - scraped| <= max(0.02, 1% of scraped).
+// The scraper refreshes every ~1s, so one odds tick can move between
+// the user tapping a price and the POST landing. 0.02 covers the minimum
+// tick on low prices (e.g. 1.35 -> 1.36 is 0.01) and 1% covers one tick
+// on higher prices (e.g. 3.75 -> 3.79). Anything larger is a real move
+// and the user must re-tap the new price.
+const SCRAPED_FRESH_MAX_AGE_SEC = 60;
+const scrapedPriceTolerance = (scraped) => Math.max(0.02, 0.01 * scraped);
+
+// Port of the frontend's matching logic (src/scraped.ts:
+// normaliseTeamName / matchKeyFor / findSnapshotForEvent) — same
+// normalisation, same two match rules (matchKey slug, or team names in
+// either order), so backend and frontend agree on which snapshot
+// belongs to an event.
+const normaliseTeamName = (name) => String(name || '')
+  .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
+const slugTeam = (name) => normaliseTeamName(name).replace(/ /g, '-');
+const matchKeyFor = (home, away) => `${slugTeam(home)}-vs-${slugTeam(away)}`;
+
+function findScrapedRowForEvent(home, away) {
+  const rows = db.prepare('SELECT * FROM scraped_rates').all();
+  const h = normaliseTeamName(home);
+  const a = normaliseTeamName(away);
+  const key = matchKeyFor(home, away);
+  for (const row of rows) {
+    if (row.match_key === key) return row;
+    const sh = normaliseTeamName(row.home);
+    const sa = normaliseTeamName(row.away);
+    if (!sh || !sa) continue;
+    if ((sh === h && sa === a) || (sh === a && sa === h)) return row;
+  }
+  return null;
+}
+
+const rateUnavailable = () => new exchange.HttpError(409,
+  'Live rates unavailable — betting paused for this match', 'RATE_UNAVAILABLE');
+const rateMismatch = () => new exchange.HttpError(409,
+  'Live rate changed — please try again', 'RATE_MISMATCH');
+
+// Throws HttpError 409 (RATE_UNAVAILABLE / RATE_MISMATCH) unless the
+// requested price matches the fresh scraped Match Odds price for this
+// selection: back offers compare against the scraped BACK price, lay
+// offers against the scraped LAY price. A missing/stale snapshot, a
+// missing or suspended selection, or a null price all reject as
+// unavailable — never as a match.
+function validateOfferAgainstScraped(ev, selection, side, odds) {
+  const row = findScrapedRowForEvent(ev.home, ev.away);
+  if (!row) throw rateUnavailable();
+  const ageSec = (Date.now() - new Date(row.received_at).getTime()) / 1000;
+  if (!Number.isFinite(ageSec) || ageSec < 0 || ageSec > SCRAPED_FRESH_MAX_AGE_SEC) {
+    throw rateUnavailable();
+  }
+  let data;
+  try { data = JSON.parse(row.snapshot); } catch { throw rateUnavailable(); }
+  const sels = data && data.matchOdds && Array.isArray(data.matchOdds.selections)
+    ? data.matchOdds.selections : null;
+  if (!sels) throw rateUnavailable();
+  const sel = sels.find((s) => s && typeof s.team === 'string'
+    && normaliseTeamName(s.team) === normaliseTeamName(selection));
+  if (!sel || sel.suspended) throw rateUnavailable();
+  const ref = side === 'back' ? (sel.back && sel.back.price) : (sel.lay && sel.lay.price);
+  if (typeof ref !== 'number' || !Number.isFinite(ref)) throw rateUnavailable();
+  if (Math.abs(odds - ref) > scrapedPriceTolerance(ref)) throw rateMismatch();
+}
+
 // ---- betting exchange (back/lay, Match Winner market only — ----------
 // server/exchange.js). Users offer prices to each other; escrow is
 // locked at placement (back: stake, lay: liability) and matched pairs
@@ -1754,6 +1839,10 @@ route('POST', '/exchange/offer', async (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   const b = await readBody(req);
   try {
+    // Input checks first (same 400s/404 as before — exchange.js).
+    const v = exchange.validateOfferInput(db, user, b);
+    // Then the fail-closed scraped-rate check (409s) — route layer only.
+    validateOfferAgainstScraped(v.ev, v.selection, v.side, v.odds);
     const { offer, pairs } = exchange.createOffer(db, changeBalance, user, b);
     const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
     return send(res, 201, {
@@ -1761,7 +1850,9 @@ route('POST', '/exchange/offer', async (req, res) => {
       balance: fresh.balance, currency: 'DEMO', virtual: true,
     });
   } catch (err) {
-    if (err instanceof exchange.HttpError) return send(res, err.status, { error: err.message });
+    if (err instanceof exchange.HttpError) {
+      return send(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+    }
     throw err;
   }
 });
@@ -1788,7 +1879,9 @@ route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
     const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
     return send(res, 200, { ...result, balance: fresh.balance, currency: 'DEMO', virtual: true });
   } catch (err) {
-    if (err instanceof exchange.HttpError) return send(res, err.status, { error: err.message });
+    if (err instanceof exchange.HttpError) {
+      return send(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+    }
     throw err;
   }
 });

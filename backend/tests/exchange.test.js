@@ -54,13 +54,37 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
 let base;
 const tokens = {};
 let adminToken;
-const call = async (method, p, body, auth) => {
+const call = async (method, p, body, auth, key) => {
   const res = await fetch(base + p, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
+    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}), ...(key ? { 'X-Scraper-Key': key } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   return { status: res.status, data: await res.json().catch(() => ({})) };
+};
+// POST /exchange/offer is fail-closed against the scraped reference
+// rates (route-layer check in server/index.js): an offer is accepted
+// only while a FRESH scraped snapshot exists for the match and the
+// price matches it. These tests therefore seed a fresh snapshot for
+// Real Alpha vs Real Beta before placing offers, and re-seed it
+// whenever a test needs different prices.
+const scrapedSnapshot = (alphaBack, alphaLay, betaBack, betaLay) => ({
+  source: 'wbhbhks5x3.xyz',
+  matchKey: 'real-alpha-vs-real-beta',
+  home: 'Real Alpha',
+  away: 'Real Beta',
+  matchOdds: {
+    matched: null,
+    matchedValue: null,
+    selections: [
+      { team: 'Real Alpha', back: { price: alphaBack, amount: null }, lay: { price: alphaLay, amount: null }, suspended: false },
+      { team: 'Real Beta', back: { price: betaBack, amount: null }, lay: { price: betaLay, amount: null }, suspended: false },
+    ],
+  },
+});
+const seedScraped = async (aBack, aLay, bBack, bLay) => {
+  const r = await call('POST', '/api/scraped-rates', scrapedSnapshot(aBack, aLay, bBack, bLay), null, 'sahara-demo-scraper-key');
+  assert.equal(r.status, 200, `seed scraped snapshot: ${JSON.stringify(r.data)}`);
 };
 // Public registration is disabled — test users are created by the admin
 // with 5,000 initial play credits, then logged in.
@@ -81,6 +105,7 @@ before(async () => {
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
   ingest(fakeRealPayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
+  await seedScraped(2.0, 2.0, 2.0, 2.0);
   for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
     tokens[name] = await adminCreateToken(`${name}@example.com`);
   }
@@ -127,6 +152,9 @@ test('lay offer locks liability and fully matches the resting back at its price'
 });
 
 test('price improvement: taker lay matched at resting back odds, excess liability refunded', async () => {
+  // The resting back is at 1.8 this time, so the snapshot must show
+  // 1.8 as the scraped back price for Real Alpha or the offer is 409.
+  await seedScraped(1.8, 2.0, 2.0, 2.0);
   // C rests a back at 1.8; D lays at 2.0 and is matched at 1.8.
   const c = await call('POST', '/exchange/offer',
     { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 1.8, stake: 300 }, tokens.c);
@@ -205,6 +233,9 @@ test('settlement: matched pairs pay the pot to the winning side', async () => {
 
 test('void match refunds both sides of a matched pair in full', async () => {
   ingest(fakeRealPayload({ matchId: 990002, state: 'Preview', status: 'Match starts soon' }));
+  // The price-improvement test left the snapshot at Alpha back 1.8;
+  // this test offers at 2.0, so re-seed the 2.0 prices first.
+  await seedScraped(2.0, 2.0, 2.0, 2.0);
   const ev2 = 'cbz-990002';
   const g = await call('POST', '/exchange/offer',
     { eventId: ev2, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 200 }, tokens.g);

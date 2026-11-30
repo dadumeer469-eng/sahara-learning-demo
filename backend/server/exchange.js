@@ -55,7 +55,10 @@ const id = (p) => `${p}-${crypto.randomUUID().slice(0, 8)}`;
 const nowIso = () => new Date().toISOString();
 
 class HttpError extends Error {
-  constructor(status, message) { super(message); this.status = status; }
+  // `code` is an optional machine-readable error code (e.g. the
+  // fail-closed scraped-rate codes RATE_MISMATCH / RATE_UNAVAILABLE);
+  // the HTTP layer includes it in the JSON response when present.
+  constructor(status, message, code) { super(message); this.status = status; if (code) this.code = code; }
 }
 
 const liabilityFor = (stake, odds) => Math.round(stake * (odds - 1));
@@ -188,7 +191,13 @@ function runMatching(db, changeBalance, taker) {
 }
 
 // ------------------------------------------------------------ offers
-function createOffer(db, changeBalance, user, input) {
+// All pre-escrow validation for an offer: input shape, stake limits,
+// event + Match Winner market + selection. Exported so the HTTP route
+// can run exactly these checks BEFORE the fail-closed scraped-rate
+// check (a bad price/stake/selection is still a 400, never a 409), and
+// createOffer itself keeps the same checks for its direct callers
+// (the liquidity bots — see refreshBotLiquidity below).
+function validateOfferInput(db, user, input) {
   const { eventId, selection, side } = input || {};
   const odds = Number(input && input.odds);
   const stake = Math.floor(Number(input && input.stake));
@@ -217,6 +226,11 @@ function createOffer(db, changeBalance, user, input) {
       ? `Insufficient virtual balance — laying ${stake} @ ${odds} locks ${escrow} credits of liability`
       : 'Insufficient virtual balance — top up demo credits first');
   }
+  return { eventId, selection, side, odds, stake, ev, escrow };
+}
+
+function createOffer(db, changeBalance, user, input) {
+  const { eventId, selection, side, odds, stake, ev, escrow } = validateOfferInput(db, user, input);
   changeBalance(user, -escrow, 'exchange_lock',
     `Exchange ${side} offer locked: ${selection} @ ${odds} on ${ev.home} vs ${ev.away} (stake ${stake})`);
   const offer = {
@@ -440,6 +454,6 @@ function refreshBotLiquidity(db, changeBalance) {
 
 module.exports = {
   HttpError, liabilityFor, escrowFor, offerRow, matchWinnerMarket,
-  createOffer, cancelOffer, listMyOffers, bookForEvent,
+  validateOfferInput, createOffer, cancelOffer, listMyOffers, bookForEvent,
   settleExchange, settleExchangeVoid, refreshBotLiquidity,
 };
