@@ -32,7 +32,7 @@ const Contacts = () => {
                             <Box component="img" src={`${ASSETS_API}/contact/email.svg`} />
                         </ListItemIcon>
                         <ListItemText
-                            primary="support@gamblix.dev"
+                            primary="support@sahara-learning.demo"
                             secondary="Email Support"
                             primaryTypographyProps={{
                                 variant: 'body1',
@@ -49,7 +49,7 @@ const Contacts = () => {
                             <Box component="img" src={`${ASSETS_API}/contact/skype.svg`} />
                         </ListItemIcon>
                         <ListItemText
-                            primary="@gamblix"
+                            primary="@sahara-learning-demo"
                             secondary="Telegram Support"
                             primaryTypographyProps={{
                                 variant: 'body1',
@@ -95,7 +95,7 @@ const Contacts = () => {
                             </ListItemIcon>
                             <ListItemText
                                 sx={{ '& span': { fontSize: '10px' }, '& p': { fontSize: '10px' } }}
-                                primary="support@gamblix.dev"
+                                primary="support@sahara-learning.demo"
                                 secondary="Email Support"
                                 primaryTypographyProps={{
                                     variant: 'caption',
@@ -120,7 +120,7 @@ const Contacts = () => {
                             </ListItemIcon>
                             <ListItemText
                                 sx={{ '& span': { fontSize: '10px' }, '& p': { fontSize: '10px' } }}
-                                primary="@gamblix"
+                                primary="@sahara-learning-demo"
                                 secondary="Telegram Support"
                                 primaryTypographyProps={{
                                     variant: 'caption',

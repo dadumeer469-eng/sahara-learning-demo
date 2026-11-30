@@ -78,7 +78,7 @@ const Tournament = () => {
                                     </Typography>
                                 </Stack>
                                 <Typography variant="caption" sx={{ whiteSpace: 'nowrap' }}>
-                                    $ {fcustomCurrency(0)}
+                                    0 crédits (démo)
                                 </Typography>
                             </Stack>
 

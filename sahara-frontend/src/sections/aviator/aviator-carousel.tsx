@@ -2,12 +2,8 @@ import { useCallback, useEffect } from 'react';
 // @mui
 import Box from '@mui/material/Box';
 
-import Link from '@mui/material/Link';
 import Grid from '@mui/material/Grid';
 
-// icons
-import StarBorderIcon from '@mui/icons-material/StarBorder';
-import OpenInFullIcon from '@mui/icons-material/OpenInFull';
 // config
 import { ASSETS_API } from 'src/config-global';
 
@@ -19,6 +15,7 @@ import { useResponsive } from 'src/hooks/use-responsive';
 import { useNavigate } from 'react-router';
 // apis
 import { opengame, twogamePlay, multigameOpen } from 'src/api/game';
+import { AviatorDemo } from 'src/sections/demo-games';
 import { useGameContext } from '../casino/context';
 import './view/style.css';
 
@@ -31,7 +28,7 @@ const LiveCasinoCarousel = () => {
 
     const navigate = useNavigate();
 
-    const { initGetGame, gameInfoSet, providerGameList, gameURLset, playURL } = useGameContext();
+    const { initGetGame, gameInfoSet, providerGameList, gameURLset } = useGameContext();
 
     const { enqueueSnackbar } = useSnackbar();
 
@@ -50,7 +47,9 @@ const LiveCasinoCarousel = () => {
                     const result = await opengame(item.gameid, item.provider.name, window.location.pathname);
                     gameURLset(result.data);
                 }
-                navigate(`/open/${item.provider.name}/${item.gameid}`);
+                // The provider launch returns no URL in this demo (see
+                // DemoNotice) — the play page shows the built-in demo game.
+                navigate(`/aviator/${item.provider.name}/${item.gameid}`);
             } catch (error) {
                 enqueueSnackbar(typeof error === 'string' ? error : error.message, { variant: 'error' });
             }
@@ -58,22 +57,13 @@ const LiveCasinoCarousel = () => {
         [gameURLset, enqueueSnackbar, navigate, gameInfoSet]
     );
 
-    const fullscreen = () => {
-        const elem = document.getElementById('mygame');
-        if (elem?.requestFullscreen) {
-            elem?.requestFullscreen();
-        }
-    };
-
     useEffect(() => {
         initGetGame('aviator');
     }, [initGetGame]);
 
-    useEffect(() => {
-        if (providerGameList.length > 0) {
-            openGamePlay(providerGameList[0]);
-        }
-    }, [providerGameList, openGamePlay]);
+    // NOTE: the old code auto-launched the first provider game here and
+    // navigated to a dead /open/... route. The lobby now shows the built-in
+    // Aviator demo directly; game tiles below still open the play page.
 
     return (
         <>
@@ -97,59 +87,9 @@ const LiveCasinoCarousel = () => {
                         py: 5
                     }}
                 >
-                    {providerGameList.length > 0 && (
-                        <>
-                            <iframe
-                                id="mygame"
-                                style={{ width: '100%', height: '100%', border: 0 }}
-                                src={playURL}
-                                title="game play"
-                            />
-                            <Box
-                                sx={{
-                                    pl: 2,
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    justifyContent: 'space-between',
-                                    gap: 2
-                                }}
-                            >
-                                <Link
-                                    href="#"
-                                    underline="hover"
-                                    // onClick={handleClose}
-                                    width={25}
-                                    height={25}
-                                    sx={{
-                                        borderRadius: '5px',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        color: 'white'
-                                    }}
-                                >
-                                    <StarBorderIcon />
-                                </Link>
-                                <Link
-                                    href="#"
-                                    underline="hover"
-                                    onClick={fullscreen}
-                                    width={25}
-                                    height={25}
-                                    sx={{
-                                        borderRadius: '5px',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        mr: 3,
-                                        color: 'white'
-                                    }}
-                                >
-                                    <OpenInFullIcon />
-                                </Link>
-                            </Box>
-                        </>
-                    )}
+                    <Box sx={{ width: '100%', maxWidth: 720 }}>
+                        <AviatorDemo />
+                    </Box>
                 </Box>
             ) : (
                 <Box

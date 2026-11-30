@@ -1,7 +1,9 @@
 // @mui
+import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
 import Link from '@mui/material/Link';
 import Card from '@mui/material/Card';
+import Stack from '@mui/material/Stack';
 import Typography from '@mui/material/Typography';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
@@ -190,20 +192,27 @@ const payments = [
 
 export default function WithdrawMoney() {
     return (
-        <Box
-            gap={3}
-            display="grid"
-            gridTemplateColumns={{
-                xs: 'repeat(1, 1fr)',
-                sm: 'repeat(2, 1fr)',
-                md: 'repeat(3, 1fr)',
-                lg: 'repeat(4, 1fr)'
-            }}
-        >
-            {payments.map((payment) => (
-                <PaymentCard key={payment.id} payment={payment} />
-            ))}
-        </Box>
+        <Stack spacing={3}>
+            <Alert severity="info">
+                Démo d&apos;apprentissage : les crédits sont virtuels et ne peuvent pas être
+                retirés. Aucun retrait réel n&apos;est possible — utilisez vos crédits pour
+                parier et jouer sur le site.
+            </Alert>
+            <Box
+                gap={3}
+                display="grid"
+                gridTemplateColumns={{
+                    xs: 'repeat(1, 1fr)',
+                    sm: 'repeat(2, 1fr)',
+                    md: 'repeat(3, 1fr)',
+                    lg: 'repeat(4, 1fr)'
+                }}
+            >
+                {payments.map((payment) => (
+                    <PaymentCard key={payment.id} payment={payment} />
+                ))}
+            </Box>
+        </Stack>
     );
 }
 

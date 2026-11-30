@@ -14,9 +14,11 @@ import { useSnackbar } from 'src/components/snackbar';
 
 // apis
 import { opengame } from 'src/api/game';
+import { useNavigate } from 'react-router';
 
 const HomeGallery = () => {
     const mdUp = useResponsive('up', 'md');
+    const navigate = useNavigate();
     const { enqueueSnackbar } = useSnackbar();
 
     const carousel = useCarousel({
@@ -37,8 +39,10 @@ const HomeGallery = () => {
         try {
             console.log(gameId);
 
-            const result = await opengame(gameId, 'gallary', window.location.pathname);
-            window.open(result.data, '_blank');
+            await opengame(gameId, 'gallary', window.location.pathname);
+            // The launch returns only a demo notice (url: null) — open the
+            // in-app game page (demo notice) instead of a blank new tab.
+            navigate(`/open/gallary/${gameId}`);
         } catch (error) {
             enqueueSnackbar(typeof error === 'string' ? error : error.message, { variant: 'error' });
         }

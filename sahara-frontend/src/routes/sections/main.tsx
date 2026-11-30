@@ -18,7 +18,7 @@ const ChickenPage = lazy(() => import('src/pages/chicken-page'));
 const AviatorPage = lazy(() => import('src/pages/aviator-page'));
 const RacingPage = lazy(() => import('src/pages/racing-page'));
 const Tournaments = lazy(() => import('src/pages/tournaments'));
-// const TurboGame = lazy(() => import('src/pages/turbo-page'));
+const TurboGame = lazy(() => import('src/pages/turbo-page'));
 const ContactUsPage = lazy(() => import('src/pages/contact-us'));
 const ItalianLottery = lazy(() => import('src/pages/italian-lottery'));
 
@@ -28,6 +28,7 @@ const GamePlay = lazy(() => import('src/pages/game-play'));
 const RacingPlay = lazy(() => import('src/pages/racing-play'));
 const ChickenPlay = lazy(() => import('src/pages/chicken-play'));
 const AviatorPlay = lazy(() => import('src/pages/aviator-play'));
+const TurboPlay = lazy(() => import('src/pages/turbo-play'));
 const VipCasinoPlay = lazy(() => import('src/pages/vip-casino-play'));
 // ----------------------------------------------------------------------
 
@@ -176,6 +177,28 @@ export const mainRoutes = [
                             {
                                 path: ':id',
                                 element: <RacingPlay />
+                            }
+                        ]
+                    }
+                ]
+            },
+            {
+                path: 'turbogame',
+                children: [
+                    {
+                        index: true,
+                        element: <TurboGame />
+                    },
+                    {
+                        path: ':id',
+                        children: [
+                            {
+                                index: true,
+                                element: <TurboGame />
+                            },
+                            {
+                                path: ':id',
+                                element: <TurboPlay />
                             }
                         ]
                     }

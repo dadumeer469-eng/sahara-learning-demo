@@ -94,7 +94,10 @@ const CasinoGameList = () => {
 
     const init = useCallback(async () => {
         if (providerName === undefined || providerName === '') {
-            const res = await gameget('racing');
+            // The demo backend only populates the 'casino' category
+            // (gameget('racing') matches 0 games), so the default racing
+            // list shows the demo catalog instead of an empty page.
+            const res = await gameget('casino');
 
             setProviderGameList(res.data);
         } else {

@@ -23,7 +23,17 @@ import N2Game from '../provider-each/n2game';
 
 export default function LiveCasinoView() {
     const settings = useSettingsContext();
-    const { providerName } = useGameContext();
+    const { providerName, providerGameList } = useGameContext();
+
+    // The demo catalog only has providers demolive/demospin/demowin, so the
+    // Evolution/Pragmatic/Portomaso/TVBet/Vivo showcase blocks would all be
+    // empty. Show a showcase only when it actually has games; when none do,
+    // fall back to the full demo game grid instead of an empty page.
+    const hasProviderGames = (name: string) =>
+        providerGameList.some((g: any) => g?.provider?.name === name);
+    const showcaseNames = ['Evolution', 'Pragmatic Play Live', 'Portomaso', 'TVBet', 'VivoLive'];
+    const showShowcases = showcaseNames.some(hasProviderGames);
+
     return (
         <Container maxWidth={settings.themeStretch && false} sx={{ px: { md: '130px !important' } }}>
             <CasinoCarousel />
@@ -32,18 +42,17 @@ export default function LiveCasinoView() {
                     <CasinoProviders />
                 </Grid>
                 <Grid md={10.2} xs={12}>
-                    {providerName === 'All' ? (
+                    {providerName === 'All' && showShowcases && (
                         <Stack>
-                            <Evolution />
-                            <ProagmaticLive />
-                            <Portomaso />
-                            <TVbet />
-                            <VivoGame />
+                            {hasProviderGames('Evolution') && <Evolution />}
+                            {hasProviderGames('Pragmatic Play Live') && <ProagmaticLive />}
+                            {hasProviderGames('Portomaso') && <Portomaso />}
+                            {hasProviderGames('TVBet') && <TVbet />}
+                            {hasProviderGames('VivoLive') && <VivoGame />}
                             {/* <N2Game /> */}
                         </Stack>
-                    ) : (
-                        <CasinoGameList />
                     )}
+                    {(providerName !== 'All' || !showShowcases) && <CasinoGameList />}
                 </Grid>
             </Grid>
         </Container>

@@ -80,12 +80,12 @@ const HomeLive = () => {
                 if (result.url === undefined) {
                     gameURLset(result);
                     if (!mdUp) {
-                        window.open(result, '_blank');
+                        navigate(`/open/${item.title}/${item.gameid}`);
                     }
                 } else {
                     gameURLset(result.url);
                     if (!mdUp) {
-                        window.open(result.url, '_blank');
+                        navigate(`/open/${item.title}/${item.gameid}`);
                     }
                 }
             } else {
@@ -93,12 +93,12 @@ const HomeLive = () => {
                 if (result.data === undefined) {
                     gameURLset(result);
                     if (!mdUp) {
-                        window.open(result, '_blank');
+                        navigate(`/open/${item.title}/${item.gameid}`);
                     }
                 } else {
                     gameURLset(result.data);
                     if (!mdUp) {
-                        window.open(result.data, '_blank');
+                        navigate(`/open/${item.title}/${item.gameid}`);
                     }
                 }
             }

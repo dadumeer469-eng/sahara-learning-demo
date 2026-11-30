@@ -81,12 +81,12 @@ const HomeLive = () => {
             if (result.data === undefined) {
                 gameURLset(result);
                 if (!mdUp) {
-                    window.open(result, '_blank');
+                    navigate(`/open/${item.provider}/${item.gameid}`);
                 }
             } else {
                 gameURLset(result.data);
                 if (!mdUp) {
-                    window.open(result.data, '_blank');
+                    navigate(`/open/${item.provider}/${item.gameid}`);
                 }
             }
             if (mdUp) {

@@ -161,12 +161,12 @@ const HomeGallery = () => {
                 if (result.url === undefined) {
                     gameURLset(result);
                     if (!mdUp) {
-                        window.open(result, '_blank');
+                        navigate(`/open/${item.provider.name}/${item.gameid}`);
                     }
                 } else {
                     gameURLset(result.url);
                     if (!mdUp) {
-                        window.open(result.url, '_blank');
+                        navigate(`/open/${item.provider.name}/${item.gameid}`);
                     }
                 }
                 navigate(`/open/${item.provider.name}/${item.gameid}`);
@@ -175,12 +175,12 @@ const HomeGallery = () => {
                 if (result.data === undefined) {
                     gameURLset(result);
                     if (!mdUp) {
-                        window.open(result, '_blank');
+                        navigate(`/open/${item.provider.name}/${item.gameid}`);
                     }
                 } else {
                     gameURLset(result.data);
                     if (!mdUp) {
-                        window.open(result.data, '_blank');
+                        navigate(`/open/${item.provider.name}/${item.gameid}`);
                     }
                 }
                 if (mdUp) {

@@ -1,14 +1,24 @@
 // @mui
+import Alert from '@mui/material/Alert';
 import Box from '@mui/material/Box';
+import Button from '@mui/material/Button';
+import CircularProgress from '@mui/material/CircularProgress';
 import Link from '@mui/material/Link';
 import Card from '@mui/material/Card';
+import Stack from '@mui/material/Stack';
+import TextField from '@mui/material/TextField';
 import Typography from '@mui/material/Typography';
 import Table from '@mui/material/Table';
 import TableBody from '@mui/material/TableBody';
 import TableCell from '@mui/material/TableCell';
 import TableRow from '@mui/material/TableRow';
+import { useState } from 'react';
 // config
 import { ASSETS_API } from 'src/config-global';
+// utils
+import axios, { endpoints } from 'src/utils/axios';
+// auth
+import { useAuthContext } from 'src/auth/hooks';
 
 // components
 import Image from 'src/components/image';
@@ -220,21 +230,97 @@ const payments = [
 ];
 
 export default function DepositMoney() {
+    const { user } = useAuthContext();
+    const [amount, setAmount] = useState('1000');
+    const [loading, setLoading] = useState(false);
+    const [message, setMessage] = useState<string | null>(null);
+    const [error, setError] = useState<string | null>(null);
+
+    const handleTopup = async () => {
+        const value = Math.floor(Number(amount));
+        if (!value || value < 1 || value > 100000) {
+            setError('Le montant doit être entre 1 et 100 000 crédits.');
+            return;
+        }
+        setLoading(true);
+        setError(null);
+        setMessage(null);
+        try {
+            const res = await axios.post(endpoints.wallet.topup, { amount: value });
+            const balance = res.data?.balance;
+            setMessage(
+                `Recharge démo réussie : +${value.toLocaleString('fr-FR')} crédits. Nouveau solde : ${typeof balance === 'number' ? balance.toLocaleString('fr-FR') : user?.balance?.toLocaleString('fr-FR')} crédits.`
+            );
+        } catch (err) {
+            const msg =
+                err && typeof err === 'object' && 'error' in (err as Record<string, unknown>)
+                    ? String((err as Record<string, unknown>).error)
+                    : 'La recharge a échoué. Réessayez.';
+            setError(msg);
+        } finally {
+            setLoading(false);
+        }
+    };
+
     return (
-        <Box
-            gap={3}
-            display="grid"
-            gridTemplateColumns={{
-                xs: 'repeat(1, 1fr)',
-                sm: 'repeat(2, 1fr)',
-                md: 'repeat(3, 1fr)',
-                lg: 'repeat(4, 1fr)'
-            }}
-        >
-            {payments.map((payment) => (
-                <PaymentCard key={payment.id} payment={payment} />
-            ))}
-        </Box>
+        <Stack spacing={3}>
+            <Card sx={{ p: 3 }}>
+                <Stack spacing={2}>
+                    <Typography variant="h6" sx={{ fontWeight: 700 }}>
+                        Recharger des crédits démo
+                    </Typography>
+                    <Alert severity="info">
+                        Démo d&apos;apprentissage : aucun paiement réel. Rechargez gratuitement
+                        des crédits virtuels pour parier et jouer. Solde actuel :{' '}
+                        {user?.balance?.toLocaleString('fr-FR') ?? '—'} crédits.
+                    </Alert>
+                    <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
+                        <TextField
+                            label="Montant (crédits)"
+                            type="number"
+                            size="small"
+                            value={amount}
+                            onChange={(e) => setAmount(e.target.value)}
+                            inputProps={{ min: 1, max: 100000, step: 1 }}
+                            sx={{ width: 200 }}
+                        />
+                        {[1000, 5000, 10000].map((q) => (
+                            <Button
+                                key={q}
+                                size="small"
+                                variant={Number(amount) === q ? 'contained' : 'outlined'}
+                                onClick={() => setAmount(String(q))}
+                            >
+                                {q.toLocaleString('fr-FR')}
+                            </Button>
+                        ))}
+                        <Button variant="contained" disabled={loading} onClick={handleTopup}>
+                            {loading ? <CircularProgress size={20} color="inherit" /> : 'Recharger'}
+                        </Button>
+                    </Stack>
+                    {message && <Alert severity="success">{message}</Alert>}
+                    {error && <Alert severity="error">{error}</Alert>}
+                </Stack>
+            </Card>
+
+            <Typography variant="subtitle1" sx={{ fontWeight: 700 }}>
+                Méthodes de paiement (non disponibles en démo)
+            </Typography>
+            <Box
+                gap={3}
+                display="grid"
+                gridTemplateColumns={{
+                    xs: 'repeat(1, 1fr)',
+                    sm: 'repeat(2, 1fr)',
+                    md: 'repeat(3, 1fr)',
+                    lg: 'repeat(4, 1fr)'
+                }}
+            >
+                {payments.map((payment) => (
+                    <PaymentCard key={payment.id} payment={payment} />
+                ))}
+            </Box>
+        </Stack>
     );
 }
 

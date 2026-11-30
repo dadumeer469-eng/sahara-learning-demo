@@ -169,19 +169,15 @@ const HomeGallery = () => {
                 if (result.data === undefined) {
                     gameURLset(result);
                     if (!mdUp) {
-                        window.open(result, '_blank');
+                        navigate(`/open/${item.provider.name}/${item.gameid}`);
                     }
                 } else {
                     gameURLset(result.data);
                     if (!mdUp) {
-                        window.open(result.data, '_blank');
+                        navigate(`/open/${item.provider.name}/${item.gameid}`);
                     }
                 }
-                if (!mdUp) {
-                    window.open(result, '_blank');
-                } else {
-                    navigate(`/open/${item.provider.name}/${item.gameid}`);
-                }
+                navigate(`/open/${item.provider.name}/${item.gameid}`);
             }
         } catch (error) {
             enqueueSnackbar(typeof error === 'string' ? error : error.message, { variant: 'error' });

@@ -1,5 +1,6 @@
 import * as Yup from 'yup';
 import { useCallback } from 'react';
+import { useNavigate } from 'react-router';
 import { useForm } from 'react-hook-form';
 import { yupResolver } from '@hookform/resolvers/yup';
 // @mui
@@ -28,6 +29,8 @@ import { quickUpdateUser } from 'src/api/user';
 
 export default function ProfileAccount() {
     const { enqueueSnackbar } = useSnackbar();
+
+    const navigate = useNavigate();
 
     const { user } = useAuthContext();
     const UpdateUserSchema = Yup.object().shape({
@@ -139,10 +142,15 @@ export default function ProfileAccount() {
                                 </Stack>
                                 <Stack spacing={1} direction="row" alignItems="center">
                                     <Typography>{user?.balance || 0.0}</Typography>
-                                    <Typography color="textSecondary">EUR</Typography>
+                                    <Typography color="textSecondary">crédits</Typography>
                                 </Stack>
                             </Stack>
-                            <Button fullWidth variant="contained" color="primary">
+                            <Button
+                                fullWidth
+                                variant="contained"
+                                color="primary"
+                                onClick={() => navigate('/user/deposit')}
+                            >
                                 Deposit
                             </Button>
                         </Stack>

@@ -6,6 +6,7 @@ import { useResponsive } from 'src/hooks/use-responsive';
 
 import HomeCarousel from '../home-carousel';
 import HomeNav from '../home-nav';
+import HomeLiveStrip from './home-live-strip';
 import CardGallery from '../card-gallery';
 import CasnioGame from '../casino-game';
 import CardGame from '../card-game';
@@ -21,6 +22,7 @@ export default function HomeView() {
         <Container maxWidth={settings.themeStretch ? false : 'xl'} sx={{ mt: 2 }}>
             <HomeCarousel />
             <HomeNav />
+            <HomeLiveStrip />
             {mdUp && <CardGallery />}
             <CasnioGame />
             {mdUp && <CardGame />}

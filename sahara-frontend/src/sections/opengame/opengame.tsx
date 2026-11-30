@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 // @mui
 import Box from '@mui/material/Box';
 
@@ -11,11 +11,11 @@ import StarBorderIcon from '@mui/icons-material/StarBorder';
 import OpenInFullIcon from '@mui/icons-material/OpenInFull';
 import CloseIcon from '@mui/icons-material/Close';
 // components
-import { useSnackbar } from 'src/components/snackbar';
 import { useResponsive } from 'src/hooks/use-responsive';
 import { useNavigate } from 'react-router';
 
 // apis
+import { DemoNotice } from 'src/sections/demo-games';
 import { useGameContext } from '../casino/context';
 import './view/style.css';
 
@@ -23,11 +23,16 @@ import './view/style.css';
 
 const LiveCasinoCarousel = () => {
     const mdUp = useResponsive('up', 'md');
-    const { enqueueSnackbar } = useSnackbar();
+
     const navigate = useNavigate();
 
     const { playURL, gameInformation } = useGameContext();
     const [open, setOpen] = useState(true);
+
+    // The demo backend's launch endpoints return { mocked: true, url: null },
+    // and some launchers store the whole mock object as playURL — so a
+    // launch is only real when playURL is a non-empty string.
+    const showDemo = !playURL || playURL === 'no' || typeof playURL !== 'string';
 
     const backPage = () => {
         navigate(gameInformation.beforePath);
@@ -40,12 +45,6 @@ const LiveCasinoCarousel = () => {
             elem?.requestFullscreen();
         }
     };
-
-    useEffect(() => {
-        if (playURL === 'no' || !playURL) {
-            enqueueSnackbar('Game provider server error', { variant: 'error' });
-        }
-    }, [enqueueSnackbar, playURL]);
 
     return (
         <>
@@ -69,7 +68,11 @@ const LiveCasinoCarousel = () => {
                         py: 5
                     }}
                 >
-                    {playURL !== 'no' && (
+                    {showDemo ? (
+                        <Box sx={{ width: '100%', p: 3 }}>
+                            <DemoNotice />
+                        </Box>
+                    ) : (
                         <>
                             <iframe
                                 id="mygame"
@@ -125,7 +128,11 @@ const LiveCasinoCarousel = () => {
                 </Box>
             ) : (
                 <>
-                    {playURL !== 'no' && (
+                    {showDemo ? (
+                        <Box sx={{ p: 3 }}>
+                            <DemoNotice />
+                        </Box>
+                    ) : (
                         <Dialog fullScreen open={open} onClose={backPage}>
                             <Box
                                 sx={{

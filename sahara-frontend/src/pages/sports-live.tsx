@@ -1,26 +1,17 @@
 import { Helmet } from 'react-helmet-async';
 // sections
-// import { SportsLive } from 'src/sections/sports/view';
+import LiveMatches from 'src/sections/sports/view/live-matches';
 
 // ----------------------------------------------------------------------
 
 export default function UserProfilePage() {
-    // const { setActive } = useContext(SportsContext);
-
-    // useEffect(() => {
-    //     setActive('sports-live');
-    //     return () => {
-    //         setActive('ALL');
-    //     };
-    // }, [setActive]);
-
     return (
         <>
             <Helmet>
                 <title> Live Sports: Betgold216 Sports betting and online casino </title>
             </Helmet>
 
-            {/* <SportsLive /> */}
+            <LiveMatches liveOnly />
         </>
     );
 }

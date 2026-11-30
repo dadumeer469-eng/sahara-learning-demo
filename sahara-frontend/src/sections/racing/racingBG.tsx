@@ -9,7 +9,6 @@ import Link from '@mui/material/Link';
 import Dialog from '@mui/material/Dialog';
 // icons
 import HomeIcon from '@mui/icons-material/Home';
-import OpenInFullIcon from '@mui/icons-material/OpenInFull';
 
 // config
 import { ASSETS_API } from 'src/config-global';
@@ -21,6 +20,7 @@ import { useResponsive } from 'src/hooks/use-responsive';
 
 // apis
 import { opengame, twogamePlay, multigameOpen, pragmaticPlay } from 'src/api/game';
+import { RacingDemo } from 'src/sections/demo-games';
 import { useGameContext } from '../casino/context';
 import './view/style.css';
 
@@ -33,7 +33,7 @@ const LiveCasinoCarousel = () => {
 
     const mdUp = useResponsive('up', 'md');
 
-    const { providerGameList, gameURLset, playURL } = useGameContext();
+    const { providerGameList, gameURLset } = useGameContext();
 
     const { enqueueSnackbar } = useSnackbar();
     const [open, setOpen] = useState(false);
@@ -69,13 +69,6 @@ const LiveCasinoCarousel = () => {
 
     const handleClose = () => {
         setOpen(false);
-    };
-
-    const fullscreen = () => {
-        const elem = document.getElementById('mygame');
-        if (elem?.requestFullscreen) {
-            elem?.requestFullscreen();
-        }
     };
 
     useEffect(() => {
@@ -218,36 +211,10 @@ const LiveCasinoCarousel = () => {
                         >
                             <HomeIcon />
                         </Link>
-                        <Link
-                            href="#"
-                            underline="hover"
-                            onClick={fullscreen}
-                            width={25}
-                            height={25}
-                            sx={{
-                                background: 'white',
-                                borderRadius: '5px',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                mr: 3
-                            }}
-                        >
-                            <OpenInFullIcon />
-                        </Link>
                     </Box>
-                    <Stack
-                        sx={{
-                            borderRadius: 1,
-                            bgcolor: 'background.default',
-                            height: 'calc(100vh - 200px)'
-                        }}
-                        direction="row"
-                        flexWrap="wrap"
-                        justifyContent="space-between"
-                    >
-                        <iframe id="mygame" style={{ width: '100%' }} src={playURL} title="game play" />
-                    </Stack>
+                    <Box sx={{ p: 2, bgcolor: 'background.default' }}>
+                        <RacingDemo />
+                    </Box>
                 </Dialog>
             ) : (
                 <Dialog fullScreen open={open} onClose={handleClose}>
@@ -269,18 +236,9 @@ const LiveCasinoCarousel = () => {
                             <HomeIcon />
                         </Link>
                     </Box>
-                    <Stack
-                        sx={{
-                            borderRadius: 1,
-                            bgcolor: 'background.default',
-                            height: 'calc(100vh)'
-                        }}
-                        direction="row"
-                        flexWrap="wrap"
-                        justifyContent="space-between"
-                    >
-                        <iframe id="mygame" style={{ width: '100%' }} src={playURL} title="game play" />
-                    </Stack>
+                    <Box sx={{ p: 2, bgcolor: 'background.default' }}>
+                        <RacingDemo />
+                    </Box>
                 </Dialog>
             )}
         </>

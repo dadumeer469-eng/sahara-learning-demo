@@ -10,7 +10,7 @@ const Contacts = () => (
                 Complaints, queries, and difficulties are to be directed to our Customer Support Department on the
                 following email
             </Typography>
-            <Typography>support@gamblix.dev</Typography>
+            <Typography>support@sahara-learning.demo</Typography>
 
             <Stack alignItems="flex-start">
                 <Typography textAlign="start" color="textSecondary">

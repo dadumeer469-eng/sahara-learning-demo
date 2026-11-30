@@ -119,7 +119,7 @@ const PrivacyPolicy = () => (
                         promised you. Furthermore, we will only be able to comply with your request if we do not have a
                         legal obligation to actually retain that specific data, such as in the case of certain data
                         pertaining to self-excluded players. Any such requests should be submitted to
-                        support@gamblix.dev
+                        support@sahara-learning.demo
                     </Typography>
 
                     <Typography variant="h5" mt={2} color="white">
@@ -173,7 +173,7 @@ const PrivacyPolicy = () => (
                     <Typography fontWeight={400} color="white">
                         {`You have the right to withdraw your consent of having your information used for
                                     direct marketing at any time. This may be done by sending an email to our Customer
-                                    Support (support@gamblix.dev) or by clicking on the 'unsubscribe' option provided in
+                                    Support (support@sahara-learning.demo) or by clicking on the 'unsubscribe' option provided in
                                     each marketing email you receive.`}
                     </Typography>
                     <Typography fontWeight={400} color="white">

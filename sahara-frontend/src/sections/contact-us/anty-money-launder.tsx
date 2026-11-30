@@ -583,14 +583,14 @@ const PrivacyPolicy = () => (
                         <Typography fontWeight={400} color="textSecondary" mt={1}>
                             If you have any questions about our AML and KYC Policy, please contact via email:
                             <Box component="span" fontWeight="bold" color="#e9e9e9">
-                                &nbsp;&nbsp;support@gamblix.dev
+                                &nbsp;&nbsp;support@sahara-learning.demo
                             </Box>
                         </Typography>
                         <Typography fontWeight={400} color="textSecondary">
                             If you have any complains about our AML and KYC Policy or about the checks done on your
                             Account and your Person, please contact us via email
                             <Box component="span" fontWeight="bold" color="#e9e9e9">
-                                &nbsp;&nbsp;support@gamblix.dev
+                                &nbsp;&nbsp;support@sahara-learning.demo
                             </Box>
                         </Typography>
                     </Stack>

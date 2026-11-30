@@ -7,15 +7,14 @@ import Typography from '@mui/material/Typography';
 
 // components
 import { useResponsive } from 'src/hooks/use-responsive';
-import { useSnackbar } from 'src/components/snackbar';
 import { useNavigate } from 'react-router';
 
 // casino game provider game list
+import { DemoNotice } from 'src/sections/demo-games';
 import { useGameContext } from '../casino/context';
 
 const CasinoGameList = () => {
     const mdUp = useResponsive('up', 'md');
-    const { enqueueSnackbar } = useSnackbar();
     const navigate = useNavigate();
 
     const { providerName, playURL } = useGameContext();
@@ -31,11 +30,7 @@ const CasinoGameList = () => {
         }
     };
 
-    if (playURL === 'no') {
-        navigate('/casino');
-    } else if (!playURL) {
-        enqueueSnackbar('Game provider server error', { variant: 'error' });
-    }
+    const showDemo = !playURL || playURL === 'no' || typeof playURL !== 'string';
 
     return (
         <Stack spacing={2} mt={-4}>
@@ -63,7 +58,7 @@ const CasinoGameList = () => {
                         flexWrap="wrap"
                         justifyContent="space-between"
                     >
-                        <iframe id="mygame" style={{ width: '100%' }} src={playURL} title="game play" />
+                        {showDemo ? <DemoNotice /> : (<iframe id="mygame" style={{ width: '100%' }} src={playURL} title="game play" />)}
                     </Stack>
                 </Card>
             ) : (
@@ -88,7 +83,7 @@ const CasinoGameList = () => {
                         flexWrap="wrap"
                         justifyContent="space-between"
                     >
-                        <iframe id="mygame" style={{ width: '100%' }} src={playURL} title="game play" />
+                        {showDemo ? <DemoNotice /> : (<iframe id="mygame" style={{ width: '100%' }} src={playURL} title="game play" />)}
                     </Stack>
                 </>
             )}

@@ -75,7 +75,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 } else {
@@ -84,7 +84,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result.url, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 }
@@ -96,7 +96,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 } else {
@@ -105,7 +105,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result.data, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 }
@@ -147,7 +147,10 @@ const CasinoGameList = () => {
 
     const init = useCallback(async () => {
         if (providerName === undefined || providerName === '') {
-            const res = await gameget('casinovip');
+            // The demo backend only populates the 'casino' category
+            // (gameget('casinovip') matches 0 games), so the VIP default
+            // list shows the demo catalog instead of an empty page.
+            const res = await gameget('casino');
 
             setProviderGameList(res.data);
         } else if (providerName === 'favorite') {

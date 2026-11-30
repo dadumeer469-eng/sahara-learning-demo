@@ -91,12 +91,12 @@ const HomeNav = () => {
             if (result.data === undefined) {
                 gameURLset(result);
                 if (isMobile) {
-                    window.open(result, '_blank');
+                    navigate(`/open/${item.name}/${gameId}`);
                 }
             } else {
                 gameURLset(result.data);
                 if (isMobile) {
-                    window.open(result.data, '_blank');
+                    navigate(`/open/${item.name}/${gameId}`);
                 }
             }
             if (!isMobile) {

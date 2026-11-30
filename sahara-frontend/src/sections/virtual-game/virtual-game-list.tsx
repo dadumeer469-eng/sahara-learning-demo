@@ -2,12 +2,8 @@ import { useCallback, useEffect } from 'react';
 // @mui
 import Box from '@mui/material/Box';
 
-import Link from '@mui/material/Link';
 import Grid from '@mui/material/Grid';
 
-// icons
-import StarBorderIcon from '@mui/icons-material/StarBorder';
-import OpenInFullIcon from '@mui/icons-material/OpenInFull';
 // config
 import { ASSETS_API } from 'src/config-global';
 
@@ -31,7 +27,7 @@ const LiveCasinoCarousel = () => {
 
     const navigate = useNavigate();
 
-    const { initGetGame, gameInfoSet, providerGameList, gameURLset, playURL } = useGameContext();
+    const { initGetGame, gameInfoSet, providerGameList, gameURLset } = useGameContext();
 
     const { enqueueSnackbar } = useSnackbar();
 
@@ -58,22 +54,9 @@ const LiveCasinoCarousel = () => {
         [gameURLset, enqueueSnackbar, gameInfoSet, navigate]
     );
 
-    const fullscreen = () => {
-        const elem = document.getElementById('mygame');
-        if (elem?.requestFullscreen) {
-            elem?.requestFullscreen();
-        }
-    };
-
     useEffect(() => {
         initGetGame('virtual');
     }, [initGetGame]);
-
-    useEffect(() => {
-        if (providerGameList.length > 0) {
-            openGamePlay(providerGameList[0]);
-        }
-    }, [providerGameList, openGamePlay]);
 
     return (
         <>
@@ -97,59 +80,35 @@ const LiveCasinoCarousel = () => {
                         py: 5
                     }}
                 >
-                    {providerGameList.length > 0 && (
-                        <>
-                            <iframe
-                                id="mygame"
-                                style={{ width: '100%', height: '100%', border: 0 }}
-                                src={playURL}
-                                title="game play"
-                            />
-                            <Box
+                    <Grid container sx={{ padding: 2 }} spacing={1}>
+                        {providerGameList.map((item: any, key: number) => (
+                            <Grid
+                                item
+                                xs={6}
+                                md={3}
                                 sx={{
-                                    pl: 2,
-                                    display: 'flex',
-                                    flexDirection: 'column',
-                                    justifyContent: 'space-between',
-                                    gap: 2
+                                    borderRadius: '5px'
                                 }}
+                                key={key}
                             >
-                                <Link
-                                    href="#"
-                                    underline="hover"
-                                    // onClick={handleClose}
-                                    width={25}
-                                    height={25}
+                                <Box
                                     sx={{
-                                        borderRadius: '5px',
                                         display: 'flex',
                                         alignItems: 'center',
-                                        justifyContent: 'center',
-                                        color: 'white'
-                                    }}
-                                >
-                                    <StarBorderIcon />
-                                </Link>
-                                <Link
-                                    href="#"
-                                    underline="hover"
-                                    onClick={fullscreen}
-                                    width={25}
-                                    height={25}
-                                    sx={{
+                                        flexDirection: 'column',
                                         borderRadius: '5px',
-                                        display: 'flex',
-                                        alignItems: 'center',
-                                        justifyContent: 'center',
-                                        mr: 3,
-                                        color: 'white'
+                                        bgcolor: 'background.neutral',
+                                        width: '100%'
+                                    }}
+                                    onClick={() => {
+                                        openGamePlay(item);
                                     }}
                                 >
-                                    <OpenInFullIcon />
-                                </Link>
-                            </Box>
-                        </>
-                    )}
+                                    <Image src={item.image} height="186px" />
+                                </Box>
+                            </Grid>
+                        ))}
+                    </Grid>
                 </Box>
             ) : (
                 <Box

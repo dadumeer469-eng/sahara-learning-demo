@@ -85,7 +85,7 @@ export default function UserProfileView() {
 
     const { id } = useParams();
 
-    const [currentTab, setCurrentTab] = useState<string>('dashboard');
+    const [currentTab, setCurrentTab] = useState<string>('profile');
 
     const handleChangeTab = useCallback(
         (event: React.SyntheticEvent, newValue: string) => {
@@ -98,7 +98,8 @@ export default function UserProfileView() {
         if (id && TABS.find((tab) => tab.value === id)) {
             setCurrentTab(id);
         } else {
-            navigate('404');
+            // No (valid) tab in the URL — go to Profile instead of a 404.
+            navigate('/user/profile', { replace: true });
         }
     }, [id, navigate]);
 

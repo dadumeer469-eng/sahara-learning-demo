@@ -117,7 +117,7 @@ function CarouselItem({ item }: { item: string }) {
                             <Box component="img" src={`${ASSETS_API}/tournament/bank.svg`} />
                             <Typography>Pari minimum</Typography>
                         </Stack>
-                        <Typography>TND {fcustomCurrency(0)}</Typography>
+                        <Typography>0 crédits (démo)</Typography>
                     </Stack>
 
                     <Stack
@@ -131,7 +131,7 @@ function CarouselItem({ item }: { item: string }) {
                             <Box component="img" src={`${ASSETS_API}/tournament/recently.svg`} />
                             <Typography>Commencer</Typography>
                         </Stack>
-                        <Typography>01 Janvier 2024</Typography>
+                        <Typography>Démo — pas de date fixe</Typography>
                     </Stack>
 
                     <Stack

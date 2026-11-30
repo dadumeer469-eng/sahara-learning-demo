@@ -84,7 +84,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 } else {
@@ -93,7 +93,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result.url, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 }
@@ -105,7 +105,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 } else {
@@ -114,7 +114,7 @@ const CasinoGameList = () => {
                         if (!browserInfo.isChrome) {
                             navigate(`/open/${item.provider.name}/${item.gameid}`);
                         } else {
-                            window.open(result.data, '_blank');
+                            navigate(`/open/${item.provider.name}/${item.gameid}`);
                         }
                     }
                 }

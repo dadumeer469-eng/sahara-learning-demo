@@ -99,7 +99,22 @@ export const endpoints = {
         get: '/dashboard/getFreeBonus'
     },
     sports: {
-        open: '/sportsbook/callback/open'
+        open: '/sportsbook/callback/open',
+        live: '/sports/live',
+        events: '/sports/events',
+        placeBet: '/bets',
+        myBets: '/bets'
+    },
+    wallet: {
+        get: '/wallet',
+        topup: '/wallet/topup',
+        transactions: '/wallet/transactions'
+    },
+    exchange: {
+        book: '/exchange/book',
+        offer: '/exchange/offer',
+        myOffers: '/exchange/my-offers',
+        cancel: '/exchange/cancel'
     },
     favorite: {
         set: '/dashboard/favoriteSet',
