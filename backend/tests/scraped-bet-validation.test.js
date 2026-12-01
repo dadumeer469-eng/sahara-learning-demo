@@ -24,7 +24,7 @@ const crypto = require('node:crypto');
 
 process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-scraped-bet-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
-const { server } = require('../server/index');
+const { server, liveStore } = require('../server/index');
 const { db } = require('../server/db');
 const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
 const { ingestPayload } = require('../server/realdata');
@@ -36,7 +36,7 @@ function changeBalance(user, amount, type, note) {
     .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
   return balanceAfter;
 }
-const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets);
+const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
 // Same fabricated Crex-shaped payload as exchange.test.js.
 const fakeRealPayload = ({ matchId, state, status, t1 = 'Abu Dhabi Knight Riders', t2 = 'MI Emirates' }) => ({
   topMatches: {
@@ -136,9 +136,17 @@ test('fresh snapshot + matching lay price -> 201', async () => {
   assert.equal(r.data.offer.odds, 3.85);
 });
 
-test('price within tolerance (one tick) is accepted', async () => {
-  // 3.76 vs scraped 3.75: diff 0.01 <= max(0.02, 1% of 3.75) = 0.0375.
+test('price one tick off the live rate is REFUSED (exact match, owner 1 Dec 2026)', async () => {
+  // 3.76 vs scraped 3.75: the old one-tick tolerance is GONE — a taker
+  // offering one tick better than the live rate extracts that tick from
+  // the counterparty (loss protection). Exact match only.
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.76, stake: 100 });
+  assert.equal(r.status, 409);
+  assert.equal(r.data.code, 'RATE_MISMATCH');
+});
+
+test('price exactly at the live rate is accepted', async () => {
+  const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(r.status, 201, JSON.stringify(r.data));
 });
 
@@ -152,8 +160,7 @@ test('mismatched price -> 409 RATE_MISMATCH', async () => {
 test('stale snapshot (>60s old) -> 409 RATE_UNAVAILABLE', async () => {
   await postSnapshot(sampleSnapshot());
   const old = new Date(Date.now() - 120 * 1000).toISOString();
-  db.prepare('UPDATE scraped_rates SET received_at = ?, updated_at = ? WHERE match_key = ?')
-    .run(old, old, 'abu-dhabi-knight-riders-vs-mi-emirates');
+  assert.ok(liveStore._setReceivedAt('abu-dhabi-knight-riders-vs-mi-emirates', old));
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(r.status, 409);
   assert.equal(r.data.code, 'RATE_UNAVAILABLE');
@@ -162,7 +169,7 @@ test('stale snapshot (>60s old) -> 409 RATE_UNAVAILABLE', async () => {
 });
 
 test('no snapshot at all -> 409 RATE_UNAVAILABLE', async () => {
-  db.prepare('DELETE FROM scraped_rates').run();
+  liveStore.clearSnapshots();
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(r.status, 409);
   assert.equal(r.data.code, 'RATE_UNAVAILABLE');
@@ -203,7 +210,7 @@ test('snapshot matched by team names when matchKey differs', async () => {
   // Same teams, different slug order in matchKey: the backend must
   // still find it via the team-name rule (port of findSnapshotForEvent).
   // Delete the same-key row first so only the team-name rule can match.
-  db.prepare('DELETE FROM scraped_rates').run();
+  liveStore.clearSnapshots();
   await postSnapshot(sampleSnapshot({ matchKey: 'mi-emirates-vs-abu-dhabi-knight-riders' }));
   const r = await offer({ eventId: EV, selection: 'MI Emirates', side: 'lay', odds: 1.36, stake: 100 });
   assert.equal(r.status, 201, JSON.stringify(r.data));

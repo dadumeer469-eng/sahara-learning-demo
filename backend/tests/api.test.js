@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-test-')), 'test.db');
-const { server } = require('../server/index');
+const { server, liveStore } = require('../server/index');
 const { db } = require('../server/db');
 const { settleEvent, settleEventVoid } = require('../server/settle');
 const { ingestPayload } = require('../server/realdata');
@@ -22,7 +22,7 @@ function changeBalance(user, amount, type, note) {
     .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
   return balanceAfter;
 }
-const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload);
+const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload });
 // Fabricated Crex-shaped payload (same `state`/`status` options as before:
 // Preview / Complete, with `status` the result text for finished matches).
 const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real Beta' }) => ({

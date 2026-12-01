@@ -18,6 +18,8 @@ const { PROMOTIONS, CATEGORIES, RANKING } = require('./seed');
 const { settleEvent, settleEventVoid, settleLineBets } = require('./settle');
 const agents = require('./agents');
 const { createRealDataPoller, isTodayPkt } = require('./realdata');
+const { createLiveStore } = require('./liveStore');
+const adminReports = require('./adminReports');
 const exchange = require('./exchange');
 const { attachLivePush } = require('./livePush');
 
@@ -225,11 +227,26 @@ const eventRow = (r) => {
   return row;
 };
 
+// ---- LIVE STORE (in-memory live data — owner 1 Dec 2026) -------------
+// Live match data (Crex fixtures/scores + scraped reference-site rates)
+// lives ONLY here, in memory. NO live endpoint reads Turso, and the
+// Crex poller writes here, never to the events/scraped_rates tables.
+// WHY: the Turso libSQL worker facade blocks the Node main thread
+// synchronously (Atomics.wait, up to 30s per call — see dbFacade.js),
+// so every live endpoint that did DB calls hung for ~30s after the
+// 05:21 Turso redeploy (1 Dec 2026 outage). Moving the live path to
+// memory removes the DB from the request path entirely: a slow or dead
+// Turso can no longer stop the site from answering. Turso keeps ONLY
+// durable data (users, bets/offers/pairs, transactions, commission,
+// settlements, settings, audit log) — written only on bet/account
+// actions, never by background polling (SAVE-ONLY-ON-BET).
+const liveStore = createLiveStore();
+
 // Real cricket data poller (Crex live-score feed — see realdata.js).
 // Polls every 30 s (the feed's own CDN cache floor), upserts real
-// fixtures/live scores/results into the events table (ids "cbz-*"),
-// prices them with our own demo odds model and settles finished matches
-// through the same shared settlement logic.
+// fixtures/live scores/results into the IN-MEMORY events mirror (ids
+// "cbz-*"), prices them with our own demo odds model and settles
+// finished matches through the same shared settlement logic.
 // Started only when this file is run as the server; SAHARA_REAL=0 disables.
 //
 // NOTE (2026-11-30, Meer's direct order): the simulated live-cricket
@@ -237,11 +254,11 @@ const eventRow = (r) => {
 // matches are served — "jo match real me chal rahi hai wahi chale,
 // fake koi bhi nhi."
 const realdata = createRealDataPoller({
-  db, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+  db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
   // After every successful feed ingest, the exchange's two disclosed
   // liquidity bots re-post their standing offers around the fresh
   // SCRAPED rates (server/exchange.js). Demo liquidity only — play credits.
-  onPoll: () => exchange.refreshBotLiquidity(db, changeBalance),
+  onPoll: () => exchange.refreshBotLiquidity(db, liveStore, changeBalance),
 });
 const betRow = (r) => ({
   id: r.id, eventId: r.event_id, market: r.market, selection: r.selection,
@@ -351,8 +368,8 @@ route('GET', '/admin/stats', (req, res) => {
   const totalTopup = db.prepare(`SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE type = 'topup' ${inScopeBets.replace(/user_id/g, 'user_id')}`).get(...args).s;
   const totalBalance = db.prepare(`SELECT COALESCE(SUM(balance), 0) s FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}`).get(...args).s;
   const eventCounts = { live: 0, upcoming: 0, finished: 0 };
-  for (const r of db.prepare('SELECT status, COUNT(*) c FROM events GROUP BY status').all()) {
-    if (r.status in eventCounts) eventCounts[r.status] = r.c;
+  for (const ev of liveStore.allEvents()) {
+    if (ev.status in eventCounts) eventCounts[ev.status] += 1;
   }
   return send(res, 200, {
     users, openBets, settledBets, totalStaked, totalTopup, totalBalance,
@@ -384,18 +401,38 @@ route('GET', '/admin/users', (req, res) => {
 route('GET', '/admin/bets', (req, res) => {
   const staff = requireStaff(req, res); if (!staff) return;
   const ids = agents.visibleIds(db, staff);
-  const scope = ids ? `AND b.user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const rows = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
-                            FROM bets b
-                            LEFT JOIN users u ON u.id = b.user_id
-                            LEFT JOIN events e ON e.id = b.event_id
-                            WHERE 1 = 1 ${scope}
-                            ORDER BY b.created_at DESC LIMIT 500`).all(...(ids || []));
-  return send(res, 200, rows.map((r) => ({
-    ...betRow(r), userEmail: r.user_email,
-    eventLabel: (r.home && r.away) ? `${r.home} vs ${r.away}` : r.event_id,
-    league: r.league || null,
-  })));
+  // UNIFIED bet history (owner 1 Dec 2026): legacy bets + exchange
+  // offers + matched pairs, each with the user, the RATE, stake,
+  // status/winner and TIME + DATE — fancy included. The old version
+  // read only the `bets` table, so a user with real matched exchange
+  // bets showed "No bets yet". Date-wise, newest first, max 500.
+  const rows = [];
+  for (const s of adminReports.matchSummaries(db, liveStore, ids)) {
+    for (const b of adminReports.listBetsForEvent(db, liveStore, s.eventId, ids)) {
+      rows.push({ ...b, eventId: s.eventId, eventLabel: s.label, league: s.league || null });
+    }
+  }
+  rows.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+  return send(res, 200, rows.slice(0, 500));
+});
+
+// ---- Match Reports (owner 1 Dec 2026, voice call 05:33) --------------
+// Per MATCH: admin profit on that match, admin loss on that match,
+// WHICH users bet on it, who WON and who LOST. Per BET: which user, at
+// WHICH RATE, with TIME + DATE. Fancy bets get the same full record.
+// All of it from the durable Turso tables (bets / exchange_offers /
+// exchange_pairs) via server/adminReports.js; the mirror supplies
+// only the match labels. Agents see only their downline (null = master).
+route('GET', '/admin/matches', (req, res) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  return send(res, 200, adminReports.matchSummaries(db, liveStore, ids));
+});
+
+route('GET', '/admin/matches/:eventId', (req, res, params) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const ids = agents.visibleIds(db, staff);
+  return send(res, 200, adminReports.matchReport(db, liveStore, String(params.eventId || ''), ids));
 });
 
 route('GET', '/admin/transactions', (req, res) => {
@@ -856,8 +893,8 @@ route('GET', '/admin/overview', (req, res) => {
   const ggr = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')})` : '')).get(...args).ggr;
   const ggrToday = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = date('now')` : "WHERE date(created_at) = date('now')")).get(...args).ggr;
   const eventCounts = { live: 0, upcoming: 0, finished: 0 };
-  for (const r of db.prepare("SELECT status, COUNT(*) c FROM events WHERE id LIKE 'cbz-%' GROUP BY status").all()) {
-    if (r.status in eventCounts) eventCounts[r.status] = r.c;
+  for (const ev of liveStore.allEvents()) {
+    if (ev.status in eventCounts) eventCounts[ev.status] += 1;
   }
   const txns = db.prepare(`SELECT t.*, u.email AS user_email FROM transactions t
                             LEFT JOIN users u ON u.id = t.user_id
@@ -908,6 +945,12 @@ route('GET', '/admin/users/:id', (req, res, params) => {
   return send(res, 200, {
     user: adminUserRow(targetWithParent),
     bets: bets.map(adminBetRow),
+    // UNIFIED history (owner 1 Dec 2026): legacy bets + exchange offers
+    // + matched pairs, each with the user, the RATE, stake, status and
+    // TIME + DATE (fancy included) — the old `bets` list above reads
+    // only the legacy table. Plus per-match P/L for this user.
+    betHistory: adminReports.unifiedHistoryForUser(db, liveStore, target.id),
+    matchPL: adminReports.userMatchPL(db, liveStore, target.id),
     transactions: txns.map(txnRow),
     exposure: { openStake: exp.openStake, openBets: exp.openBets, maxPayout: exp.maxPayout, escrowHeld },
   });
@@ -982,39 +1025,31 @@ route('POST', '/admin/bets/:id/void', async (req, res, params) => {
 route('GET', '/admin/events', (req, res) => {
   const admin = requireAdmin(req, res); if (!admin) return;
   const status = queryParams(req).get('status');
-  const rows = (status === 'live' || status === 'upcoming' || status === 'finished')
-    ? db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' AND status = ? ORDER BY start_time").all(status)
-    : db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
-  return send(res, 200, rows.map((r) => {
-    let markets = [];
-    try { markets = JSON.parse(r.markets); } catch { markets = []; }
-    return {
-      id: r.id, home: r.home, away: r.away, league: r.league || null,
-      status: r.status, startTime: r.start_time,
-      markets: markets.map((m) => ({
-        name: m.name, kind: m.kind || null, status: m.status,
-        selections: Array.isArray(m.selections) ? m.selections.length : 0,
-      })),
-    };
-  }));
+  const rows = liveStore.allEvents().filter((ev) =>
+    (status === 'live' || status === 'upcoming' || status === 'finished')
+      ? ev.status === status : true);
+  return send(res, 200, rows.map((ev) => ({
+    id: ev.id, home: ev.home, away: ev.away, league: ev.league || null,
+    status: ev.status, startTime: ev.startTime,
+    markets: (Array.isArray(ev.markets) ? ev.markets : []).map((m) => ({
+      name: m.name, kind: m.kind || null, status: m.status,
+      selections: Array.isArray(m.selections) ? m.selections.length : 0,
+    })),
+  })));
 });
 
 const marketToggle = (toStatus) => async (req, res, params) => {
   const admin = requireAdmin(req, res); if (!admin) return;
   await readBody(req);
-  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(String(params.id || ''));
-  if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
-  let markets;
-  try { markets = JSON.parse(ev.markets); } catch { markets = []; }
-  const mkt = markets.find((m) => m.name === params.marketName);
-  if (!mkt) return send(res, 404, { error: 'market not found for this event' });
-  if (toStatus === 'open' && mkt.status === 'settled') {
-    return send(res, 400, { error: 'a settled market cannot be resumed (demo)' });
-  }
-  mkt.status = toStatus;
-  db.prepare('UPDATE events SET markets = ? WHERE id = ?').run(JSON.stringify(markets), ev.id);
-  logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${mkt.name}`);
-  return send(res, 200, { eventId: ev.id, market: mkt.name, status: mkt.status });
+  const ev = liveStore.getEvent(String(params.id || ''));
+  if (!ev) return send(res, 404, { error: 'event not found' });
+  // The override lives on the mirror entry (never a Turso row) and is
+  // re-applied on every poll rebuild, so a suspension is never silently
+  // overwritten by the next Crex tick.
+  const updated = liveStore.setMarketStatus(ev.id, params.marketName, toStatus);
+  if (!updated) return send(res, 404, { error: 'market not found for this event' });
+  logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${params.marketName}`);
+  return send(res, 200, { eventId: ev.id, market: updated.market, status: updated.status });
 };
 route('POST', '/admin/events/:id/markets/:marketName/suspend', marketToggle('suspended'));
 route('POST', '/admin/events/:id/markets/:marketName/resume', marketToggle('open'));
@@ -1022,12 +1057,13 @@ route('POST', '/admin/events/:id/markets/:marketName/resume', marketToggle('open
 route('POST', '/admin/events/:id/settle', async (req, res, params) => {
   const admin = requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
-  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(String(params.id || ''));
+  const ev = liveStore.getEvent(String(params.id || ''));
   if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
   if (ev.status === 'finished') return send(res, 400, { error: 'event already finished (demo)' });
   if (b.void === true) {
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
     const settled = settleEventVoid(db, changeBalance, ev, { reason });
+    liveStore.markFinished(ev.id, { winner: null, void: true, reason });
     logAdmin(admin, 'event.settle.void', `${ev.id} — ${reason || 'no result'}`);
     return send(res, 200, { eventId: ev.id, settledBets: settled });
   }
@@ -1036,6 +1072,7 @@ route('POST', '/admin/events/:id/settle', async (req, res, params) => {
   const homeScore = Number.isFinite(Number(b.homeScore)) ? Number(b.homeScore) : undefined;
   const awayScore = Number.isFinite(Number(b.awayScore)) ? Number(b.awayScore) : undefined;
   const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
+  liveStore.markFinished(ev.id, { homeScore, awayScore, winner });
   logAdmin(admin, 'event.settle', `${ev.id} winner=${winner}`);
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled });
 });
@@ -1045,7 +1082,7 @@ route('GET', '/admin/exposure', (req, res) => {
   const ids = agents.visibleIds(db, staff);
   const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
   const args = ids || [];
-  const events = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
+  const events = liveStore.allEvents();
   const perEvent = events.map((ev) => {
     const bets = db.prepare(`SELECT COUNT(*) AS openBets, COALESCE(SUM(stake), 0) AS staked,
                               COALESCE(SUM(potential_return - stake), 0) AS maxPayout
@@ -1528,16 +1565,25 @@ route('GET', '/admin/risk', (req, res) => {
   const ids = agents.visibleIds(db, staff);
   const scopeBets = ids ? `AND b.user_id IN (${ids.map(() => '?').join(',')})` : '';
   const args = ids || [];
+  // Event labels/status come from the IN-MEMORY mirror (the events
+  // table is no longer written by the live path — 1 Dec 2026 split).
+  const eventInfo = new Map(liveStore.allEvents().map((ev) => [ev.id, ev]));
+  const labelOf = (id) => {
+    const ev = eventInfo.get(id);
+    return ev ? `${ev.home} vs ${ev.away}` : id;
+  };
+  const statusOf = (id) => eventInfo.get(id)?.status || null;
+  const finishedIds = [...eventInfo.values()].filter((ev) => ev.status === 'finished').map((ev) => ev.id);
   const totalExposure = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
                                      FROM bets b WHERE b.status = 'open' ${scopeBets}`).get(...args).s;
-  const perEvent = db.prepare(`SELECT b.event_id, e.home, e.away, e.status,
+  const perEvent = db.prepare(`SELECT b.event_id,
       COUNT(*) AS openBets, COALESCE(SUM(b.stake), 0) AS staked,
       COALESCE(SUM(b.potential_return - b.stake), 0) AS exposure
-      FROM bets b LEFT JOIN events e ON e.id = b.event_id
+      FROM bets b
       WHERE b.status = 'open' ${scopeBets} GROUP BY b.event_id ORDER BY exposure DESC`).all(...args)
     .map((r) => ({
-      eventId: r.event_id, label: r.home && r.away ? `${r.home} vs ${r.away}` : r.event_id,
-      status: r.status, openBets: r.openBets, staked: r.staked, exposure: r.exposure,
+      eventId: r.event_id, label: labelOf(r.event_id),
+      status: statusOf(r.event_id), openBets: r.openBets, staked: r.staked, exposure: r.exposure,
     }));
   const perAgent = (agents.isMaster(staff)
     ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0").all()
@@ -1546,27 +1592,27 @@ route('GET', '/admin/risk', (req, res) => {
       const open = agents.openExposure(db, downIds);
       return { agentId: a.id, agentEmail: a.email, ...open };
     });
-  const topSelections = db.prepare(`SELECT b.event_id, e.home, e.away, b.market, b.selection,
+  const topSelections = db.prepare(`SELECT b.event_id, b.market, b.selection,
       COUNT(*) AS bets, COALESCE(SUM(b.stake), 0) AS stake,
       COALESCE(SUM(b.potential_return), 0) AS potentialPayout,
       COALESCE(SUM(b.potential_return - b.stake), 0) AS netExposure
-      FROM bets b LEFT JOIN events e ON e.id = b.event_id
+      FROM bets b
       WHERE b.status = 'open' ${scopeBets}
       GROUP BY b.event_id, b.market, b.selection ORDER BY stake DESC LIMIT 20`).all(...args)
     .map((r) => ({
-      eventId: r.event_id, eventLabel: r.home && r.away ? `${r.home} vs ${r.away}` : r.event_id,
+      eventId: r.event_id, eventLabel: labelOf(r.event_id),
       market: r.market, selection: r.selection, bets: r.bets, stake: r.stake,
       potentialPayout: r.potentialPayout, netExposure: r.netExposure,
     }));
-  const unsettledFinished = db.prepare(`SELECT e.id, e.home, e.away,
+  const unsettledFinished = finishedIds.length ? db.prepare(`SELECT b.event_id,
       COUNT(b.id) AS openBets, COALESCE(SUM(b.stake), 0) AS openStake
-      FROM events e JOIN bets b ON b.event_id = e.id
-      WHERE e.status = 'finished' AND b.status = 'open' ${scopeBets.replace(/b\.user_id/g, 'b.user_id')}
-      GROUP BY e.id ORDER BY openStake DESC`).all(...args)
+      FROM bets b
+      WHERE b.event_id IN (${finishedIds.map(() => '?').join(',')}) AND b.status = 'open' ${scopeBets.replace(/b\.user_id/g, 'b.user_id')}
+      GROUP BY b.event_id ORDER BY openStake DESC`).all(...finishedIds, ...args)
     .map((r) => ({
-      eventId: r.id, label: r.home && r.away ? `${r.home} vs ${r.away}` : r.id,
+      eventId: r.event_id, label: labelOf(r.event_id),
       openBets: r.openBets, openStake: r.openStake,
-    }));
+    })) : [];
   const ceiling = getSetting('liability_ceiling');
   return send(res, 200, {
     totalExposure, liabilityCeiling: ceiling,
@@ -1583,16 +1629,24 @@ route('GET', '/admin/dashboard', (req, res) => {
   const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
   const args = ids || [];
   const today = new Date().toISOString().slice(0, 10);
+  // Live/upcoming/finished event ids come from the IN-MEMORY mirror
+  // (the events table is no longer written by the live path).
+  const eventInfo = new Map(liveStore.allEvents().map((ev) => [ev.id, ev]));
+  const idsFor = (status) => [...eventInfo.values()].filter((ev) => ev.status === status).map((ev) => ev.id);
+  const liveIds = idsFor('live');
+  const upcomingIds = idsFor('upcoming');
+  const finishedIds = idsFor('finished');
+  const inList = (list) => (list.length ? `AND b.event_id IN (${list.map(() => '?').join(',')})` : 'AND 1 = 0');
   const turnoverToday = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(today, ...args).s;
   const betsPlaced = db.prepare(`SELECT COUNT(*) c FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(today, ...args).c;
   const potentialPayout = db.prepare(`SELECT COALESCE(SUM(potential_return), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s;
   const openLiability = db.prepare(`SELECT COALESCE(SUM(potential_return - stake), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s;
   const liabilityLive = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
-                                     FROM bets b JOIN events e ON e.id = b.event_id
-                                     WHERE b.status = 'open' AND e.status = 'live' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...args).s;
+                                     FROM bets b
+                                     WHERE b.status = 'open' ${inList(liveIds)} ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...liveIds, ...args).s;
   const liabilityPreMatch = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
-                                     FROM bets b JOIN events e ON e.id = b.event_id
-                                     WHERE b.status = 'open' AND e.status = 'upcoming' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...args).s;
+                                     FROM bets b
+                                     WHERE b.status = 'open' ${inList(upcomingIds)} ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...upcomingIds, ...args).s;
   const ggrToday = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = date('now')` : "WHERE date(created_at) = date('now')")).get(...args).ggr;
   const trend = [];
   for (let i = 6; i >= 0; i -= 1) {
@@ -1610,8 +1664,8 @@ route('GET', '/admin/dashboard', (req, res) => {
       WHERE date(b.created_at) = date('now') ${scopeBets.replace(/user_id/g, 'b.user_id')}
       GROUP BY u.id, u.email ORDER BY turnover DESC LIMIT 5`).all(...args)
     .map((r) => ({ email: r.email, bets: r.bets, turnover: r.turnover }));
-  const unsettledFinished = db.prepare(`SELECT COUNT(*) c FROM events e JOIN bets b ON b.event_id = e.id
-      WHERE e.status = 'finished' AND b.status = 'open' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...args).c;
+  const unsettledFinished = finishedIds.length ? db.prepare(`SELECT COUNT(*) c FROM bets b
+      WHERE b.event_id IN (${finishedIds.map(() => '?').join(',')}) AND b.status = 'open' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...finishedIds, ...args).c : 0;
   const leaderboard = (agents.isMaster(staff)
     ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0").all()
     : [staff]).map((a) => {
@@ -1765,12 +1819,13 @@ route('GET', '/sports/events', (req, res) => {
   // of the gate:
   //   hasFreshScraped — a scraped snapshot exists and is <= 60s old
   //   hasFancy        — that snapshot carries >= 1 fancy row
-  const rows = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
+  // LIVE PATH (1 Dec 2026): rows come from the in-memory mirror, never
+  // from Turso — a slow DB must never stop this endpoint answering.
   const out = [];
-  for (const r of rows) {
-    if (!isTodayPkt(r.start_time) && r.status !== 'live') continue;
-    const row = eventRow(r);
-    const snap = exchange.scrapedSnapshotForEvent(db, r.home, r.away);
+  for (const ev of liveStore.allEvents()) {
+    if (!isTodayPkt(ev.startTime) && ev.status !== 'live') continue;
+    const row = liveStore.publicEvent(ev);
+    const snap = exchange.scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
     const fresh = exchange.isFreshSnapshot(snap);
     row.hasFreshScraped = fresh;
     row.hasFancy = fresh && snap.data && Array.isArray(snap.data.fancy)
@@ -1781,12 +1836,9 @@ route('GET', '/sports/events', (req, res) => {
 });
 
 route('GET', '/sports/events/:eventId', (req, res, params) => {
-  if (!params.eventId.startsWith('cbz-')) {
-    return send(res, 404, { error: 'event not found (only real matches are served)' });
-  }
-  const row = db.prepare('SELECT * FROM events WHERE id = ?').get(params.eventId);
-  if (!row) return send(res, 404, { error: 'event not found' });
-  return send(res, 200, eventRow(row));
+  const ev = liveStore.getEvent(String(params.eventId || ''));
+  if (!ev) return send(res, 404, { error: 'event not found' });
+  return send(res, 200, liveStore.publicEvent(ev));
 });
 
 // ---- POST /bets is DELETED (rebuild B-1, 2026-12-01) ------------------
@@ -1828,39 +1880,60 @@ route('GET', '/bets', (req, res) => {
 // anything older means the feed is dead and betting on that match must
 // pause.
 //
-// Price tolerance: |requested - scraped| <= max(0.02, 1% of scraped).
-// The scraper refreshes every ~1s, so one odds tick can move between
-// the user tapping a price and the POST landing. 0.02 covers the minimum
-// tick on low prices (e.g. 1.35 -> 1.36 is 0.01) and 1% covers one tick
-// on higher prices (e.g. 3.75 -> 3.79). Fancy prices are runs lines, so
-// the same formula covers one line tick (156 -> 157). Anything larger
-// is a real move and the user must re-tap the new price.
+// MIRROR BET ACCEPTANCE (owner 1 Dec 2026, voice call 05:44): our site
+// accepts a bet ONLY when the reference site is accepting bets. A
+// Suspend, Ball Running, dimmed/rain-closed market, or a stale/missing
+// snapshot on the reference site means WE refuse too (409) — exactly
+// mirroring the reference, never a second late, never a stale price.
+// The scraped helpers return null for a suspended / ball-running /
+// missing selection, which these validators turn into RATE_UNAVAILABLE;
+// a market-level closed flag on the snapshot does the same.
+//
+// RATE-MATCHED BETS ONLY (owner 1 Dec 2026, 05:45 — loss protection):
+// the offered price must match the fresh scraped rate EXACTLY (the
+// middle bright Back/Lay rate). The old one-tick tolerance is GONE:
+// a taker offering one tick better than the live rate extracts that
+// tick from the counterparty (usually a bot) — a loss. If the price
+// moved, the bet is refused (RATE_MISMATCH) and the user re-taps the
+// new price; the bet slip already surfaces "price changed". The only
+// slack is 1e-9 for float representation, never a price tick.
 const rateUnavailable = () => new exchange.HttpError(409,
   'Live rates unavailable — betting paused for this match', 'RATE_UNAVAILABLE');
 const rateMismatch = () => new exchange.HttpError(409,
   'Live rate changed — please try again', 'RATE_MISMATCH');
 
+// Exact price equality (float-noise only): a one-tick difference is a
+// different price and must be refused, not tolerated (see above).
+const pricesEqual = (a, b) => Math.abs(a - b) < 1e-9;
+
 // Throws HttpError 409 (RATE_UNAVAILABLE / RATE_MISMATCH) unless the
-// requested price matches the fresh scraped Match Odds price for this
-// selection: back offers compare against the scraped BACK price, lay
-// offers against the scraped LAY price. A missing/stale snapshot, a
-// missing, suspended or ball-running selection, or a null price all
-// reject as unavailable — never as a match. (B-4: ballRunning is
-// treated exactly like suspended.)
+// requested price EXACTLY matches the fresh scraped Match Odds price
+// for this selection: back offers compare against the scraped BACK
+// price, lay offers against the scraped LAY price. A missing/stale
+// snapshot, a missing, suspended, ball-running or market-closed
+// selection, or a null price all reject as unavailable — never as a
+// match. (B-4: ballRunning is treated exactly like suspended.)
 function validateOfferAgainstScraped(ev, selection, side, odds) {
-  const ref = exchange.scrapedMatchOddsPrice(db, ev, selection, side);
+  const snap = exchange.scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
+  if (snap && snap.data && (snap.data.suspended === true || snap.data.ballRunning === true
+    || snap.data.marketClosed === true)) throw rateUnavailable();
+  const ref = exchange.scrapedMatchOddsPrice(liveStore, ev, selection, side);
   if (ref === null) throw rateUnavailable();
-  if (Math.abs(odds - ref) > exchange.scrapedPriceTolerance(ref)) throw rateMismatch();
+  if (!pricesEqual(odds, ref)) throw rateMismatch();
 }
 
-// Fancy offers (B-5): the requested price must match the fresh scraped
-// No/Yes price of the named fancy row — 'no' against row.no.price,
-// 'yes' against row.yes.price. A missing/stale snapshot, a missing row,
-// a null price, or a ball-running row reject as unavailable; a price
-// outside one tick rejects as a mismatch; a SETTLED row (result !==
-// null) rejects with its own code — the market is over.
+// Fancy offers (B-5): the requested price must EXACTLY match the fresh
+// scraped No/Yes price of the named fancy row — 'no' against
+// row.no.price, 'yes' against row.yes.price. A missing/stale snapshot,
+// a missing row, a null price, a ball-running row, or a market-level
+// closed flag rejects as unavailable; a price that differs at all
+// rejects as a mismatch; a SETTLED row (result !== null) rejects with
+// its own code — the market is over.
 function validateFancyOfferAgainstScraped(ev, selection, side, odds) {
-  const found = exchange.scrapedFancyRow(db, ev, selection, side);
+  const snap = exchange.scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
+  if (snap && snap.data && (snap.data.suspended === true || snap.data.ballRunning === true
+    || snap.data.marketClosed === true)) throw rateUnavailable();
+  const found = exchange.scrapedFancyRow(liveStore, ev, selection, side);
   if (!found) throw rateUnavailable();
   if (found.settled) {
     throw new exchange.HttpError(409,
@@ -1868,9 +1941,7 @@ function validateFancyOfferAgainstScraped(ev, selection, side, odds) {
   }
   if (found.ballRunning) throw rateUnavailable();
   if (found.price === null) throw rateUnavailable();
-  if (Math.abs(odds - found.price) > exchange.scrapedPriceTolerance(found.price)) {
-    throw rateMismatch();
-  }
+  if (!pricesEqual(odds, found.price)) throw rateMismatch();
 }
 
 // ---- betting exchange (back/lay, Match Winner + Fancy markets — ------
@@ -1886,7 +1957,7 @@ route('POST', '/exchange/offer', async (req, res) => {
   const b = await readBody(req);
   try {
     // Input checks first (same 400s/404 as before — exchange.js).
-    const v = exchange.validateOfferInput(db, user, b);
+    const v = exchange.validateOfferInput(db, liveStore, user, b);
     // Then the fail-closed scraped-rate check (409s) — route layer only.
     // Fancy offers validate against the scraped fancy row (B-5).
     if (v.market === 'Fancy') {
@@ -1894,7 +1965,12 @@ route('POST', '/exchange/offer', async (req, res) => {
     } else {
       validateOfferAgainstScraped(v.ev, v.selection, v.side, v.odds);
     }
-    const { offer, pairs } = exchange.createOffer(db, changeBalance, user, b);
+    // 1-SECOND BET PLACEMENT (owner 1 Dec 2026, 05:45): the bet path
+    // does ZERO live-path DB reads (event + scraped rate both come from
+    // the in-memory store above); the only Turso writes left are the
+    // durable bet records themselves (offer + escrow + pairs), which is
+    // what SAVE-ONLY-ON-BET requires. No slow poll, no snapshot read.
+    const { offer, pairs } = exchange.createOffer(db, liveStore, changeBalance, user, b);
     const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
     return send(res, 201, {
       offer, matchedPairs: pairs.length, pairs,
@@ -1916,21 +1992,21 @@ route('POST', '/exchange/offer', async (req, res) => {
 route('GET', '/exchange/positions', (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   const eventId = queryParams(req).get('eventId') || undefined;
-  return send(res, 200, exchange.positionsForUser(db, user.id, eventId));
+  return send(res, 200, exchange.positionsForUser(db, user.id, eventId, liveStore));
 });
 
 route('GET', '/exchange/book/:eventId', (req, res, params) => {
   if (!params.eventId.startsWith('cbz-')) {
     return send(res, 404, { error: 'event not found (exchange covers real matches only)' });
   }
-  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(params.eventId);
+  const ev = liveStore.getEvent(params.eventId);
   if (!ev) return send(res, 404, { error: 'event not found' });
-  return send(res, 200, exchange.bookForEvent(db, ev));
+  return send(res, 200, exchange.bookForEvent(db, ev, liveStore));
 });
 
 route('GET', '/exchange/my-offers', (req, res) => {
   const user = requireUser(req, res); if (!user) return;
-  return send(res, 200, exchange.listMyOffers(db, user.id));
+  return send(res, 200, exchange.listMyOffers(db, user.id, liveStore));
 });
 
 route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
@@ -1953,7 +2029,7 @@ route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
 // see realdata.js. Fake/seeded events no longer exist to settle.)
 route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
   const b = await readBody(req);
-  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(params.eventId);
+  const ev = liveStore.getEvent(String(params.eventId || ''));
   if (!ev) return send(res, 404, { error: 'event not found' });
   if (!ev.id.startsWith('cbz-')) {
     return send(res, 400, { error: 'only real matches can be settled (demo)' });
@@ -1965,6 +2041,7 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
   }
   const winner = homeScore > awayScore ? ev.home : homeScore < awayScore ? ev.away : 'Draw';
   const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
+  liveStore.markFinished(ev.id, { homeScore, awayScore, winner });
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled, demo: true });
 });
 
@@ -1977,31 +2054,21 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
 //
 // POST is guarded by a shared secret (header X-Scraper-Key, env
 // SCRAPER_KEY, default 'sahara-demo-scraper-key'). This is a learning
-// demo, not a hardened API — the key only keeps random POSTs out. Only
-// the latest snapshot per match is stored (upsert by match_key).
+// demo, not a hardened API — the key only keeps random POSTs out.
+//
+// LIVE PATH (1 Dec 2026, owner order): snapshots live ONLY in the
+// in-memory store (server/liveStore.js). NO Turso write happens here —
+// the old INSERT INTO scraped_rates went through the blocking libSQL
+// facade and made scraper pushes abort while the backend hung (~30s
+// responses, 1 Dec 2026 outage). Ingest is now: validate → memory →
+// broadcast → 200, in milliseconds. The fancy settle sweep runs ASYNC
+// afterwards (setImmediate) and can never delay the response or the
+// broadcast. Live rate snapshots are NEVER persisted (SAVE-ONLY-ON-BET).
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
-const scrapedRow = (r) => {
-  const data = JSON.parse(r.snapshot);
-  const receivedMs = new Date(r.received_at).getTime();
-  return {
-    matchKey: r.match_key, home: r.home, away: r.away,
-    receivedAt: r.received_at,
-    ageSec: Math.max(0, Math.floor((Date.now() - receivedMs) / 1000)),
-    data,
-  };
-};
 
-// Drop snapshots older than ~2h (finished matches) so the list only shows
-// matches the scraper is still feeding. Called lazily on every GET — no
-// timer needed. The cutoff is computed in JS as ISO text so the TEXT
-// comparison against updated_at (also ISO) is correct. The scraper also
-// re-pushes an unchanged snapshot every 10 min (heartbeat), so a long
-// match whose odds do not move is not pruned by mistake.
-const SCRAPED_PRUNE_MS = 2 * 3600 * 1000;
-const pruneScraped = () => {
-  const cutoff = new Date(Date.now() - SCRAPED_PRUNE_MS).toISOString();
-  db.prepare('DELETE FROM scraped_rates WHERE updated_at < ?').run(cutoff);
-};
+// Snapshot rows from the live store already have the public shape
+// ({matchKey, home, away, receivedAt, ageSec, data}) — the same shape
+// GET /api/scraped-rates has always returned, so no mapping is needed.
 
 // ---- cricket-only live feed (GET /sports/live-all) -------------------
 // Cricket ONLY (rebuild B-10): the multi-sport inference (inferSport,
@@ -2017,36 +2084,24 @@ const pruneScraped = () => {
 // Rows are sorted freshest first. No auth (public read, same as
 // GET /api/scraped-rates). Only serves what the scraper stored — no
 // invented odds, scores or matches.
+// LIVE PATH: the mirror event comes from liveStore.eventForScrapedRow
+// (memory), never from the events table.
 function liveEventForScrapedRow(row) {
-  const h = exchange.normaliseTeamName(row.home);
-  const a = exchange.normaliseTeamName(row.away);
-  if (!h || !a) return null;
-  const events = db.prepare(
-    "SELECT * FROM events WHERE id LIKE 'cbz-%' AND status = 'live'",
-  ).all();
-  for (const ev of events) {
-    const eh = exchange.normaliseTeamName(ev.home);
-    const ea = exchange.normaliseTeamName(ev.away);
-    if ((eh === h && ea === a) || (eh === a && ea === h)) {
-      return ev;
-    }
-  }
-  return null;
+  return liveStore.eventForScrapedRow(row);
 }
 
-const liveAllRow = (r) => {
-  const base = scrapedRow(r);
-  const data = base.data;
+const liveAllRow = (snap) => {
+  const data = snap.data;
   return {
-    matchKey: base.matchKey,
-    home: base.home,
-    away: base.away,
+    matchKey: snap.matchKey,
+    home: snap.home,
+    away: snap.away,
     title: typeof data.title === 'string' && data.title ? data.title : null,
     sport: 'cricket',
     league: typeof data.league === 'string' && data.league ? data.league : null,
     venue: typeof data.venue === 'string' && data.venue ? data.venue : null,
-    receivedAt: base.receivedAt,
-    ageSec: base.ageSec,
+    receivedAt: snap.receivedAt,
+    ageSec: snap.ageSec,
     matchOdds: data.matchOdds && typeof data.matchOdds === 'object' ? data.matchOdds : null,
     data,
   };
@@ -2072,43 +2127,34 @@ route('POST', '/api/scraped-rates', async (req, res) => {
     return send(res, 400, { error: 'snapshot too large (max 200 KB)' });
   }
   const now = nowIso();
-  db.prepare(`INSERT INTO scraped_rates (match_key, home, away, snapshot, received_at, updated_at)
-              VALUES (?,?,?,?,?,?)
-              ON CONFLICT(match_key) DO UPDATE SET home=excluded.home, away=excluded.away,
-                snapshot=excluded.snapshot, received_at=excluded.received_at, updated_at=excluded.updated_at`)
-    .run(matchKey, b.home.trim(), b.away.trim(), snapshot, now, now);
+  // MEMORY ONLY — no DB write on this path (see header above). The
+  // snapshot lands in the store, is broadcast to every WebSocket
+  // client FIRST, and only then does the fancy settle sweep run async.
+  // A slow or dead Turso can never make this push abort or time out.
+  const stored = liveStore.ingestSnapshot(b);
+  if (livePush) livePush.broadcast(stored);
   // Fancy settle sweep (B-5): a fresh snapshot that marks a fancy row
   // settled (result !== null) closes the open fancy bets on that row.
-  // Never throws — a sweep failure must not break snapshot ingest.
-  try {
-    exchange.settleFancyFromSnapshot(db, changeBalance, b);
-  } catch (err) {
-    console.error('[scraped-rates] fancy settle sweep failed:', err.message);
-  }
-  // Live push: the moment a snapshot lands, stream it to every connected
-  // WebSocket client (the React market page updates in ~1s instead of
-  // waiting for its 30s poll). Only the real scraped snapshot is sent.
-  if (livePush) {
-    livePush.broadcast(scrapedRow({
-      match_key: matchKey, home: b.home.trim(), away: b.away.trim(),
-      snapshot, received_at: now, updated_at: now,
-    }));
-  }
+  // ASYNC on purpose — a sweep failure (or a slow Turso write) must
+  // never delay the response or the broadcast above.
+  setImmediate(() => {
+    try {
+      exchange.settleFancyFromSnapshot(db, liveStore, changeBalance, b);
+    } catch (err) {
+      console.error('[scraped-rates] fancy settle sweep failed:', err.message);
+    }
+  });
   return send(res, 200, { ok: true, matchKey, receivedAt: now });
 });
 
 route('GET', '/api/scraped-rates', (req, res) => {
-  pruneScraped();
-  const rows = db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all();
-  return send(res, 200, rows.map(scrapedRow));
+  return send(res, 200, liveStore.latestSnapshots());
 });
 
 route('GET', '/api/scraped-rates/:key', (req, res, params) => {
-  pruneScraped();
-  const row = db.prepare('SELECT * FROM scraped_rates WHERE match_key = ?')
-    .get(String(params.key || '').toLowerCase());
+  const row = liveStore.getSnapshot(String(params.key || '').toLowerCase());
   if (!row) return send(res, 404, { error: 'no scraped snapshot for this match' });
-  return send(res, 200, scrapedRow(row));
+  return send(res, 200, row);
 });
 
 // Public cricket-only live feed: latest scraped snapshot per match,
@@ -2117,17 +2163,13 @@ route('GET', '/api/scraped-rates/:key', (req, res, params) => {
 // Same 2h lazy prune as GET /api/scraped-rates. Sorted freshest first.
 // No auth (public read, same as GET /api/scraped-rates).
 route('GET', '/sports/live-all', (req, res) => {
-  pruneScraped();
-  const rows = db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all();
   const feed = [];
-  for (const r of rows) {
-    let data;
-    try { data = JSON.parse(r.snapshot); } catch { continue; }
+  for (const snap of liveStore.latestSnapshots()) {
+    const data = snap.data;
     if (!data || data.sport !== 'cricket') continue; // cricket only, never guessed
-    const ageSec = Math.max(0, Math.floor((Date.now() - new Date(r.received_at).getTime()) / 1000));
-    if (ageSec > exchange.SCRAPED_FRESH_MAX_AGE_SEC) continue; // stale feed is not live
-    if (!liveEventForScrapedRow(r)) continue; // not a live Crex match
-    feed.push(liveAllRow(r));
+    if (snap.ageSec > exchange.SCRAPED_FRESH_MAX_AGE_SEC) continue; // stale feed is not live
+    if (!liveEventForScrapedRow(snap)) continue; // not a live Crex match
+    feed.push(liveAllRow(snap));
   }
   feed.sort((a, b) => a.ageSec - b.ageSec);
   return send(res, 200, feed);
@@ -2139,12 +2181,12 @@ route('GET', '/sports/live-all', (req, res) => {
 // here was removed on Meer's order, 2026-11-30 — empty is correct when
 // nothing real is on.)
 route('GET', '/sports/live', (req, res) => {
-  const row = db.prepare("SELECT * FROM events WHERE status = 'live' AND id LIKE 'cbz-%'").get();
-  if (!row) {
+  const ev = liveStore.liveEvents()[0] || null;
+  if (!ev) {
     return send(res, 200, { live: null,
       note: 'No real match is live right now (demo).' });
   }
-  return send(res, 200, eventRow(row));
+  return send(res, 200, liveStore.publicEvent(ev));
 });
 
 route('POST', '/sportsbook/callback/open', async (req, res) => {
@@ -2225,10 +2267,8 @@ const server = http.createServer(async (req, res) => {
 // broadcast the moment it lands, and a new client gets the latest
 // snapshots on connect. Same HTTP port — no extra listener, no extra
 // deploy. The 30s poll in the frontend stays as the fallback.
-const livePush = attachLivePush(server, () => {
-  pruneScraped();
-  return db.prepare('SELECT * FROM scraped_rates ORDER BY updated_at DESC').all().map(scrapedRow);
-});
+// The welcome snapshot list comes from the in-memory store (never Turso).
+const livePush = attachLivePush(server, () => liveStore.latestSnapshots());
 
 if (require.main === module) {
   server.listen(PORT, () => {
@@ -2240,4 +2280,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { server, realdata, livePush };
+module.exports = { server, realdata, livePush, liveStore };

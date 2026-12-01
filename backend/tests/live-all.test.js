@@ -15,7 +15,7 @@ const crypto = require('node:crypto');
 
 process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-live-all-test-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
-const { server } = require('../server/index');
+const { server, liveStore } = require('../server/index');
 const { db } = require('../server/db');
 const { settleEvent, settleEventVoid } = require('../server/settle');
 const { ingestPayload } = require('../server/realdata');
@@ -27,7 +27,7 @@ function changeBalance(user, amount, type, note) {
     .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
   return balanceAfter;
 }
-const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload);
+const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload });
 // Fabricated Crex payload (same shape as tests/realdata.test.js).
 const fakePayload = ({ matchId, state, status, t1 = 'New Zealand', t2 = 'India', ti = Date.now() }) => ({
   topMatches: {
@@ -210,8 +210,7 @@ test('drops stale snapshots (ageSec > 60)', async () => {
     title: 'Stale Fresh vs Team', league: 'Friendly',
   }));
   const old = new Date(Date.now() - 120 * 1000).toISOString();
-  db.prepare('UPDATE scraped_rates SET received_at = ?, updated_at = ? WHERE match_key = ?')
-    .run(old, old, 'stale-fresh-vs-team');
+  assert.ok(liveStore._setReceivedAt('stale-fresh-vs-team', old));
   const r = await call('GET', '/sports/live-all');
   assert.equal(r.status, 200);
   assert.equal(r.data.find((s) => s.matchKey === 'stale-fresh-vs-team'), undefined);
@@ -225,8 +224,7 @@ test('GET /sports/live-all prunes snapshots older than ~2h', async () => {
     title: 'Stale Live All vs Team', league: 'Friendly',
   }));
   const old = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
-  db.prepare('UPDATE scraped_rates SET received_at = ?, updated_at = ? WHERE match_key = ?')
-    .run(old, old, 'stale-live-all-vs-team');
+  assert.ok(liveStore._setReceivedAt('stale-live-all-vs-team', old));
   const r = await call('GET', '/sports/live-all');
   assert.equal(r.status, 200);
   assert.equal(r.data.find((s) => s.matchKey === 'stale-live-all-vs-team'), undefined);

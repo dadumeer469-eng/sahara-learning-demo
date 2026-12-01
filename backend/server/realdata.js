@@ -1036,41 +1036,45 @@ function applyTrends(markets, prevMarketsJson) {
 }
 
 // ------------------------------------------------------------------ ingest
-// Upsert parsed matches into the events table and settle finished ones.
-// Returns counts. Pure DB work — no network — so tests can drive it with
-// fabricated payloads through the exact production path.
-function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets) {
+// Upsert parsed matches into the IN-MEMORY events mirror (liveStore)
+// and settle finished ones. Returns counts. Pure live-data work — no
+// Turso writes anywhere in this path (owner's rule, 1 Dec 2026:
+// SAVE-ONLY-ON-BET — no background polling writes; live data lives in
+// memory only and is rebuilt from the Crex feed on every boot/poll).
+// Settlement IS a bet-lifecycle write (bets/pairs/transactions in
+// Turso) and stays — a finished match settles exactly once, the first
+// time the feed reports it complete; afterwards the mirror entry is
+// locked as finished and skipped.
+// `db` is only forwarded to the settle functions (which need it for
+// the bet tables); it is never used for events here. Tests drive this
+// with fabricated payloads through the exact production path.
+function ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets }) {
   const matches = parseCrexTopMatches(payload);
-  const upsert = db.prepare(`INSERT INTO events
-      (id, sport, league, home, away, start_time, status, result, markets, live_state)
-      VALUES (?,?,?,?,?,?,?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET
-      league = excluded.league, home = excluded.home, away = excluded.away,
-      start_time = excluded.start_time, status = excluded.status,
-      result = excluded.result, markets = excluded.markets,
-      live_state = excluded.live_state`);
   let upserted = 0;
   let settled = 0;
   for (const m of matches) {
-    const existing = db.prepare('SELECT * FROM events WHERE id = ?').get(m.id);
+    const existing = liveStore.getEvent(m.id);
     if (existing && existing.status === 'finished') continue; // locked/settled
-    // Fancy-market state rides inside the real_state blob between polls.
-    let prevFancy = null;
-    if (existing && existing.live_state) {
-      try { prevFancy = JSON.parse(existing.live_state).fancy || null; } catch { prevFancy = null; }
-    }
+    // Fancy-market state rides in the mirror entry between polls (was
+    // the live_state blob in the events table).
     const isFinished = m.status === 'finished';
     const advanced = advanceFancy(
-      { db, changeBalance, settleLineBets }, m.id, m, prevFancy, isFinished);
-    const markets = applyTrends(advanced.markets, existing ? existing.markets : null);
-    const realState = JSON.stringify({
-      real: true,
-      source: 'crex',
-      score: m.score,
-      statusText: m.statusText,
-      matchFormat: m.matchFormat,
-      matchDesc: m.matchDesc,
-      venue: m.venue,
+      { db, changeBalance, settleLineBets }, m.id, m,
+      existing ? liveStore._fancyFor(m.id) : null, isFinished);
+    const markets = applyTrends(advanced.markets,
+      existing ? JSON.stringify(existing.markets) : null);
+    // Served-shape event (same fields eventRow() used to build from a
+    // DB row). Rates: none here — the demo model odds in `markets` are
+    // market STRUCTURE only; no scraped/model price is ever displayed
+    // as a live rate or bet upon (see Market.tsx / F-2).
+    const ev = {
+      id: m.id, sport: m.sport, league: m.league, home: m.home, away: m.away,
+      startTime: m.startTime, status: isFinished ? 'finished' : m.status,
+      result: existing ? existing.result : null,
+      markets,
+      real: true, simulated: false, live: m.status === 'live',
+      score: m.score, statusText: m.statusText, matchFormat: m.matchFormat,
+      matchDesc: m.matchDesc, venue: m.venue,
       // Score-card fields (B-9) — computed in parseCrexTopMatches from
       // live Crex innings data; null when not derivable, never guessed.
       crr: m.crr ?? null,
@@ -1086,36 +1090,29 @@ function ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload,
       // Flag keys — live Crex team f_keys (see parseCrexTopMatches).
       homeFlagKey: m.homeFlagKey ?? null,
       awayFlagKey: m.awayFlagKey ?? null,
-      fancy: advanced.fancy,
-      sourceUpdatedAt: nowIso(),
-    });
-    if (!isFinished) {
-      upsert.run(m.id, m.sport, m.league, m.home, m.away, m.startTime, m.status,
-        existing ? existing.result : null, JSON.stringify(markets), realState);
-      upserted += 1;
-      continue;
-    }
+    };
+    liveStore.upsertEvent(ev, advanced.fancy);
+    upserted += 1;
+    if (!isFinished) continue;
     // First sighting of this match as Complete -> settle exactly once.
     const outcome = classifyOutcome(m.statusText, m.home, m.away, m.homeShort, m.awayShort);
     const resultBase = { real: true, score: m.score, statusText: m.statusText };
-    upsert.run(m.id, m.sport, m.league, m.home, m.away, m.startTime, 'finished',
-      null, JSON.stringify(markets), realState);
-    const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(m.id);
+    const stored = liveStore.getEvent(m.id);
     if (outcome.type === 'winner') {
-      settled += settleEvent(db, changeBalance, ev, outcome.winner,
+      settled += settleEvent(db, changeBalance, stored, outcome.winner,
         { ...resultBase, winner: outcome.winner });
+      liveStore.markFinished(m.id, { ...resultBase, winner: outcome.winner });
     } else if (outcome.type === 'void') {
-      settled += settleEventVoid(db, changeBalance, ev,
+      settled += settleEventVoid(db, changeBalance, stored,
         { ...resultBase, winner: null, void: true, reason: outcome.reason });
+      liveStore.markFinished(m.id, { ...resultBase, winner: null, void: true, reason: outcome.reason });
     } else {
       // Winner not parseable: finish the event but leave bets OPEN and say
       // so loudly — a human/demo-admin can resolve it later. Never guess.
       console.warn(`[realdata] ${m.id}: could not parse a winner from status `
         + `"${m.statusText}" — open bets left unsettled.`);
-      db.prepare('UPDATE events SET result = ? WHERE id = ?')
-        .run(JSON.stringify({ ...resultBase, winner: null, settlementPending: true }), m.id);
+      liveStore.markFinished(m.id, { ...resultBase, winner: null, settlementPending: true });
     }
-    upserted += 1;
   }
   return { matches: matches.length, upserted, settled };
 }
@@ -1202,32 +1199,14 @@ function sv3PlayerKeys(raw) {
   return keys;
 }
 
-// One-off cleanup of the old Cricbuzz feed's rows: non-finished cbz-*
-// events that are not in the current Crex feed AND were never written by
-// this poller (live_state has no source:"crex"). Finished events are
-// never touched (their bets are settled/locked). Crex rows that merely
-// dropped out of the top-20 are kept, as before — only the legacy feed's
-// leftovers are removed, so the events list stops showing stale
-// Cricbuzz fixtures forever. Runs only after a successful ingest.
-function pruneLegacyEvents(db, currentIds) {
-  const rows = db.prepare(
-    "SELECT id, live_state FROM events WHERE status != 'finished' AND id LIKE 'cbz-%'",
-  ).all();
-  const del = db.prepare('DELETE FROM events WHERE id = ?');
-  let pruned = 0;
-  for (const r of rows) {
-    if (currentIds.has(r.id)) continue;
-    let source = null;
-    try { source = r.live_state ? JSON.parse(r.live_state).source : null; } catch { source = null; }
-    if (source === 'crex') continue;
-    del.run(r.id);
-    pruned += 1;
-  }
-  if (pruned) console.log(`[realdata] pruned ${pruned} legacy non-Crex event(s) no longer in the feed`);
-  return pruned;
-}
+// NOTE (live/Turso split, 1 Dec 2026): the old pruneLegacyEvents()
+// (DELETE from the events table) is gone — events live in the
+// in-memory mirror now, which prunes itself by age (liveStore).
+// Matches that drop out of the Crex top-20 simply stop being refreshed
+// and age out of the mirror; finished matches are kept a week for
+// reports/history.
 
-function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid, settleLineBets, fetchImpl, onPoll }) {
+function createRealDataPoller({ db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets, fetchImpl, onPoll }) {
   const doFetch = fetchImpl || globalThis.fetch;
   let timer = null;
   let running = false;
@@ -1312,11 +1291,8 @@ function createRealDataPoller({ db, changeBalance, settleEvent, settleEventVoid,
         // outage on first boot) — do NOT wipe the DB with an empty ingest.
         throw new Error('Crex parse: 0 matches parsed from a non-empty feed');
       }
-      lastCounts = ingestPayload(db, changeBalance, settleEvent, settleEventVoid,
-        { topMatches: top, mapping, liveDetail }, settleLineBets);
-      if (entries.length > 0) {
-        lastCounts.pruned = pruneLegacyEvents(db, new Set(parsed.map((m) => m.id)));
-      }
+      lastCounts = ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid,
+        payload: { topMatches: top, mapping, liveDetail }, settleLineBets });
       lastOkAt = nowIso();
       lastError = null;
       // Optional hook after each successful ingest (the exchange module

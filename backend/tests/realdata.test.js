@@ -11,7 +11,7 @@ const crypto = require('node:crypto');
 
 process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-real-')), 'test.db');
 process.env.SAHARA_BALL_MS = '60000'; // live engine is never started here
-const { server } = require('../server/index');
+const { server, liveStore } = require('../server/index');
 const { db } = require('../server/db');
 const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
 const {
@@ -27,7 +27,7 @@ function changeBalance(user, amount, type, note) {
     .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
   return balanceAfter;
 }
-const ingest = (payload) => ingestPayload(db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets);
+const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
 const { parseCrexTopMatches: parseHome, marketsForReal: mktsFor } = require('../server/realdata');
 // POST /bets is deleted (rebuild B-1): tests that need a bets-table row
 // insert it directly (the row + the stake debit), which is what the old

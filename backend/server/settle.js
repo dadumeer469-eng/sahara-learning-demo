@@ -11,8 +11,11 @@ const { settleExchange, settleExchangeVoid } = require('./exchange');
 // stake. There is no real money anywhere in this flow.
 // ---------------------------------------------------------------------------
 function settleEvent(db, changeBalance, ev, winner, result) {
-  db.prepare('UPDATE events SET status = ?, result = ? WHERE id = ?')
-    .run('finished', JSON.stringify(result), ev.id);
+  // NOTE (live/Turso split, 1 Dec 2026): the event itself is NOT
+  // updated here any more — events live in the in-memory live store
+  // (server/liveStore.js), never in Turso. The caller marks the mirror
+  // entry finished (liveStore.markFinished). Only bet/balance writes
+  // (the bet lifecycle) touch Turso.
   const open = db.prepare("SELECT * FROM bets WHERE event_id = ? AND status = 'open'").all(ev.id);
   let settled = 0;
   for (const bet of open) {
@@ -39,8 +42,8 @@ function settleEvent(db, changeBalance, ev, winner, result) {
 // is credited back through changeBalance(), so the refund lands in the
 // transactions ledger like every other credit movement.
 function settleEventVoid(db, changeBalance, ev, result) {
-  db.prepare('UPDATE events SET status = ?, result = ? WHERE id = ?')
-    .run('finished', JSON.stringify(result), ev.id);
+  // NOTE (live/Turso split, 1 Dec 2026): see settleEvent above — the
+  // mirror entry is marked finished by the caller, not here.
   const open = db.prepare("SELECT * FROM bets WHERE event_id = ? AND status = 'open'").all(ev.id);
   let refunded = 0;
   for (const bet of open) {

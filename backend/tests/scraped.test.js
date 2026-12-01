@@ -10,7 +10,7 @@ const path = require('node:path');
 
 process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-scraped-test-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
-const { server } = require('../server/index');
+const { server, liveStore } = require('../server/index');
 
 let base;
 before(async () => {
@@ -154,8 +154,7 @@ test('GET list prunes snapshots older than ~2h (finished matches drop off)', asy
   assert.equal(posted.status, 200);
   // Backdate the row 3 hours so the lazy prune treats it as finished.
   const old = new Date(Date.now() - 3 * 3600 * 1000).toISOString();
-  db.prepare('UPDATE scraped_rates SET received_at = ?, updated_at = ? WHERE match_key = ?')
-    .run(old, old, 'stale-match-vs-team');
+  assert.ok(liveStore._setReceivedAt('stale-match-vs-team', old));
   const list = await call('GET', '/api/scraped-rates');
   assert.equal(list.status, 200);
   assert.equal(list.data.find((s) => s.matchKey === 'stale-match-vs-team'), undefined);

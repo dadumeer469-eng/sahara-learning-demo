@@ -55,6 +55,13 @@ CREATE TABLE IF NOT EXISTS transactions (
   created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS events (
+  -- RETAINED BUT UNUSED BY THE LIVE PATH (1 Dec 2026 Turso/live split):
+  -- events now live in the in-memory mirror (server/liveStore.js),
+  -- fed by the Crex poller; the live path never reads or writes this
+  -- table. It stays in the schema so old rows / manual inspection keep
+  -- working, and so a future export still sees the table. Do NOT
+  -- re-add live reads/writes against it — that was the 1 Dec outage
+  -- (every live endpoint blocked on the sync DB facade).
   id TEXT PRIMARY KEY,
   sport TEXT, league TEXT, home TEXT, away TEXT,
   start_time TEXT, status TEXT DEFAULT 'upcoming',  -- upcoming | live | finished
@@ -80,6 +87,13 @@ CREATE TABLE IF NOT EXISTS favorites (
   PRIMARY KEY (user_id, game_id)
 );
 -- ------------------------------------------------------------ scraped rates
+-- RETAINED BUT UNUSED BY THE LIVE PATH (1 Dec 2026 Turso/live split):
+-- scraped snapshots now live ONLY in the in-memory store
+-- (server/liveStore.js); POST /api/scraped-rates no longer writes here
+-- (that write went through the blocking libSQL facade and made scraper
+-- pushes abort while the backend hung, 1 Dec 2026 outage). The table
+-- stays in the schema for history/inspection only. Live rate snapshots
+-- are NEVER persisted (SAVE-ONLY-ON-BET).
 -- Full-market snapshots pushed by the Puppeteer scraper running on the
 -- owner's PC (the reference exchange is blocked from cloud IPs, so the
 -- scraper runs where the site loads). One row per match, keyed by the

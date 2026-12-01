@@ -12,7 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-payments-')), 'test.db');
-const { server } = require('../server/index');
+const { server, liveStore } = require('../server/index');
 const { db } = require('../server/db');
 
 let base; let adminToken; let agentToken; let agentId; let agentPlayerId; let plainPlayerId;

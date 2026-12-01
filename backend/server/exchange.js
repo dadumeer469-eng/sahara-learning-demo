@@ -93,14 +93,18 @@ class HttpError extends Error {
 // healthy snapshot is a few seconds old; anything older means the feed
 // is dead and betting on that match must pause.
 //
-// Price tolerance: |requested - scraped| <= max(0.02, 1% of scraped).
-// The scraper refreshes every ~1s, so one odds tick can move between
-// the user tapping a price and the POST landing. 0.02 covers the minimum
-// tick on low prices (e.g. 1.35 -> 1.36 is 0.01) and 1% covers one tick
-// on higher prices (e.g. 3.75 -> 3.79). Fancy prices are runs lines, so
-// the same formula covers one run-line tick (e.g. 156 -> 157 is 1 <=
-// max(0.02, 1.56)). Anything larger is a real move and the user must
-// re-tap the new price.
+// RETIRED ACCEPTANCE RULE (owner 1 Dec 2026, 05:45 — loss protection):
+// bet acceptance used to tolerate one odds tick
+// (|requested - scraped| <= max(0.02, 1% of scraped)) because the
+// scraper refreshes every ~1s and a tick could move between the user
+// tapping a price and the POST landing. That tolerance is GONE: a taker
+// offering one tick better than the live rate extracts that tick from
+// the counterparty. Acceptance is now EXACT (see validateOfferAgainst-
+// Scraped / validateFancyOfferAgainstScraped in server/index.js and
+// restingPriceIsFresh below) — a moved price is refused (409) and the
+// user re-taps the new price. scrapedPriceTolerance is kept exported
+// for the unit tests that pin its arithmetic; nothing in the bet path
+// uses it any more.
 const SCRAPED_FRESH_MAX_AGE_SEC = 60;
 const scrapedPriceTolerance = (scraped) => Math.max(0.02, 0.01 * scraped);
 
@@ -114,35 +118,22 @@ const normaliseTeamName = (name) => String(name || '')
 const slugTeam = (name) => normaliseTeamName(name).replace(/ /g, '-');
 const matchKeyFor = (home, away) => `${slugTeam(home)}-vs-${slugTeam(away)}`;
 
-function findScrapedRowForEvent(db, home, away) {
-  // Freshest first: an older row for the same teams (e.g. the scraper
-  // re-keyed the match) must never shadow a newer snapshot — accepting
-  // a stale rate as fresh would break the fail-closed bet validation.
-  const rows = db.prepare('SELECT * FROM scraped_rates ORDER BY received_at DESC, rowid DESC').all();
-  const h = normaliseTeamName(home);
-  const a = normaliseTeamName(away);
-  const key = matchKeyFor(home, away);
-  for (const row of rows) {
-    if (row.match_key === key) return row;
-  }
-  for (const row of rows) {
-    const sh = normaliseTeamName(row.home);
-    const sa = normaliseTeamName(row.away);
-    if (!sh || !sa) continue;
-    if ((sh === h && sa === a) || (sh === a && sa === h)) return row;
-  }
-  return null;
+// Scraped snapshots live ONLY in the in-memory live store
+// (server/liveStore.js) — NEVER in Turso (owner's rule, 1 Dec 2026:
+// live data goes straight to the site, a Turso round-trip is too
+// slow, and a slow remote DB used to freeze every live endpoint for
+// ~30s). Every helper below takes the live store, not `db`.
+// `db` is still the durable store for bets/offers/pairs/users.
+function findScrapedRowForEvent(liveStore, home, away) {
+  // Same two match rules as before (matchKey slug, then team names in
+  // either order), freshest first — now over the memory store.
+  return liveStore.findRowForEvent(home, away);
 }
 
 // The parsed snapshot for an event, or null when there is no row or the
 // stored JSON is unparseable. `ageSec` is measured from received_at.
-function scrapedSnapshotForEvent(db, home, away) {
-  const row = findScrapedRowForEvent(db, home, away);
-  if (!row) return null;
-  let data;
-  try { data = JSON.parse(row.snapshot); } catch { return null; }
-  const ageSec = (Date.now() - new Date(row.received_at).getTime()) / 1000;
-  return { row, data, ageSec };
+function scrapedSnapshotForEvent(liveStore, home, away) {
+  return liveStore.snapshotForEvent(home, away);
 }
 const isFreshSnapshot = (snap) => !!snap
   && Number.isFinite(snap.ageSec) && snap.ageSec >= 0
@@ -151,8 +142,8 @@ const isFreshSnapshot = (snap) => !!snap
 // Match Odds price for one selection from a FRESH snapshot: null when
 // there is no fresh snapshot, the selection is missing, suspended or
 // ball-running, or the side's price is null. `side` is 'back' | 'lay'.
-function scrapedMatchOddsPrice(db, ev, selection, side) {
-  const snap = scrapedSnapshotForEvent(db, ev.home, ev.away);
+function scrapedMatchOddsPrice(liveStore, ev, selection, side) {
+  const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
   if (!isFreshSnapshot(snap)) return null;
   const sels = snap.data && snap.data.matchOdds && Array.isArray(snap.data.matchOdds.selections)
     ? snap.data.matchOdds.selections : null;
@@ -170,8 +161,8 @@ function scrapedMatchOddsPrice(db, ev, selection, side) {
 // (result !== null) and `ballRunning` itself so it can report the right
 // reason. `side` is 'no' | 'yes'; `price` is that side's scraped price
 // (null when the row shows "—" for that side).
-function scrapedFancyRow(db, ev, rowName, side) {
-  const snap = scrapedSnapshotForEvent(db, ev.home, ev.away);
+function scrapedFancyRow(liveStore, ev, rowName, side) {
+  const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
   if (!isFreshSnapshot(snap)) return null;
   const rows = snap.data && Array.isArray(snap.data.fancy) ? snap.data.fancy : null;
   if (!rows) return null;
@@ -212,8 +203,12 @@ const offerRow = (r) => ({
 const freshUser = (db, userId) => db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
 
 function matchWinnerMarket(ev) {
+  // Markets arrive as an array from the in-memory live store, or as a
+  // JSON string from a legacy DB row — both shapes are accepted.
   let markets;
-  try { markets = JSON.parse(ev.markets); } catch { return null; }
+  if (Array.isArray(ev.markets)) markets = ev.markets;
+  else { try { markets = JSON.parse(ev.markets); } catch { return null; } }
+  if (!Array.isArray(markets)) return null;
   // Only an exactly-'open' market takes new offers: a 'suspended' (or
   // 'settled') Match Winner blocks offers and bot liquidity.
   return markets.find((m) => m.name === 'Match Winner' && m.status === 'open') || null;
@@ -255,29 +250,34 @@ function enforceStakeLimits(db, user, stake) {
 // fill, its price is re-checked against the FRESH scraped snapshot —
 // Match Winner resting offers against the scraped back/lay price for
 // their side, fancy resting offers against the scraped No/Yes price.
-// A resting offer whose price no longer matches (market moved, selection
-// suspended/ball-running, row settled, snapshot stale or gone) is
-// SKIPPED, never filled at the old price. The taker's own price was
-// already validated at placement by the HTTP route layer.
-function restingPriceIsFresh(db, ev, offer) {
+// A resting offer whose price no longer matches EXACTLY (market moved,
+// selection suspended/ball-running, row settled, snapshot stale or
+// gone) is SKIPPED, never filled at the old price. The taker's own
+// price was already validated at placement by the HTTP route layer.
+// EXACT match (owner 1 Dec 2026, 05:45 — loss protection): the old
+// one-tick tolerance is gone — a fill one tick off the live rate is a
+// loss to the counterparty. Float noise only (1e-9), never a tick.
+function restingPriceIsFresh(liveStore, ev, offer) {
   if (!ev) return false;
   if ((offer.market || 'Match Winner') === 'Fancy') {
-    const found = scrapedFancyRow(db, ev, offer.selection, offer.side);
+    const found = scrapedFancyRow(liveStore, ev, offer.selection, offer.side);
     if (!found || found.settled || found.ballRunning) return false;
     if (found.price === null) return false;
-    return Math.abs(offer.odds - found.price) <= scrapedPriceTolerance(found.price);
+    return Math.abs(offer.odds - found.price) < 1e-9;
   }
-  const ref = scrapedMatchOddsPrice(db, ev, offer.selection, offer.side);
+  const ref = scrapedMatchOddsPrice(liveStore, ev, offer.selection, offer.side);
   if (ref === null) return false;
-  return Math.abs(offer.odds - ref) <= scrapedPriceTolerance(ref);
+  return Math.abs(offer.odds - ref) < 1e-9;
 }
 
-function runMatching(db, changeBalance, taker) {
+function runMatching(db, liveStore, changeBalance, taker) {
   const pairs = [];
   const takerUser = freshUser(db, taker.user_id);
   const takerIsBot = !!(takerUser && takerUser.is_bot);
   const takerMarket = taker.market || 'Match Winner';
-  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(taker.event_id);
+  // The event comes from the in-memory live store (live data never
+  // waits on Turso); a missing event means the match is not listed.
+  const ev = liveStore.getEvent(taker.event_id);
   // Fancy matching is price-level matching (see header): opposite side
   // within one tick, oldest first. Match Winner keeps the directional
   // price clauses (back wants the highest lay, lay the lowest back).
@@ -303,10 +303,17 @@ function runMatching(db, changeBalance, taker) {
     if (remainingOf(taker) <= 0) break;
     if (takerIsBot && rest.owner_is_bot) continue; // bots never fill each other (see header)
     // Fancy: the resting price must be within one tick of the taker's.
+    // The two sides of a fancy row are QUOTED one apart by design
+    // (No 156 / Yes 157 is the spread, not a stale price) — requiring
+    // exact equality here would mean fancy pairs can never form. This
+    // is NOT a loss hole: both sides were already validated EXACTLY
+    // against the live scraped rate for their own side (route layer),
+    // and the resting side is re-validated exactly below; the pair
+    // settles at the resting price (the line both sides agreed).
     if (isFancy && Math.abs(rest.odds - taker.odds) > scrapedPriceTolerance(rest.odds)) continue;
     // Fail-closed: the RESTING price must still match the live scraped
     // rate, or this candidate is skipped (never filled at a stale price).
-    if (!restingPriceIsFresh(db, ev, rest)) continue;
+    if (!restingPriceIsFresh(liveStore, ev, rest)) continue;
     const restRemaining = remainingOf(rest);
     if (restRemaining <= 0) continue;
     const m = Math.min(remainingOf(taker), restRemaining);
@@ -380,7 +387,7 @@ function runMatching(db, changeBalance, taker) {
 //     (validateFancyOfferAgainstScraped in server/index.js), escrow is
 //     exactly the stake on both sides (1:1 — the price is a line, not
 //     an odd). The per-account max_win applies to both markets.
-function validateOfferInput(db, user, input) {
+function validateOfferInput(db, liveStore, user, input) {
   const { eventId, selection, side } = input || {};
   const market = (input && input.market) || 'Match Winner';
   const odds = Number(input && input.odds);
@@ -405,7 +412,9 @@ function validateOfferInput(db, user, input) {
   }
   if (!stake || stake <= 0) throw new HttpError(400, 'stake must be a positive number of play credits');
   enforceStakeLimits(db, user, stake);
-  const ev = db.prepare('SELECT * FROM events WHERE id = ?').get(eventId || '');
+  // The event comes from the in-memory live store — offer validation
+  // must never wait on a Turso round-trip (live path, owner 1 Dec 2026).
+  const ev = liveStore.getEvent(eventId || '');
   if (!ev) throw new HttpError(404, 'event not found');
   // REAL matches only — same rule as the bookmaker flow.
   if (!ev.id.startsWith('cbz-')) throw new HttpError(400, 'exchange is open for real matches only (demo)');
@@ -441,8 +450,8 @@ function validateOfferInput(db, user, input) {
   return { eventId, selection, side, odds, stake, ev, escrow, market };
 }
 
-function createOffer(db, changeBalance, user, input) {
-  const { eventId, selection, side, odds, stake, ev, escrow, market } = validateOfferInput(db, user, input);
+function createOffer(db, liveStore, changeBalance, user, input) {
+  const { eventId, selection, side, odds, stake, ev, escrow, market } = validateOfferInput(db, liveStore, user, input);
   changeBalance(user, -escrow, 'exchange_lock',
     `Exchange ${side} offer locked: ${selection} @ ${odds} on ${ev.home} vs ${ev.away} (stake ${stake})`);
   const offer = {
@@ -456,7 +465,7 @@ function createOffer(db, changeBalance, user, input) {
     .run(offer.id, offer.user_id, offer.event_id, offer.market, offer.selection, offer.side, offer.odds,
       offer.stake, offer.escrow_locked, offer.escrow_held, offer.matched_stake,
       offer.status, offer.created_at, offer.updated_at);
-  const pairs = runMatching(db, changeBalance, offer);
+  const pairs = runMatching(db, liveStore, changeBalance, offer);
   const fresh = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(offer.id);
   return { offer: offerRow(fresh), pairs };
 }
@@ -481,7 +490,25 @@ function cancelOffer(db, changeBalance, user, offerId) {
   return { offer: offerRow(db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(offer.id)), refunded: refund };
 }
 
-function listMyOffers(db, userId) {
+function listMyOffers(db, userId, liveStore) {
+  // Event labels come from the in-memory mirror when one is passed
+  // (production); without it the legacy events-table join is used
+  // (older tests that seed events directly into the DB).
+  if (liveStore) {
+    const rows = db.prepare(`
+      SELECT * FROM exchange_offers
+      WHERE user_id = ? ORDER BY created_at DESC
+    `).all(userId);
+    return rows.map((o) => {
+      const ev = liveStore.getEvent(o.event_id);
+      return offerRow({
+        ...o,
+        home: ev ? ev.home : undefined,
+        away: ev ? ev.away : undefined,
+        event_status: ev ? ev.status : undefined,
+      });
+    });
+  }
   const rows = db.prepare(`
     SELECT o.*, e.home AS home, e.away AS away, e.status AS event_status
     FROM exchange_offers o LEFT JOIN events e ON e.id = o.event_id
@@ -697,17 +724,18 @@ function settleFancyRow(db, changeBalance, ev, rowName, outcome) {
 }
 
 // Settle sweep on snapshot ingest (B-5): called from POST
-// /api/scraped-rates with the just-stored snapshot body. For every
+// /api/scraped-rates with the just-received snapshot body. For every
 // fancy row the snapshot marks settled (result !== null), find the
 // matching open real event(s) by team names and settle that row.
 // The snapshot that triggers the sweep is fresh by definition. Never
-// throws — a sweep failure must never break snapshot ingest.
-function settleFancyFromSnapshot(db, changeBalance, snapshot) {
+// throws — a sweep failure must never break snapshot ingest. The sweep
+// runs ASYNC after the HTTP response (see server/index.js) so a slow
+// Turso write can never delay the live broadcast.
+function settleFancyFromSnapshot(db, liveStore, changeBalance, snapshot) {
   const fancy = snapshot && Array.isArray(snapshot.fancy) ? snapshot.fancy : [];
   if (!fancy.length) return { settled: 0, rows: 0 };
-  const events = db.prepare(
-    "SELECT * FROM events WHERE id LIKE 'cbz-%' AND status IN ('upcoming', 'live')",
-  ).all();
+  const events = liveStore.allEvents()
+    .filter((ev) => ev.id.startsWith('cbz-') && (ev.status === 'upcoming' || ev.status === 'live'));
   const h = normaliseTeamName(snapshot.home);
   const a = normaliseTeamName(snapshot.away);
   const matched = events.filter((ev) => {
@@ -753,7 +781,7 @@ function settleFancyFromSnapshot(db, changeBalance, snapshot) {
 // per group (and as a total) — it is money locked, not a position.
 // Settled history is returned separately with exact realised P/L
 // (pairs settled before B-8 have winner NULL and report realised null).
-function positionsForUser(db, userId, eventIdFilter) {
+function positionsForUser(db, userId, eventIdFilter, liveStore) {
   const round2 = (n) => Math.round(n * 100) / 100;
   const bets = db.prepare(
     "SELECT * FROM bets WHERE user_id = ? AND status = 'open' ORDER BY created_at",
@@ -771,9 +799,18 @@ function positionsForUser(db, userId, eventIdFilter) {
   ])];
   const events = {};
   if (eventIds.length) {
-    const placeholders = eventIds.map(() => '?').join(',');
-    for (const ev of db.prepare(`SELECT * FROM events WHERE id IN (${placeholders})`).all(...eventIds)) {
-      events[ev.id] = ev;
+    if (liveStore) {
+      // Event labels from the in-memory mirror (production — the
+      // events table is no longer written by the live path).
+      for (const eventId of eventIds) {
+        const ev = liveStore.getEvent(eventId);
+        if (ev) events[eventId] = ev;
+      }
+    } else {
+      const placeholders = eventIds.map(() => '?').join(',');
+      for (const ev of db.prepare(`SELECT * FROM events WHERE id IN (${placeholders})`).all(...eventIds)) {
+        events[ev.id] = ev;
+      }
     }
   }
   // Group key: event + market (+ fancy row name). Match Winner groups
@@ -788,7 +825,7 @@ function positionsForUser(db, userId, eventIdFilter) {
       if (market === 'Fancy') names = ['Yes', 'No'];
       else if (market === 'Match Winner' && ev) {
         try {
-          const markets = JSON.parse(ev.markets);
+          const markets = Array.isArray(ev.markets) ? ev.markets : JSON.parse(ev.markets);
           const mw = markets.find((m) => m.name === 'Match Winner');
           if (mw) names = mw.selections.map((s) => s.name);
         } catch { names = []; }
@@ -874,8 +911,17 @@ function positionsForUser(db, userId, eventIdFilter) {
     if (eventIdFilter && pair.event_id !== eventIdFilter) continue;
     const isBacker = pair.backer_id === userId;
     let realised = null;
-    if (pair.winner === 'backer') realised = isBacker ? pair.liability : -pair.stake;
-    else if (pair.winner === 'layer') realised = isBacker ? -pair.stake : pair.liability;
+    // Realised P/L from the actual money movement (see settleExchange:
+    // the winner receives the whole pot, stake + liability; the loser
+    // keeps nothing). The backer locked `stake`, the layer locked
+    // `liability` — so a winning backer gains the liability, a losing
+    // backer loses the stake; a winning layer gains the stake, a losing
+    // layer loses the liability. (The previous code had the layer's
+    // stake/liability swapped — caught while building the admin
+    // per-match P/L report, 1 Dec 2026. Fancy pairs are unaffected:
+    // liability == stake there, 1:1.)
+    if (pair.winner === 'backer') realised = isBacker ? pair.liability : -pair.liability;
+    else if (pair.winner === 'layer') realised = isBacker ? -pair.stake : pair.stake;
     else if (pair.winner === 'void') realised = 0;
     settled.push({
       kind: 'pair', eventId: pair.event_id, market: pair.market || 'Match Winner',
@@ -908,33 +954,37 @@ function positionsForUser(db, userId, eventIdFilter) {
 // can only ever fill against a scraped-validated price.
 const botStake = () => 200 + Math.floor(Math.random() * 1801); // 200..2000
 
-function refreshBotLiquidity(db, changeBalance) {
+function refreshBotLiquidity(db, liveStore, changeBalance) {
   const bots = db.prepare('SELECT * FROM users WHERE is_bot = 1 ORDER BY email').all();
   if (bots.length < 2) return { refreshed: 0, posted: 0 };
   const [layerBot, backerBot] = bots;
-  // 1) Cancel every resting bot offer on still-open events.
+  // 1) Cancel every resting bot offer on still-open events. (The old
+  // code joined exchange_offers to the events TABLE for this; events
+  // no longer live in the DB, so the open/closed check reads the
+  // in-memory mirror instead. An offer whose event has left the mirror
+  // is cancelled too — the match is over or unlisted.)
   let cancelled = 0;
   for (const bot of bots) {
     const resting = db.prepare(`
-      SELECT o.* FROM exchange_offers o JOIN events e ON e.id = o.event_id
-      WHERE o.user_id = ? AND o.status IN ('open', 'partially_matched')
-        AND e.status IN ('upcoming', 'live')
+      SELECT * FROM exchange_offers
+      WHERE user_id = ? AND status IN ('open', 'partially_matched')
     `).all(bot.id);
     for (const o of resting) {
+      const ev = liveStore.getEvent(o.event_id);
+      if (ev && ev.status !== 'upcoming' && ev.status !== 'live') continue;
       try { cancelOffer(db, changeBalance, freshUser(db, bot.id), o.id); cancelled += 1; } catch { /* already moved on */ }
     }
   }
   // 2) Re-post AT the fresh scraped prices on every open real match.
   // No fresh snapshot (or a suspended / ball-running selection) means
   // no bot offers on that event/selection — never a model price.
-  const events = db.prepare(
-    "SELECT * FROM events WHERE id LIKE 'cbz-%' AND status IN ('upcoming', 'live') ORDER BY start_time",
-  ).all();
+  const events = liveStore.allEvents()
+    .filter((ev) => ev.id.startsWith('cbz-') && (ev.status === 'upcoming' || ev.status === 'live'));
   let posted = 0;
   for (const ev of events) {
     const mw = matchWinnerMarket(ev);
     if (!mw) continue;
-    const snap = scrapedSnapshotForEvent(db, ev.home, ev.away);
+    const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
     if (!isFreshSnapshot(snap)) continue;
     const sels = snap.data && snap.data.matchOdds && Array.isArray(snap.data.matchOdds.selections)
       ? snap.data.matchOdds.selections : null;
@@ -954,7 +1004,7 @@ function refreshBotLiquidity(db, changeBalance) {
       }
       for (const t of tries) {
         try {
-          createOffer(db, changeBalance, freshUser(db, t.bot.id), {
+          createOffer(db, liveStore, changeBalance, freshUser(db, t.bot.id), {
             eventId: ev.id, selection: sel.name, side: t.side, odds: t.odds, stake: botStake(),
           });
           posted += 1;
