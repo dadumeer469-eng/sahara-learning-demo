@@ -1755,16 +1755,20 @@ route('GET', '/sports/events', (req, res) => {
   // hand-seeded fake fixtures were removed on Meer's order (2026-11-30)
   // and are filtered out here even if stale rows linger in the DB.
   //
-  // LISTING GATE — one-day rule (rebuild B-6, owner 2026-12-01): only
-  // matches whose Crex startTime falls on TODAY's Asia/Karachi calendar
-  // date are listed. Each row also carries two flags so the frontend
-  // can apply the rest of the gate:
+  // LISTING GATE — corrected 2026-12-01 (owner decision 05:16: "Jo match
+  // aj chalne wali ho wo show ho lakin jo chal rahi hai wo chalti rahe"):
+  // UPCOMING matches must start on TODAY's Asia/Karachi calendar date,
+  // but ANY match Crex reports as currently live is listed regardless of
+  // its start date, until Crex reports it finished/settled. (The strict
+  // one-day rule dropped the live Day-5 NZ vs India Test, started 27 Nov.)
+  // Each row also carries two flags so the frontend can apply the rest
+  // of the gate:
   //   hasFreshScraped — a scraped snapshot exists and is <= 60s old
   //   hasFancy        — that snapshot carries >= 1 fancy row
   const rows = db.prepare("SELECT * FROM events WHERE id LIKE 'cbz-%' ORDER BY start_time").all();
   const out = [];
   for (const r of rows) {
-    if (!isTodayPkt(r.start_time)) continue;
+    if (!isTodayPkt(r.start_time) && r.status !== 'live') continue;
     const row = eventRow(r);
     const snap = exchange.scrapedSnapshotForEvent(db, r.home, r.away);
     const fresh = exchange.isFreshSnapshot(snap);
@@ -2006,8 +2010,10 @@ const pruneScraped = () => {
 //   * the snapshot's own data.sport is 'cricket' (a missing/ambiguous
 //     sport is dropped, never guessed);
 //   * the snapshot is FRESH (ageSec <= 60 — a stale feed is not live);
-//   * the match is a TODAY (Asia/Karachi date) Crex match whose status
-//     is 'live' — scraped-only rows get no free LIVE badge.
+//   * the match is a Crex match whose status is 'live' — scraped-only
+//     rows get no free LIVE badge. A live match is listed regardless of
+//     its start date (owner decision 2026-12-01: a running match keeps
+//     showing until it finishes).
 // Rows are sorted freshest first. No auth (public read, same as
 // GET /api/scraped-rates). Only serves what the scraper stored — no
 // invented odds, scores or matches.
@@ -2022,7 +2028,7 @@ function liveEventForScrapedRow(row) {
     const eh = exchange.normaliseTeamName(ev.home);
     const ea = exchange.normaliseTeamName(ev.away);
     if ((eh === h && ea === a) || (eh === a && ea === h)) {
-      return isTodayPkt(ev.start_time) ? ev : null;
+      return ev;
     }
   }
   return null;
@@ -2106,7 +2112,8 @@ route('GET', '/api/scraped-rates/:key', (req, res, params) => {
 });
 
 // Public cricket-only live feed: latest scraped snapshot per match,
-// gated (B-6/B-7) to fresh snapshots of today-PKT live Crex matches.
+// gated (B-6/B-7) to fresh snapshots of live Crex matches (any start
+// date — a running match keeps showing until it finishes, owner 2026-12-01).
 // Same 2h lazy prune as GET /api/scraped-rates. Sorted freshest first.
 // No auth (public read, same as GET /api/scraped-rates).
 route('GET', '/sports/live-all', (req, res) => {
@@ -2119,7 +2126,7 @@ route('GET', '/sports/live-all', (req, res) => {
     if (!data || data.sport !== 'cricket') continue; // cricket only, never guessed
     const ageSec = Math.max(0, Math.floor((Date.now() - new Date(r.received_at).getTime()) / 1000));
     if (ageSec > exchange.SCRAPED_FRESH_MAX_AGE_SEC) continue; // stale feed is not live
-    if (!liveEventForScrapedRow(r)) continue; // not a today-PKT live Crex match
+    if (!liveEventForScrapedRow(r)) continue; // not a live Crex match
     feed.push(liveAllRow(r));
   }
   feed.sort((a, b) => a.ageSec - b.ageSec);

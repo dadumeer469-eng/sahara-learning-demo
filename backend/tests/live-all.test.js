@@ -2,8 +2,9 @@
 // Tests for GET /sports/live-all (rebuild B-6/B-7/B-10): cricket only,
 // latest scraped snapshot per match, freshest first. A row appears ONLY
 // when a FRESH snapshot (ageSec <= 60) exists AND a matching Crex match
-// is live today (Asia/Karachi date) — scraped-only rows, non-live
-// matches, non-today matches and stale snapshots are all dropped.
+// is live — a live match is listed regardless of its start date (owner
+// decision 2026-12-01: a running match keeps showing until it finishes).
+// Scraped-only rows, non-live matches and stale snapshots are dropped.
 // Same 2h lazy prune as GET /api/scraped-rates.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
@@ -98,7 +99,7 @@ const post = async (snap) => {
 };
 
 test('GET /sports/live-all returns rows with all required fields (cricket only)', async () => {
-  // The row appears only because the matching Crex match is live today.
+  // The row appears only because the matching Crex match is live.
   ingest(fakePayload({ matchId: 880001, state: 'In Progress', status: 'New Zealand innings in progress' }));
   await post(sampleSnapshot());
   const r = await call('GET', '/sports/live-all');
@@ -172,7 +173,7 @@ test('drops rows whose Crex match is not live', async () => {
   assert.equal(r.data.find((s) => s.matchKey === 'preview-alpha-vs-preview-beta'), undefined);
 });
 
-test('drops rows whose match is not today (PKT date)', async () => {
+test('keeps rows whose Crex match is live even when it started on an earlier date (owner 2026-12-01)', async () => {
   ingest(fakePayload({ matchId: 880004, state: 'In Progress', status: 'Old Alpha innings in progress',
     t1: 'Old Alpha', t2: 'Old Beta', ti: Date.now() - 86400000 }));
   await post(sampleSnapshot({
@@ -181,7 +182,26 @@ test('drops rows whose match is not today (PKT date)', async () => {
   }));
   const r = await call('GET', '/sports/live-all');
   assert.equal(r.status, 200);
-  assert.equal(r.data.find((s) => s.matchKey === 'old-alpha-vs-old-beta'), undefined);
+  assert.ok(r.data.find((s) => s.matchKey === 'old-alpha-vs-old-beta'),
+    'live match started yesterday must stay in the feed until it finishes');
+});
+
+test('GET /sports/events: live match listed regardless of start date, old upcoming dropped (owner 2026-12-01)', async () => {
+  // Old Alpha vs Old Beta (live, started yesterday) must be listed.
+  const r = await call('GET', '/sports/events');
+  assert.equal(r.status, 200);
+  assert.ok(Array.isArray(r.data));
+  const liveOld = r.data.find((e) => e.home === 'Old Alpha' && e.away === 'Old Beta');
+  assert.ok(liveOld, 'live match started yesterday missing from /sports/events');
+  assert.equal(liveOld.status, 'live');
+  // An upcoming match that started yesterday must stay out.
+  ingest(fakePayload({ matchId: 880005, state: 'Preview', status: 'Starts soon',
+    t1: 'Old Preview Alpha', t2: 'Old Preview Beta', ti: Date.now() - 86400000 }));
+  const r2 = await call('GET', '/sports/events');
+  assert.equal(r2.status, 200);
+  assert.equal(r2.data.find((e) => e.home === 'Old Preview Alpha'), undefined);
+  // A today upcoming match is still listed.
+  assert.ok(r2.data.some((e) => e.status === 'upcoming'));
 });
 
 test('drops stale snapshots (ageSec > 60)', async () => {
