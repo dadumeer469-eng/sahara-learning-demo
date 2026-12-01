@@ -604,7 +604,7 @@ route('POST', '/admin/deduct', async (req, res) => {
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts (demo)' });
   }
-  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
     return send(res, 403, { error: 'you can only deduct from players in your own downline (demo)' });
   }
   if (amount > target.balance) {
@@ -679,8 +679,8 @@ route('DELETE', '/admin/users/:id', async (req, res, params) => {
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'the admin account and internal bot accounts cannot be deleted (demo)' });
   }
-  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
-    return send(res, 403, { error: 'you can only delete accounts in your own downline (demo)' });
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
+    return send(res, 403, { error: 'you can only delete players in your own downline (demo)' });
   }
   // Delete only with no open bets and no balance (research §5/§13).
   // For an agent, the whole downline must be empty and flat.
@@ -964,7 +964,7 @@ route('PATCH', '/admin/users/:id/limits', async (req, res, params) => {
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'limits cannot be set on the admin account or internal bot accounts (demo)' });
   }
-  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
     return send(res, 403, { error: 'you can only set limits for players in your own downline (demo)' });
   }
   const sets = []; const vals = [];
@@ -1308,11 +1308,46 @@ route('GET', '/admin/me', (req, res) => {
   });
 });
 
-// ---- Agents (master admin only for create/credit/limits) --------------
+// GET /admin/tree — the agent hierarchy as a nested tree (research §1/§2).
+// Master sees the whole tree (roots = accounts with no parent, i.e. the
+// master admins, with agents + their players nested below). An agent
+// sees only its own subtree: itself + its players. Internal exchange
+// bots (is_bot) are excluded. TreeNode = { id, email, username, role,
+// balance, creditLimit, commissionPct, blocked, children }.
+route('GET', '/admin/tree', (req, res) => {
+  const staff = requireStaff(req, res); if (!staff) return;
+  const rows = db.prepare(`SELECT id, email, username, COALESCE(role, 'user') AS role,
+                            balance, credit_limit, commission_pct, COALESCE(blocked, 0) AS blocked,
+                            parent_id, created_at FROM users WHERE COALESCE(is_bot, 0) = 0
+                            ORDER BY created_at ASC`).all();
+  const nodes = new Map();
+  for (const u of rows) {
+    nodes.set(u.id, {
+      id: u.id, email: u.email, username: u.username, role: u.role,
+      balance: u.balance, creditLimit: u.credit_limit || 0,
+      commissionPct: u.commission_pct || 0, blocked: Boolean(u.blocked),
+      children: [],
+    });
+  }
+  const roots = [];
+  for (const u of rows) {
+    const node = nodes.get(u.id);
+    if (u.parent_id && nodes.has(u.parent_id)) nodes.get(u.parent_id).children.push(node);
+    else roots.push(node);
+  }
+  if (agents.isMaster(staff)) return send(res, 200, { tree: roots });
+  const self = nodes.get(staff.id);
+  return send(res, 200, { tree: self ? [self] : [] });
+});
+
+// ---- Agents (master admin only for create/credit/limits; the list
+//      itself is staff-scoped — an agent sees only its own row) --------
 route('GET', '/admin/agents', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const period = queryParams(req).get('period') || agents.currentPeriod();
-  const rows = db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY created_at DESC").all();
+  const rows = agents.isMaster(staff)
+    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY created_at DESC").all()
+    : [staff]; // an agent sees only its own branch (itself)
   return send(res, 200, rows.map((a) => {
     const s = agents.agentStats(db, a, period);
     const ov = agents.masterOverride(db, a, s.ggr);
@@ -1484,9 +1519,11 @@ function computeSettlement(db, agent, period) {
 }
 
 route('GET', '/admin/settlements', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const period = queryParams(req).get('period') || agents.currentPeriod();
-  const rows = db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY email").all();
+  const rows = agents.isMaster(staff)
+    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY email").all()
+    : [staff]; // an agent sees only its own settlement
   return send(res, 200, rows.map((a) => computeSettlement(db, a, period)));
 });
 
