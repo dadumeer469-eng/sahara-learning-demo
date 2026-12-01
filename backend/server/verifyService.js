@@ -151,6 +151,50 @@ function matchWinnerMarket(ev) {
   return markets.find((m) => m.name === 'Match Winner' && m.status === 'open') || null;
 }
 
+// ------------------------------------------------------- market flags (Slice 2)
+// F/B/P gate (owner, FINAL 1 Dec 2026): a match runs on the site ONLY
+// when the reference site's Highlights list shows BOTH the Fancy (F)
+// and Bookmaker (B) icons for it. Premium (P) is optional. A match
+// with no observed flags is unflagged, never assumed qualified.
+//
+// The scraper reports flags two ways (same shape both times):
+//   * on the snapshot push (POST /api/scraped-rates, top-level
+//     `marketFlags`), and
+//   * on the lightweight heartbeat (POST /api/scraped-flags).
+// `observed` is true only when the scraper actually saw the
+// Highlights list for this match; false/absent means "not observed".
+const MARKET_FLAG_KEYS = ['fancy', 'bookmaker', 'premium', 'observed'];
+
+// Normalise a flags object to {fancy, bookmaker, premium, observed}
+// booleans (missing keys default false). Returns null for a non-object
+// (no flags recorded at all) — callers expose that as marketFlags null.
+function normaliseMarketFlags(flags) {
+  if (!flags || typeof flags !== 'object' || Array.isArray(flags)) return null;
+  const out = {};
+  for (const k of MARKET_FLAG_KEYS) out[k] = flags[k] === true;
+  return out;
+}
+
+// Validation error for a marketFlags value, or null when it is usable.
+// Known keys must be booleans when present; unknown keys are ignored.
+function marketFlagsError(flags) {
+  if (!flags || typeof flags !== 'object' || Array.isArray(flags)) {
+    return 'marketFlags must be an object';
+  }
+  for (const k of MARKET_FLAG_KEYS) {
+    if (flags[k] !== undefined && typeof flags[k] !== 'boolean') {
+      return `marketFlags.${k} must be a boolean`;
+    }
+  }
+  return null;
+}
+
+// THE qualification rule: observed AND fancy AND bookmaker. P optional.
+function fbpQualified(flags) {
+  const f = normaliseMarketFlags(flags);
+  return !!f && f.observed && f.fancy && f.bookmaker;
+}
+
 // ------------------------------------------------------- phantom fancy names
 // Mirror of the frontend guard (src/scraped.ts isTimeOrDateName,
 // commit 1bfd1e6): a fancy "name" that is really a time, a date, or a
@@ -476,11 +520,26 @@ function requestFingerprint(userId, body) {
 // Per-match feed status for GET /admin/verify/scraper: snapshot
 // freshness, last push, parser version and seq when the scraper sends
 // them (Slice 2 adds version/seq to pushes; until then they are null,
-// never invented).
+// never invented). Seq state is tracked by the live store (per
+// matchKey {instanceId, lastSeq, prevSeq}); the snapshot body is only
+// a fallback for pushes that predate Slice 2.
 function verifyScraperFeed(liveStore) {
   const snaps = liveStore.latestSnapshots();
   const matches = snaps.map((snap) => {
     const data = snap.data || {};
+    const seqState = typeof liveStore.seqStateFor === 'function'
+      ? liveStore.seqStateFor(snap.matchKey) : null;
+    const lastSeq = seqState && typeof seqState.lastSeq === 'number'
+      ? seqState.lastSeq
+      : (typeof data.seq === 'number' ? data.seq : null);
+    const prevSeq = seqState && typeof seqState.prevSeq === 'number'
+      ? seqState.prevSeq : null;
+    const seqGap = lastSeq !== null && prevSeq !== null
+      ? lastSeq - prevSeq - 1 : null;
+    const version = typeof snap.version === 'string' ? snap.version
+      : (typeof data.version === 'string' ? data.version
+        : (typeof data.parserVersion === 'string' ? data.parserVersion : null));
+    const marketFlags = snap.marketFlags || null;
     return {
       matchKey: snap.matchKey,
       home: snap.home,
@@ -489,10 +548,18 @@ function verifyScraperFeed(liveStore) {
       ageSec: snap.ageSec,
       fresh: Number.isFinite(snap.ageSec) && snap.ageSec >= 0
         && snap.ageSec <= SCRAPED_FRESH_MAX_AGE_SEC,
-      parserVersion: typeof data.version === 'string' ? data.version
-        : (typeof data.parserVersion === 'string' ? data.parserVersion : null),
-      seq: typeof data.seq === 'number' ? data.seq : null,
+      parserVersion: version,
+      version,
+      seq: lastSeq,
+      lastSeq,
+      prevSeq,
+      seqGap,
+      seqGapNote: seqGap !== null && seqGap > 0
+        ? `seq jumped from ${prevSeq} to ${lastSeq} (gap ${seqGap})` : null,
+      marketFlags,
+      fbpQualified: fbpQualified(marketFlags),
       source: typeof data.source === 'string' ? data.source : null,
+      fancyRows: Array.isArray(data.fancy) ? data.fancy.length : 0,
     };
   });
   return {
@@ -510,6 +577,7 @@ module.exports = {
   scrapedMatchOddsPrice, scrapedFancyRow, matchWinnerMarket,
   pricesEqual, rateUnavailable, rateMismatch, verificationPausedError,
   isPhantomFancyName, isOverlayFancyName, filterPhantomFancyRows,
+  normaliseMarketFlags, marketFlagsError, fbpQualified,
   isVerificationCode, verifyPaused,
   verifyOffer, restingPriceIsFresh,
   noteOutcome, notePhantomRowsDropped, getMetrics,

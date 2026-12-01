@@ -1871,6 +1871,12 @@ route('GET', '/sports/events', (req, res) => {
     row.hasFreshScraped = fresh;
     row.hasFancy = fresh && snap.data && Array.isArray(snap.data.fancy)
       ? snap.data.fancy.length >= 1 : false;
+    // Slice 2 — F/B/P gate flags for this match (stored flags object,
+    // or null when unobserved) + whether it qualifies to run
+    // (observed AND fancy AND bookmaker; premium optional). Joined via
+    // the existing slug/team-names matching in liveStore.flagsForEvent.
+    row.marketFlags = liveStore.flagsForEvent(ev.home, ev.away);
+    row.fbpQualified = verifyService.fbpQualified(row.marketFlags);
     out.push(row);
   }
   return send(res, 200, out);
@@ -2219,26 +2225,14 @@ route('POST', '/admin/verify/resume', async (req, res) => {
 route('GET', '/admin/verify/scraper', (req, res) => {
   const admin = requireAdmin(req, res); if (!admin) return;
   const m = verifyService.getMetrics();
-  const snaps = liveStore.latestSnapshots();
-  const perMatch = snaps.map((s) => {
-    const data = s.data || {};
-    const seq = typeof data.seq === 'number' ? data.seq : null;
-    const prevSeq = typeof data.prevSeq === 'number' ? data.prevSeq : null;
-    return {
-      matchKey: s.matchKey, home: s.home, away: s.away,
-      receivedAt: s.receivedAt, ageSec: s.ageSec,
-      fresh: s.ageSec <= 60,
-      // Parser version / seq arrive with Slice 2 pushes; null until then.
-      parserVersion: data.parserVersion || data.version || null,
-      seq, seqGap: seq !== null && prevSeq !== null ? seq - prevSeq - 1 : null,
-      fancyRows: Array.isArray(data.fancy) ? data.fancy.length : 0,
-    };
-  });
+  const feed = verifyService.verifyScraperFeed(liveStore);
   return send(res, 200, {
     ok: true,
     scraperKeyConfigured: SCRAPER_KEY !== 'sahara-demo-scraper-key',
     realMode: process.env.SAHARA_REAL === '1',
-    matches: perMatch,
+    matches: feed.matches,
+    total: feed.total,
+    freshCount: feed.freshCount,
     phantomRowsDroppedTotal: m.phantomRowsDropped,
   });
 });
@@ -2315,6 +2309,40 @@ route('POST', '/api/scraped-rates', async (req, res) => {
   if (snapshot.length > 200000) {
     return send(res, 400, { error: 'snapshot too large (max 200 KB)' });
   }
+  // CBVS Slice 2 — new push fields (all optional; old pushes without
+  // them keep working). Validated BEFORE the seq check, so a malformed
+  // push is a 400 even when its seq is also stale (400-before-409).
+  //   seq         per-matchKey monotonic int (scraper-side counter)
+  //   instanceId  UUID, stable per scraper process (restart = new id)
+  //   version     parser version string, e.g. "1.2.9"
+  //   marketFlags {fancy, bookmaker, premium, observed} booleans
+  if (b.seq !== undefined && b.seq !== null
+    && (!Number.isInteger(b.seq) || b.seq < 0)) {
+    return send(res, 400, { error: 'seq must be a non-negative integer' });
+  }
+  if (b.instanceId !== undefined && b.instanceId !== null
+    && (typeof b.instanceId !== 'string' || !b.instanceId.trim())) {
+    return send(res, 400, { error: 'instanceId must be a non-empty string' });
+  }
+  if (b.version !== undefined && b.version !== null
+    && typeof b.version !== 'string') {
+    return send(res, 400, { error: 'version must be a string' });
+  }
+  let marketFlags = null;
+  if (b.marketFlags !== undefined && b.marketFlags !== null) {
+    const flagsErr = verifyService.marketFlagsError(b.marketFlags);
+    if (flagsErr) return send(res, 400, { error: flagsErr });
+    marketFlags = verifyService.normaliseMarketFlags(b.marketFlags);
+  }
+  // CBVS Slice 2 — seq enforcement: a push with seq <= lastSeq from
+  // the SAME instanceId is stale/duplicate and must NEVER overwrite
+  // the newer snapshot already stored. A different instanceId resets
+  // the baseline (scraper restart); a push with no seq is unordered
+  // and always accepted.
+  const seqCheck = liveStore.checkSeq(matchKey, b.seq, b.instanceId);
+  if (!seqCheck.ok) {
+    return send(res, 409, { ok: false, reason: 'STALE_SEQ', lastSeq: seqCheck.lastSeq });
+  }
   const now = nowIso();
   // CBVS Slice 1 — backend fancy-name guard (defence-in-depth for
   // parser misses): time/date-named fancy rows never reach the live
@@ -2348,8 +2376,58 @@ route('POST', '/api/scraped-rates', async (req, res) => {
   });
   return send(res, 200, {
     ok: true, matchKey, receivedAt: now,
+    ...(b.seq !== undefined && b.seq !== null ? { seq: b.seq } : {}),
+    ...(typeof b.instanceId === 'string' ? { instanceId: b.instanceId } : {}),
+    ...(typeof b.version === 'string' ? { version: b.version } : {}),
+    ...(marketFlags ? { marketFlags } : {}),
     ...(fancyPhantomDropped > 0 ? { fancyPhantomDropped } : {}),
   });
+});
+
+route('POST', '/api/scraped-flags', async (req, res) => {
+  // CBVS Slice 2 — F/B/P flags heartbeat. The scraper reads the
+  // reference site's Highlights list and reports, per match, which of
+  // the Fancy / Bookmaker / Premium icons it shows. Same X-Scraper-Key
+  // auth + default-key refusal in real mode as /api/scraped-rates.
+  // Stored in memory (~2h without refresh); no WS broadcast — flags
+  // change rarely and the next /sports/events poll picks them up.
+  if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
+    return send(res, 401, { error: 'missing or wrong X-Scraper-Key' });
+  }
+  if (process.env.SAHARA_REAL === '1' && SCRAPER_KEY === 'sahara-demo-scraper-key') {
+    console.error('[cbvs] REFUSED scraper flags: default SCRAPER_KEY in SAHARA_REAL=1 mode');
+    return send(res, 403, { error: 'Scraper key must be configured (default key refused in real mode)' });
+  }
+  const b = await readBody(req);
+  if (!b || typeof b !== 'object' || Array.isArray(b)) {
+    return send(res, 400, { error: 'flags body must be a JSON object' });
+  }
+  if (JSON.stringify(b).length > 10240) {
+    return send(res, 400, { error: 'flags body too large (max 10 KB)' });
+  }
+  const matchKey = String(b.matchKey || '').trim().toLowerCase();
+  if (!/^[a-z0-9][a-z0-9-]{2,119}$/.test(matchKey)) {
+    return send(res, 400, { error: 'matchKey is required (slug like home-vs-away)' });
+  }
+  if (typeof b.home !== 'string' || !b.home.trim() || typeof b.away !== 'string' || !b.away.trim()) {
+    return send(res, 400, { error: 'home and away team names are required' });
+  }
+  const flagsErr = verifyService.marketFlagsError(b.marketFlags);
+  if (flagsErr) return send(res, 400, { error: flagsErr });
+  if (b.startMs !== undefined && b.startMs !== null
+    && (typeof b.startMs !== 'number' || !Number.isFinite(b.startMs))) {
+    return send(res, 400, { error: 'startMs must be a finite number' });
+  }
+  if (b.instanceId !== undefined && b.instanceId !== null
+    && (typeof b.instanceId !== 'string' || !b.instanceId.trim())) {
+    return send(res, 400, { error: 'instanceId must be a non-empty string' });
+  }
+  if (b.version !== undefined && b.version !== null
+    && typeof b.version !== 'string') {
+    return send(res, 400, { error: 'version must be a string' });
+  }
+  const stored = liveStore.ingestFlags(b);
+  return send(res, 200, { ok: true, matchKey, receivedAt: stored.receivedAt });
 });
 
 route('GET', '/api/scraped-rates', (req, res) => {
