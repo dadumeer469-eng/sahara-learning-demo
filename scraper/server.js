@@ -1,5 +1,5 @@
 // ============================================================================
-// Sahara Live Rate Scraper — persistent Puppeteer session (MULTI-MATCH v3, v1.2.6)
+// Sahara Live Rate Scraper — persistent Puppeteer session (MULTI-MATCH v3, v1.2.8)
 // ----------------------------------------------------------------------------
 // One headless browser is opened ONCE at startup and kept alive. It keeps
 // ONE tab on the reference site's In-Play list and ONE TAB PER LIVE MATCH:
@@ -133,13 +133,88 @@
 //   * TEAM FALLBACK: when the page yields no team names at all, the
 //     score-header codes (via TEAM_ALIASES) now resolve home/away
 //     before the snapshot is declared unpushable.
+//
+// v1.2.7 changes (pre-start window, on top of v1.2.6 — owner rule 1 Dec 06:24):
+//   * ONLY RUNNING MATCHES: the scraper extracts data ONLY for matches
+//     that are actually running. A match that is not running gets NO
+//     tab and NO extraction — the old code already did this for live
+//     matches (In-Play list only); v1.2.7 extends the same rule to the
+//     new pre-start path below, so a far-future fixture never opens a
+//     tab just because it is listed somewhere.
+//   * PRE-START WINDOW (10 min): for a match about to start, the
+//     scraper opens its tab and starts scraping 10 minutes BEFORE the
+//     start time, so rates are already flowing the moment the match
+//     goes live. Start times come from OUR backend's GET /sports/events
+//     (same backend the scraper already pushes to — Crex fixtures with
+//     startTime, home, away); no new data source was added.
+//   * HOW THE PRE-START TAB FINDS ITS URL: the reference site's
+//     Upcoming list page carries the same fullMarket links as the
+//     In-Play list. Discovery now reads BOTH lists every cycle
+//     (Upcoming candidates are probed in the same way as the In-Play
+//     candidates). An upcoming link is opened only when its teams
+//     match a backend fixture whose start time is within the 10-min
+//     window; a link with no matching fixture (unknown start time) is
+//     skipped — the In-Play list picks it up when it goes live.
+//     ASSUMPTION (unverifiable from here — the reference site is
+//     IP-blocked): an Upcoming list page exists with fullMarket links
+//     and the pre-start market page renders (or 404s/counts down until
+//     markets open). If no Upcoming candidate yields links, the
+//     scraper logs it and falls back to live-only — nothing breaks.
+//     A pre-start tab whose page has no market data yet just fails
+//     its scrapes with the v1.2.6 diagnostics until markets appear.
+//   * GRACE (30 min past start): a pre-start tab stays open while its
+//     stored start time is still within the window, even if the
+//     upcoming read fails or the match is slow to appear on the
+//     In-Play list (list lag / delayed start). A live tab that drops
+//     off the In-Play list for one cycle survives the same way when
+//     its known start time is within grace. Once grace expires the tab
+//     closes — a finished match never keeps a tab.
+//   * The window logic is PURE (isPreStartEligible /
+//     buildStartTimeMap / computeWantedTabs) and unit-tested in
+//     test-v127.cjs — no browser needed. Everything else is unchanged:
+//     centre-pair ladder, dimmed/marketClosed, fancy verbatim,
+//     failure diagnostics, push-on-change + heartbeat, 1s cadence.
+//
+// v1.2.8 changes (fake-fancy guard, on top of v1.2.7 — owner 1 Dec 07:18):
+//   * LIVE BUG: the stopped NZ vs India market page carried five fancy
+//     rows named only with times ("13:30", "13:40", "18:00", "20:00",
+//     "Tomorrow 13:45") — the IDENTICAL five on four other stopped pages
+//     (SRH/RCB/NZ Legends, Clarke Road United), all with empty Match
+//     Odds + Bookmaker and no score header — while the reference site has
+//     NO such fancy at all. Wrong fancy = wrong bets = big loss for the
+//     owner; this must never happen again. Root cause: the fancy parser
+//     slices from the "Fancy Bet" heading to end-of-page and accepts ANY
+//     line followed by 4 numeric tokens as a row — on a stopped page the
+//     market area is empty and the lines after the heading are lottery /
+//     fixtures times with No/Yes odds. Fix: isTimeOrDateName() — a line
+//     that is only a time or a date (pure time, day-word + time, time-
+//     first, or a date) is NEVER a fancy row name, in either the normal
+//     or the ball-running branch; it is skipped and counted in a
+//     diagnostic note. A page whose only "fancy" rows are times then
+//     yields an EMPTY fancy array, and scrapeMatchPage treats the page
+//     as empty (one 3s retry, then throws "no market data") — nothing is
+//     pushed, so the stale fake snapshot ages out of the backend instead
+//     of being re-served as fresh. Real rows are untouched: names,
+//     No/Yes prices + amounts and Min/Max stay verbatim (SA page: 60
+//     real rows, all kept). Match Odds / Bookmaker: the stopped India
+//     page carries NO such headings at all (snapshot notes confirm), so
+//     there is nothing to restore by code — emitting nothing is correct
+//     (no-rate = no-show); when play resumes and the reference page
+//     renders the markets, the existing heading-anchored parsers pick
+//     them up exactly as they do on the SA page. The frontend carries
+//     the same guard (scraped.ts isTimeOrDateName) so a stale snapshot
+//     can never render or be bet on either. Regression tests in
+//     test-v128.cjs (stopped-page fixture -> zero fancy rows; SA-style
+//     live fixture -> all real rows verbatim; mixed + ball-running
+//     time-row fixtures).
 // so extraction is DEFENSIVE and text-anchored: it finds the section
 // headings ("Match Odds", "Bookmaker Market", "Fancy Bet") and parses the
 // text under each. A missing section never crashes the scrape — it is
 // logged in `sectionsFound`/`notes` (check the console log on the PC).
 //
 // Run:  npm install && npm start
-// Env:  TARGET_URL, INPLAY_URL / INPLAY_URLS, DISCOVERY_INTERVAL_MS,
+// Env:  TARGET_URL, INPLAY_URL / INPLAY_URLS, UPCOMING_URL / UPCOMING_URLS,
+//       DISCOVERY_INTERVAL_MS, PRE_START_WINDOW_MS, PRE_START_GRACE_MS,
 //       MAX_MATCH_TABS, PORT, SCRAPE_INTERVAL_MS, HEADLESS,
 //       PUPPETEER_EXECUTABLE_PATH, BACKEND_URL, SCRAPER_KEY,
 //       PUSH_INTERVAL_MS, HEARTBEAT_PUSH_MS
@@ -194,6 +269,33 @@ const INPLAY_URLS = (process.env.INPLAY_URLS || process.env.INPLAY_URL || '')
 const DISCOVERY_INTERVAL_MS = Number(process.env.DISCOVERY_INTERVAL_MS || 30000);
 // Safety cap on open match tabs (the owner's PC, not a server).
 const MAX_MATCH_TABS = Number(process.env.MAX_MATCH_TABS || 20);
+
+// Upcoming list: the page whose links point at matches that have not
+// started yet. Same probing pattern as the In-Play list — the exact
+// hash route is not documented anywhere we can read, so candidates are
+// tried in order and the first one yielding fullMarket links is kept.
+// Override with UPCOMING_URL (single) or UPCOMING_URLS (comma-separated).
+const DEFAULT_UPCOMING_URLS = [
+  `${SITE_ORIGIN}/#/upcoming`,
+  `${SITE_ORIGIN}/#/upcoming/cricket`,
+  `${SITE_ORIGIN}/#/sports/cricket`,
+  `${SITE_ORIGIN}/#/sports`,
+  `${SITE_ORIGIN}/#/`,
+  `${SITE_ORIGIN}/#/home`,
+  `${SITE_ORIGIN}/#/f`,
+];
+const UPCOMING_URLS = (process.env.UPCOMING_URLS || process.env.UPCOMING_URL || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .concat(DEFAULT_UPCOMING_URLS);
+// PRE-START WINDOW (v1.2.7, owner rule 1 Dec 06:24): open a tab and
+// start scraping this long BEFORE a match's start time, so rates are
+// already flowing the moment it goes live. PRE_START_GRACE_MS is how
+// long past its start time a pre-start tab survives when the match is
+// slow to appear on the In-Play list (list lag / delayed start).
+const PRE_START_WINDOW_MS = Number(process.env.PRE_START_WINDOW_MS || 10 * 60 * 1000);
+const PRE_START_GRACE_MS = Number(process.env.PRE_START_GRACE_MS || 30 * 60 * 1000);
 
 // A real desktop Chrome user agent — the target site blocks datacenter/bot
 // traffic, so we look like a normal browser. This does NOT bypass an
@@ -257,6 +359,23 @@ let lastDiscoveredCount = 0;
 let lastDiscoveryError = null;
 let listFailStreak = 0;
 let emptyListStreak = 0; // consecutive successful reads with zero matches
+
+// The Upcoming list tab (v1.2.7): same probing pattern as the In-Play
+// list; its links are the only way to find a pre-start match's URL
+// before it appears on the In-Play list.
+let upcomingPage = null;
+let activeUpcomingIndex = -1; // index into UPCOMING_URLS that yielded links
+let upcomingProbeIndex = 0; // next candidate to try while no working upcoming URL
+let lastUpcomingCount = 0;
+let lastUpcomingError = null;
+
+// Backend fixtures (v1.2.7): GET /sports/events, fetched once per
+// discovery cycle. A failed fetch reuses the last good list (start
+// times barely change); if none was ever fetched, pre-start is skipped
+// and the scraper runs live-only.
+let lastBackendEvents = null;
+let lastBackendEventsAt = null;
+let lastBackendEventsError = null;
 
 // One entry per live match tab, keyed by eventId (from the fullMarket URL).
 // {
@@ -357,6 +476,11 @@ async function openMatchTab(url, opts = {}) {
     marketId: (/[?&]marketId=([^&#]+)/.exec(url) || [])[1] || null,
     title: opts.title || null,
     sport: opts.sport || 'other', // from the In-Play list section (v1.2.2); 'other' = no grouping seen
+    // v1.2.7: why this tab was opened ('live' | 'pre-start' | 'seed')
+    // and the backend start time (ms) when known — the discovery cycle
+    // keeps a pre-start tab open while its start time is still eligible.
+    openReason: opts.openReason || (opts.isSeed ? 'seed' : 'live'),
+    startMs: typeof opts.startMs === 'number' ? opts.startMs : null,
     page: null, status: 'opening',
     lastGood: null, consecutiveFailures: 0,
     lastPushedJson: null, lastPushAt: null, lastPushOk: null,
@@ -415,6 +539,13 @@ async function ensureListPage() {
   return listPage;
 }
 
+async function ensureUpcomingPage() {
+  if (!upcomingPage || upcomingPage.isClosed()) {
+    upcomingPage = await newTab();
+  }
+  return upcomingPage;
+}
+
 function scheduleReconnect() {
   if (reloadInFlight) return;
   reloadInFlight = true;
@@ -424,6 +555,7 @@ function scheduleReconnect() {
       // The browser was rebuilt — all tabs are gone. Reopen the list tab
       // and the seed match tab; discovery will re-open the rest.
       listPage = null;
+      upcomingPage = null;
       matchTabs.clear();
       await ensureListPage();
       const seed = await openMatchTab(TARGET_URL, { isSeed: true });
@@ -542,6 +674,32 @@ function extractFullMarket(ALIASES) {
   // named after it. Skipped as a name candidate AND while collecting a
   // row's price tokens (it can sit between a name and its prices).
   const isMatchedTotalLine = (t) => /^PTE\s*[\d,.]+$/i.test(t);
+  const isTimeOrDateName = (t) => {
+    const n = String(t || '').trim().toLowerCase();
+    if (!n) return false;
+    if (/^\d{1,2}:\d{2}(:\d{2})?(\s*[ap]\.?m\.?)?$/.test(n)) return true;
+    if (/^(today|tomorrow|yesterday)\b/.test(n)) return true;
+    if (/^\d{1,2}:\d{2}\b/.test(n)) return true;
+    if (/^\d{1,2}\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/.test(n)) return true;
+    if (/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\b/.test(n)) return true;
+    if (/^\d{1,2}\/\d{1,2}(\/\d{2,4})?$/.test(n)) return true;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(n)) return true;
+    return false;
+  };
+  // A fancy "name" that is only a time or a date ("13:30", "Tomorrow
+  // 13:45", "01 Dec", "Dec 1", "01/12/2026") is a lottery / fixtures
+  // label, never a market name (v1.2.8, owner 1 Dec 07:18 — fake fancy
+  // must never happen again: the stopped NZ vs India page carried five
+  // rows named only with times, IDENTICAL on four other stopped pages,
+  // while the reference site has no such fancy at all; wrong fancy =
+  // wrong bets = big loss). Real market names carry market words
+  // ("20 Over ADKR", "1st Wkt SA Adv") and never start with a time or
+  // a day word. Applied in the fancy parser's name-candidate skip, so
+  // such a line can never become a row — in either the normal or the
+  // ball-running branch. A page whose only "fancy" rows are times then
+  // yields an EMPTY fancy array, and scrapeMatchPage treats the page
+  // as empty (no push), so the stale fake snapshot ages out instead of
+  // being re-served as fresh.
 
   const moIdx = findHeadingIdx('matchodds', 0);
   const bmIdx = moIdx >= 0 ? findHeadingIdx('bookmaker', moIdx + 1) : findHeadingIdx('bookmaker', 0);
@@ -886,6 +1044,8 @@ function extractFullMarket(ALIASES) {
   // (Suspended fancy rows are still dropped, as before.)
   if (fyIdx >= 0) {
     const sec = lines.slice(fyIdx);
+    // v1.2.8: time/date lines dropped as fancy names (never markets).
+    let droppedTimeRows = 0;
     // After a row's prices: collect the row's Min/Max detail and a
     // trailing Ball Running overlay, in either order (v1.2.6). Min/Max
     // is captured EXACTLY as shown ("Min/Max 1.00 / 1563.00") per the
@@ -923,6 +1083,11 @@ function extractFullMarket(ALIASES) {
         continue;
       }
       if (isNumTok(line) || STOP.test(line) || isMatchedTotalLine(line) || line.length < 3) continue;
+      // v1.2.8: a time/date line is NEVER a fancy row name (see
+      // isTimeOrDateName above) — skip it entirely, in both the normal
+      // and the ball-running branches below. The 4 price tokens after
+      // it are skipped as plain numerics by the next iterations.
+      if (isTimeOrDateName(line)) { droppedTimeRows += 1; continue; }
       // Ball-running row? Check the lines right after the name.
       const next1 = sec[i + 1];
       const next2 = sec[i + 2];
@@ -988,6 +1153,9 @@ function extractFullMarket(ALIASES) {
         });
         i = lastJ;
       }
+    }
+    if (droppedTimeRows > 0) {
+      out.notes.push(`dropped ${droppedTimeRows} time/date-named fancy row(s) — lottery/fixture times are never markets (v1.2.8)`);
     }
     if (out.fancy.length === 0) {
       // VERBATIM RULE (owner 1 Dec 06:04): a fancy row whose real name
@@ -1131,6 +1299,10 @@ function extractMatchLinks() {
     if (tag === 'a' || (!/^h[1-6]$/.test(tag) && !isLeaf)) return null;
     const t = norm(el.textContent || '').replace(/\s+\d+$/, '');
     if (!t || t.length > 20) return null;
+    // Virtual games (v1.2.7): a "Virtual Cricket" heading is NOT a real
+    // cricket section — its links get sport 'virtual' and are skipped by
+    // discovery (cricket-only rule, owner 1 Dec 06:26).
+    if (/\bvirtual\b/.test(t)) return 'virtual';
     if (SPORT_WORD[t]) return SPORT_WORD[t];
     for (const key of Object.keys(SPORT_WORD)) {
       if (t.endsWith(' ' + key)) return SPORT_WORD[key];
@@ -1247,7 +1419,11 @@ const GENERIC_SELECTION = /^(the\s+)?(over|under|yes|no|draw|tie|odd|even)(\s+.*
 // competition or known club; cricket = format/competition keyword or
 // known team; anything ambiguous -> 'other', never a guess.
 // KEEP IN SYNC with the backend copy when either list changes.
-const SPORTS = ['cricket', 'football', 'tennis', 'other'];
+const SPORTS = ['cricket', 'football', 'tennis', 'virtual', 'other'];
+// NOTE (v1.2.7): 'virtual' is a scraper-only addition — the backend's
+// inferSport() has no virtual case. It exists so buildSnapshot trusts a
+// list section that says 'virtual' (a Virtual Cricket section must
+// never be reported as cricket).
 const FOOTBALL_CLUBS = [
   'ac milan', 'inter', 'juventus', 'napoli', 'roma', 'lazio', 'atalanta',
   'cagliari', 'real madrid', 'barcelona', 'atletico madrid', 'sevilla',
@@ -1276,6 +1452,10 @@ function inferSportFromText(home, away, league, title) {
     return list.some((t) => n === t || n.includes(t) || (t.includes(n) && n.length > 3));
   };
   const leagueTitle = `${league || ''} ${title || ''}`;
+  // Virtual games (v1.2.7, owner rule 1 Dec 06:26): "Virtual Cricket"
+  // is NOT cricket — check first, before any cricket keyword or team
+  // name below can match it.
+  if (/virtual/i.test(leagueTitle)) return 'virtual';
   const commas = (hasCommaName(home) ? 1 : 0) + (hasCommaName(away) ? 1 : 0);
   if (commas >= 2) return 'tennis';
   if (commas === 1 && /atp|wta|challenger|\bitf\b|tennis|grand slam|\bopen\b/i.test(leagueTitle)) return 'tennis';
@@ -1284,6 +1464,34 @@ function inferSportFromText(home, away, league, title) {
   if (/trophy|\bcup\b|\btest\b|\bodi\b|t20|ipl|\bbbl\b|\bpsl\b|hundred|shield|championship|super smash|big bash/i.test(leagueTitle)) return 'cricket';
   if (nameMatches(home, CRICKET_TEAMS) || nameMatches(away, CRICKET_TEAMS)) return 'cricket';
   return 'other';
+}
+
+// CRICKET ONLY (v1.2.7, owner rule 1 Dec 06:26): the scraper extracts
+// data ONLY for live cricket matches. These are the sports that must
+// never open a tab or be pushed: football, tennis, and virtual games.
+// 'other' (unknown) is NOT blocked — only a POSITIVE non-cricket sport
+// blocks; an unknown row opens and the snapshot-level gate decides once
+// its market page renders.
+const NON_CRICKET_SPORTS = ['football', 'tennis', 'virtual'];
+function isNonCricketSport(sport) {
+  return NON_CRICKET_SPORTS.includes(sport);
+}
+
+// List-row gate (v1.2.7): may this In-Play / Upcoming link open a tab?
+// A known non-cricket list sport (football / tennis / virtual) never
+// opens. A 'cricket' row always opens. An 'other' row (the list had no
+// sport grouping) is resolved from its title when possible — a virtual,
+// football or tennis title is skipped; a cricket or unresolvable title
+// is kept, and the snapshot-level gate in scrapeOneMatch decides once
+// the market page renders.
+function linkSportAllowed(link) {
+  if (isNonCricketSport(link.sport)) return false;
+  if (link.sport === 'cricket') return true;
+  const title = link.title || '';
+  if (/virtual/i.test(title)) return false;
+  const teams = parseTitleTeams(title);
+  if (!teams) return true; // unresolvable — keep; snapshot gate decides
+  return !isNonCricketSport(inferSportFromText(teams.home, teams.away, null, title));
 }
 
 function buildSnapshot(raw, fallbackTitle, fallbackSport) {
@@ -1560,6 +1768,18 @@ async function pushToBackend(entry, data) {
 async function scrapeOneMatch(entry) {
   try {
     const data = await scrapeMatchPage(entry);
+    // CRICKET ONLY (v1.2.7, owner rule 1 Dec 06:26): a tab whose
+    // snapshot PROVES to be football / tennis / virtual is closed
+    // without pushing — the list-level gate (linkSportAllowed) is the
+    // first line of defence; this is the backstop for 'other' rows
+    // whose sport only resolves once the market page renders. 'other'
+    // (unknown) is never closed: only a POSITIVE non-cricket sport
+    // closes a tab.
+    if (isNonCricketSport(data.sport)) {
+      console.warn(`[scraper] closing ${entry.eventId} — not cricket (sport=${data.sport}); no data pushed`);
+      await closeMatchTab(entry.eventId, `not cricket (sport=${data.sport})`);
+      return;
+    }
     entry.lastGood = { data, at: new Date().toISOString() };
     entry.consecutiveFailures = 0;
     if (status !== 'live') {
@@ -1629,14 +1849,12 @@ async function scrapeAllLoop() {
   }
 }
 
-// Read the In-Play list tab. Returns { links, idx } where idx is the
-// candidate index that was read. Probes candidates in order until one
-// yields fullMarket links; the working one is then remembered.
-async function readListLinks() {
-  await ensureBrowser();
-  const tab = await ensureListPage();
-  const idx = activeListIndex >= 0 ? activeListIndex : listProbeIndex % INPLAY_URLS.length;
-  const target = INPLAY_URLS[idx];
+// Read one list page (In-Play or Upcoming). Returns { links, idx }
+// where idx is the candidate index that was read. Probes candidates in
+// order until one yields fullMarket links; the working one is then
+// remembered by the caller.
+async function readLinksPage(tab, urls, idx, label) {
+  const target = urls[idx];
   try {
     if (tab.url() !== target) {
       await tab.goto(target, { waitUntil: 'domcontentloaded', timeout: 60000 });
@@ -1644,7 +1862,7 @@ async function readListLinks() {
       await tab.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
     }
   } catch (err) {
-    throw new Error(`list page navigation failed (${target}): ${err.message}`);
+    throw new Error(`${label} page navigation failed (${target}): ${err.message}`);
   }
   // The SPA needs a moment to render the list after navigation.
   await new Promise((r) => setTimeout(r, 3000));
@@ -1652,9 +1870,151 @@ async function readListLinks() {
   return { links, idx };
 }
 
-// Discovery cycle: re-read the In-Play list, open tabs for newly live
-// matches, close tabs for matches that finished/disappeared. A FAILED
-// list read never closes anything — the tabs keep scraping.
+// Read the In-Play list tab. Probes candidates in order until one
+// yields fullMarket links; the working one is then remembered.
+async function readListLinks() {
+  await ensureBrowser();
+  const tab = await ensureListPage();
+  const idx = activeListIndex >= 0 ? activeListIndex : listProbeIndex % INPLAY_URLS.length;
+  return readLinksPage(tab, INPLAY_URLS, idx, 'In-Play list');
+}
+
+// Read the Upcoming list tab (v1.2.7). Same probing pattern as the
+// In-Play list; its links are how a pre-start match's URL is found.
+async function readUpcomingLinks() {
+  await ensureBrowser();
+  const tab = await ensureUpcomingPage();
+  const idx = activeUpcomingIndex >= 0 ? activeUpcomingIndex : upcomingProbeIndex % UPCOMING_URLS.length;
+  return readLinksPage(tab, UPCOMING_URLS, idx, 'Upcoming list');
+}
+
+// Backend fixtures (v1.2.7): GET /sports/events carries the Crex
+// fixtures with startTime/home/away — the pre-start window's clock.
+// A failed fetch reuses the last good list (start times barely
+// change); null when no fetch ever succeeded, in which case pre-start
+// is skipped and the scraper runs live-only.
+async function fetchBackendEvents() {
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const res = await fetch(`${BACKEND_URL}/sports/events`, { signal: ctrl.signal });
+    clearTimeout(timer);
+    if (!res.ok) throw new Error(`backend /sports/events ${res.status}`);
+    const events = await res.json();
+    if (!Array.isArray(events)) throw new Error('backend /sports/events did not return an array');
+    lastBackendEvents = events;
+    lastBackendEventsAt = new Date().toISOString();
+    lastBackendEventsError = null;
+    return events;
+  } catch (err) {
+    lastBackendEventsError = err.message;
+    console.warn('[scraper] backend events fetch failed — pre-start uses last known fixtures:', err.message);
+    return lastBackendEvents;
+  }
+}
+
+// Pre-start window logic (v1.2.7) — PURE functions, unit-tested in
+// test-v127.cjs, no browser needed.
+
+// Join key between a backend fixture and a reference-site link: both
+// sides reduce to slug(home)-vs-slug(away) from the team names.
+function buildStartTimeMap(backendEvents) {
+  const map = new Map();
+  for (const ev of backendEvents || []) {
+    if (!ev || typeof ev.home !== 'string' || typeof ev.away !== 'string') continue;
+    const startMs = new Date(ev.startTime).getTime();
+    if (Number.isNaN(startMs)) continue;
+    map.set(`${slugify(ev.home)}-vs-${slugify(ev.away)}`, startMs);
+  }
+  return map;
+}
+
+// Is this start time inside the pre-start window right now?
+// Eligible when the match starts within the next `windowMs`, OR started
+// within the last `graceMs` but is not on the In-Play list yet (list
+// lag / delayed start). A match that finished long ago is neither.
+// startMs accepts an epoch number, an ISO string, or a Date.
+function isPreStartEligible(startMs, nowMs, windowMs, graceMs) {
+  const start = typeof startMs === 'number' ? startMs : new Date(startMs).getTime();
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  if (Number.isNaN(start)) return false;
+  const w = windowMs === undefined ? PRE_START_WINDOW_MS : windowMs;
+  const g = graceMs === undefined ? PRE_START_GRACE_MS : graceMs;
+  return start - now <= w && now - start <= g;
+}
+
+// The discovery decision, pure: which eventIds should have a tab?
+//   liveLinks      — links from the In-Play list (running matches)
+//   upcomingLinks  — links from the Upcoming list, or null when that
+//                    read failed (unknown — keep prior pre-start tabs)
+//   backendEvents  — GET /sports/events array, or null (no pre-start)
+//   openEntries    — current tabs: { eventId, url, title, sport,
+//                    openReason, startMs }
+// Returns { wanted, toOpen, toClose, skippedNonCricket }.
+//   wanted             — Map eventId -> { url, title, sport, reason, startMs }
+//   toOpen             — wanted entries with no tab yet
+//   toClose            — open eventIds with no wanted entry
+//   skippedNonCricket  — list rows dropped by the cricket-only gate
+// A tab is wanted when its match is live, OR it is an upcoming cricket
+// match whose start time is inside the pre-start window, OR it is an
+// already-open tab whose stored start time is still eligible (covers a
+// failed upcoming read, a slow In-Play list, or a delayed start).
+// A match that is neither live nor starting within the window never
+// opens a tab, and a finished match's tab closes.
+function computeWantedTabs({ liveLinks, upcomingLinks, backendEvents, openEntries, nowMs }) {
+  const now = nowMs === undefined ? Date.now() : nowMs;
+  const startByKey = buildStartTimeMap(backendEvents);
+  const wanted = new Map();
+  let skippedNonCricket = 0;
+  const startMsFor = (title) => {
+    const teams = parseTitleTeams(title);
+    if (!teams) return undefined;
+    return startByKey.get(`${slugify(teams.home)}-vs-${slugify(teams.away)}`);
+  };
+  for (const l of liveLinks || []) {
+    if (!linkSportAllowed(l)) { skippedNonCricket += 1; continue; }
+    wanted.set(l.eventId, {
+      eventId: l.eventId, url: l.url, title: l.title, sport: l.sport, reason: 'live',
+      startMs: startMsFor(l.title) ?? null,
+    });
+  }
+  for (const l of upcomingLinks || []) {
+    if (wanted.has(l.eventId)) continue; // already live — live wins
+    if (!linkSportAllowed(l)) { skippedNonCricket += 1; continue; }
+    const startMs = startMsFor(l.title);
+    if (startMs === undefined) continue; // unknown start time — the In-Play list picks it up when it starts
+    if (isPreStartEligible(startMs, now)) {
+      wanted.set(l.eventId, {
+        eventId: l.eventId, url: l.url, title: l.title, sport: l.sport, reason: 'pre-start', startMs,
+      });
+    }
+  }
+  // Tabs already open stay open while their stored start time is still
+  // eligible — a failed upcoming read, a slow In-Play list, or a
+  // delayed start must not flap a tab that is about to go live.
+  for (const e of openEntries || []) {
+    if (wanted.has(e.eventId)) continue;
+    if (typeof e.startMs === 'number' && isPreStartEligible(e.startMs, now)) {
+      wanted.set(e.eventId, {
+        eventId: e.eventId, url: e.url, title: e.title, sport: e.sport,
+        reason: e.openReason === 'live' ? 'live' : 'pre-start', startMs: e.startMs,
+      });
+    }
+  }
+  const openIds = new Set((openEntries || []).map((e) => e.eventId));
+  const toOpen = [...wanted.values()].filter((w) => !openIds.has(w.eventId));
+  const toClose = [...openIds].filter((id) => !wanted.has(id));
+  return { wanted, toOpen, toClose, skippedNonCricket };
+}
+
+// Discovery cycle (v1.2.7): re-read the In-Play list AND the Upcoming
+// list, fetch backend fixtures, then open tabs for newly live matches
+// and for cricket matches starting within the pre-start window, and
+// close tabs for matches that finished or are no longer wanted. A
+// FAILED In-Play read never closes anything — the tabs keep scraping.
+// A failed Upcoming read never closes pre-start tabs either (their
+// stored start times are re-checked instead). Non-cricket rows never
+// open a tab (cricket-only rule, owner 1 Dec 06:26).
 async function discoverMatches() {
   let result;
   try {
@@ -1668,9 +2028,16 @@ async function discoverMatches() {
   lastDiscoveryAt = new Date().toISOString();
   lastDiscoveryError = null;
   listFailStreak = 0;
-  const { links, idx } = result;
+  const { links: liveLinks, idx } = result;
 
-  if (links.length === 0) {
+  if (activeListIndex < 0 && liveLinks.length > 0) {
+    activeListIndex = idx;
+    console.log(`[scraper] In-Play list found at ${INPLAY_URLS[idx]} (${liveLinks.length} matches)`);
+  }
+  // An empty In-Play read means either a quiet hour or a wrong list
+  // URL — same as before, mark the candidate suspect and try the next
+  // one next cycle. (Pre-start tabs can still open below.)
+  if (liveLinks.length === 0) {
     if (activeListIndex >= 0) {
       console.log('[scraper] In-Play list page returned no matches — re-probing candidates');
       listProbeIndex = activeListIndex + 1;
@@ -1678,49 +2045,78 @@ async function discoverMatches() {
     } else {
       listProbeIndex = idx + 1;
     }
+  }
+
+  // Upcoming list + backend fixtures (v1.2.7 pre-start window).
+  let upcomingLinks = null;
+  try {
+    const up = await readUpcomingLinks();
+    upcomingLinks = up.links;
+    if (activeUpcomingIndex < 0 && upcomingLinks.length > 0) {
+      activeUpcomingIndex = up.idx;
+      console.log(`[scraper] Upcoming list found at ${UPCOMING_URLS[up.idx]} (${upcomingLinks.length} matches)`);
+    }
+    lastUpcomingCount = upcomingLinks.length;
+    lastUpcomingError = null;
+  } catch (err) {
+    lastUpcomingError = err.message;
+    console.warn('[scraper] upcoming list read failed — pre-start keeps last known tabs:', err.message);
+  }
+  const backendEvents = await fetchBackendEvents();
+
+  const { wanted, toOpen, toClose, skippedNonCricket } = computeWantedTabs({
+    liveLinks,
+    upcomingLinks,
+    backendEvents,
+    openEntries: [...matchTabs.values()],
+    nowMs: Date.now(),
+  });
+
+  // Nothing live and nothing starting soon (e.g. end of the night):
+  // close finished match tabs after 3 empty cycles, but keep the seed
+  // match as the single-match fallback.
+  if (wanted.size === 0) {
     lastDiscoveredCount = 0;
     emptyListStreak += 1;
-    // Nothing live for a while (e.g. end of the night): close finished
-    // match tabs, but keep the seed match as the single-match fallback.
     if (emptyListStreak >= 3) {
       for (const [eventId, entry] of [...matchTabs.entries()]) {
-        if (!entry.isSeed) await closeMatchTab(eventId, 'no live matches on list');
+        if (!entry.isSeed) await closeMatchTab(eventId, 'no live or starting-soon matches');
       }
       emptyListStreak = 0;
     }
     return;
   }
   emptyListStreak = 0;
+  lastDiscoveredCount = liveLinks.length;
 
-  if (activeListIndex < 0) {
-    activeListIndex = idx;
-    console.log(`[scraper] In-Play list found at ${INPLAY_URLS[idx]} (${links.length} matches)`);
-  }
-  lastDiscoveredCount = links.length;
-
-  // Open tabs for newly live matches (batches of 3 so boot stays quick).
-  const fresh = links.filter((l) => !matchTabs.has(l.eventId));
-  for (let i = 0; i < fresh.length; i += 3) {
+  // Open tabs for newly live / starting-soon matches (batches of 3 so
+  // boot stays quick).
+  for (let i = 0; i < toOpen.length; i += 3) {
     await Promise.allSettled(
-      fresh.slice(i, i + 3).map((l) => openMatchTab(l.url, { title: l.title, sport: l.sport }))
+      toOpen.slice(i, i + 3).map((l) => openMatchTab(l.url, {
+        title: l.title, sport: l.sport, openReason: l.reason, startMs: l.startMs,
+      }))
     );
   }
-  // A match already open (e.g. the seed) can gain a sport when the list
-  // finally shows its section — 'other' only ever upgrades, never back.
-  for (const l of links) {
-    const ex = matchTabs.get(l.eventId);
-    if (ex && (!ex.sport || ex.sport === 'other') && l.sport && l.sport !== 'other') {
-      ex.sport = l.sport;
+  // A match already open can gain a sport when a list finally shows its
+  // section — 'other' only ever upgrades, never back. Its reason and
+  // start time refresh too (a pre-start tab becomes a live tab when the
+  // match appears on the In-Play list).
+  for (const w of wanted.values()) {
+    const ex = matchTabs.get(w.eventId);
+    if (!ex) continue;
+    if ((!ex.sport || ex.sport === 'other') && w.sport && w.sport !== 'other') {
+      ex.sport = w.sport;
     }
+    ex.openReason = w.reason;
+    if (typeof w.startMs === 'number') ex.startMs = w.startMs;
   }
-  // Close tabs for matches that finished / disappeared from the list.
-  const seen = new Set(links.map((l) => l.eventId));
-  for (const [eventId] of [...matchTabs.entries()]) {
-    if (!seen.has(eventId)) {
-      await closeMatchTab(eventId, 'no longer on In-Play list');
-    }
+  // Close tabs for matches that finished / are no longer wanted.
+  for (const eventId of toClose) {
+    await closeMatchTab(eventId, 'no longer live or starting soon');
   }
-  console.log(`[scraper] discovery: ${links.length} live on list, ${matchTabs.size} tabs open`);
+  const preStartCount = [...wanted.values()].filter((w) => w.reason === 'pre-start').length;
+  console.log(`[scraper] discovery: ${liveLinks.length} live on list, ${preStartCount} starting soon, ${matchTabs.size} tabs open${skippedNonCricket ? `, ${skippedNonCricket} non-cricket rows skipped` : ''}`);
 }
 
 // Periodic health check: browser + list tab still responsive? If not,
@@ -1757,6 +2153,7 @@ function snapshotJson(entry) {
     home: entry.lastGood.data.home,
     away: entry.lastGood.data.away,
     sport: entry.lastGood.data.sport || entry.sport || 'other',
+    openReason: entry.openReason || 'live', // v1.2.7: 'live' | 'pre-start' | 'seed'
     status: entry.status,
     stale: status !== 'live' || ageMs > SCRAPE_INTERVAL_MS * 3,
     ageMs,
@@ -1856,6 +2253,7 @@ app.get('/api/get-all-rates', (req, res) => {
       home: null,
       away: null,
       sport: e.sport || 'other',
+      openReason: e.openReason || 'live', // v1.2.7
       status: e.status,
       stale: true,
       ageMs: null,
@@ -1895,6 +2293,15 @@ app.get('/api/health', (req, res) => {
       lastDiscoveryAt,
       lastDiscoveredCount,
       lastDiscoveryError,
+      // v1.2.7 pre-start window + cricket-only gate
+      upcomingUrl: activeUpcomingIndex >= 0 ? UPCOMING_URLS[activeUpcomingIndex] : null,
+      lastUpcomingCount,
+      lastUpcomingError,
+      preStartWindowMs: PRE_START_WINDOW_MS,
+      preStartGraceMs: PRE_START_GRACE_MS,
+      preStartTabs: [...matchTabs.values()].filter((e) => e.openReason === 'pre-start').length,
+      backendEventsAt: lastBackendEventsAt,
+      backendEventsError: lastBackendEventsError,
     },
     lastSnapshotAt: primary && primary.lastGood ? primary.lastGood.at : null,
     consecutiveFailures,
@@ -1921,6 +2328,8 @@ app.post('/api/reload', (req, res) => {
 async function boot() {
   console.log('[scraper] starting — target:', TARGET_URL);
   console.log('[scraper] In-Play list candidates:', INPLAY_URLS.join(' | '));
+  console.log('[scraper] Upcoming list candidates:', UPCOMING_URLS.join(' | '));
+  console.log(`[scraper] pre-start window: ${PRE_START_WINDOW_MS / 60000} min before start, ${PRE_START_GRACE_MS / 60000} min grace (cricket only)`);
   console.log('[scraper] push backend:', BACKEND_URL);
   try {
     await ensureBrowser();
@@ -1977,6 +2386,9 @@ if (process.env.NODE_ENV === 'test') {
     extractFullMarket, extractMatchLinks, inferSportFromText,
     cleanTeamName, scrapeMatchPage, openMatchTab, TEAM_ALIASES,
     classifyFailPage, makeFailDiag, // v1.2.6 failure diagnostics
+    isPreStartEligible, buildStartTimeMap, computeWantedTabs, // v1.2.7 pre-start window
+    isNonCricketSport, linkSportAllowed, // v1.2.7 cricket-only gate
+    PRE_START_WINDOW_MS, PRE_START_GRACE_MS,
     _setBrowser: (b) => { browser = b; },
   };
 }
