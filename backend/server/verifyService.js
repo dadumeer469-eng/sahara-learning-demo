@@ -70,6 +70,33 @@ const normaliseTeamName = (name) => String(name || '')
 const slugTeam = (name) => normaliseTeamName(name).replace(/ /g, '-');
 const matchKeyFor = (home, away) => `${slugTeam(home)}-vs-${slugTeam(away)}`;
 
+// Team-name canonicalisation (1 Dec 2026 — F/B/P flag join + snapshot
+// lookup): the reference site and Crex spell the SAME team differently,
+// so exact normalised equality misses real matches and the flags never
+// land on the event:
+//   * a lone "w" is "women" ("Renegades W" = "Renegades Women",
+//     "U19-W" = "U19-Women"); "warriorz" is "warriors" (Crex spells
+//     Sharjah "Warriorz", the reference site "Warriors");
+//   * full-name aliases for teams whose names genuinely differ:
+//     "england lions" IS England A (reference "South Africa A v
+//     England Lions" = Crex "South Africa A v England A");
+//   * token order does not matter ("england w u19" = "england u19
+//     women") — comparison is on the sorted canonical token list.
+// "South Africa A" still differs from "South Africa" (the lone "a"
+// token is kept), so no false joins. Only team names go through this
+// — fancy row / market names keep exact normalised equality.
+const TEAM_TOKEN_ALIASES = { w: 'women', warriorz: 'warriors' };
+const TEAM_NAME_ALIASES = { 'england lions': 'england a' };
+function canonicalTeamTokens(name) {
+  const norm = normaliseTeamName(name);
+  const aliased = TEAM_NAME_ALIASES[norm] || norm;
+  return aliased.split(' ').filter(Boolean)
+    .map((t) => TEAM_TOKEN_ALIASES[t] || t)
+    .sort();
+}
+const canonicalTeamName = (name) => canonicalTeamTokens(name).join(' ');
+const teamsEqual = (a, b) => canonicalTeamName(a) === canonicalTeamName(b);
+
 // Scraped snapshots live ONLY in the in-memory live store
 // (server/liveStore.js) — NEVER in Turso (owner's rule, 1 Dec 2026:
 // live data goes straight to the site, a Turso round-trip is too
@@ -97,7 +124,7 @@ function scrapedMatchOddsPrice(liveStore, ev, selection, side) {
     ? snap.data.matchOdds.selections : null;
   if (!sels) return null;
   const sel = sels.find((s) => s && typeof s.team === 'string'
-    && normaliseTeamName(s.team) === normaliseTeamName(selection));
+    && teamsEqual(s.team, selection));
   if (!sel || sel.suspended || sel.ballRunning) return null;
   const ref = side === 'back' ? (sel.back && sel.back.price) : (sel.lay && sel.lay.price);
   if (typeof ref !== 'number' || !Number.isFinite(ref)) return null;
@@ -572,7 +599,7 @@ function verifyScraperFeed(liveStore) {
 module.exports = {
   HttpError,
   SCRAPED_FRESH_MAX_AGE_SEC, scrapedPriceTolerance,
-  normaliseTeamName, slugTeam, matchKeyFor,
+  normaliseTeamName, slugTeam, matchKeyFor, canonicalTeamName, teamsEqual,
   findScrapedRowForEvent, scrapedSnapshotForEvent, isFreshSnapshot,
   scrapedMatchOddsPrice, scrapedFancyRow, matchWinnerMarket,
   pricesEqual, rateUnavailable, rateMismatch, verificationPausedError,

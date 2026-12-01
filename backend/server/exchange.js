@@ -86,7 +86,7 @@ const nowIso = () => new Date().toISOString();
 const HttpError = verifyService.HttpError;
 const {
   SCRAPED_FRESH_MAX_AGE_SEC, scrapedPriceTolerance,
-  normaliseTeamName, matchKeyFor,
+  normaliseTeamName, matchKeyFor, teamsEqual,
   findScrapedRowForEvent, scrapedSnapshotForEvent, isFreshSnapshot,
   scrapedMatchOddsPrice, scrapedFancyRow, matchWinnerMarket,
   restingPriceIsFresh,
@@ -735,13 +735,12 @@ function settleFancyFromSnapshot(db, liveStore, changeBalance, snapshot) {
   if (!fancy.length) return { settled: 0, rows: 0 };
   const events = liveStore.allEvents()
     .filter((ev) => ev.id.startsWith('cbz-') && (ev.status === 'upcoming' || ev.status === 'live'));
-  const h = normaliseTeamName(snapshot.home);
-  const a = normaliseTeamName(snapshot.away);
-  const matched = events.filter((ev) => {
-    const eh = normaliseTeamName(ev.home);
-    const ea = normaliseTeamName(ev.away);
-    return (eh === h && ea === a) || (eh === a && ea === h);
-  });
+  // Canonical team comparison (1 Dec 2026): the reference site and
+  // Crex spell teams differently ("Renegades W" / "Renegades Women",
+  // "Warriors" / "Warriorz", "England Lions" / "England A").
+  const matched = events.filter((ev) =>
+    (teamsEqual(ev.home, snapshot.home) && teamsEqual(ev.away, snapshot.away))
+    || (teamsEqual(ev.home, snapshot.away) && teamsEqual(ev.away, snapshot.home)));
   if (!matched.length) return { settled: 0, rows: 0 };
   let settled = 0;
   let rows = 0;
@@ -953,14 +952,45 @@ function positionsForUser(db, userId, eventIdFilter, liveStore) {
 // can only ever fill against a scraped-validated price.
 const botStake = () => 200 + Math.floor(Math.random() * 1801); // 200..2000
 
-function refreshBotLiquidity(db, liveStore, changeBalance) {
+// Chunked bot refresh — SPEED FIX 2 (1 Dec 2026, owner: admin panel still
+// stuck on "loading").
+//
+// ROOT CAUSE (measured live 1 Dec 09:51-09:55 + proven by local repro):
+// one refreshBotLiquidity at MOVED prices does ~210 sequential Turso
+// round-trips (12 offers churned: 12 cancels + 11 creates, ~17 trips
+// each — cancelOffer/createOffer/changeBalance/audit/runMatching). At the
+// live per-trip cost that freezes the whole Node event loop for 8-22 s
+// (measured: /sports/events 7.9s, 13.1s, 22.3s, 11.7s, 16.2s in one
+// cluster; the admin login returned EMPTY once during a freeze). The
+// 03926c8 "keep at unchanged price" optimisation only helps when prices
+// DON'T move — during live play they move every poll, so it never helped.
+// The scraper push path is innocent (memory-only, verified).
+//
+// FIX: plan synchronously (cheap — a few SELECTs + in-memory price math)
+// and execute ONE offer per setImmediate tick, so the loop is never
+// blocked more than a single offer's queries at a time and HTTP/WS keep
+// flowing. End state is IDENTICAL to the old burst (same offers at the
+// same prices, same cancel/create code paths, same verification audit —
+// CBVS audit trail untouched). A poll that arrives while a refresh is
+// still running is skipped; the running one finishes the work.
+//
+// The synchronous refreshBotLiquidity keeps its exact old contract (plan
+// + execute immediately, return {refreshed, posted}) — the exchange tests
+// assert on it synchronously. Production (index.js onPoll) uses the
+// chunked variant.
+let botRefreshRunning = false;
+
+// Pure planning: which resting bot offers to cancel, which fresh offers
+// to post. Reads only (bots + resting offers) + in-memory price math —
+// no escrow moves, no writes. Same decisions as the old burst refresh.
+function planBotRefresh(db, liveStore) {
   const bots = db.prepare('SELECT * FROM users WHERE is_bot = 1 ORDER BY email').all();
-  if (bots.length < 2) return { refreshed: 0, posted: 0 };
+  if (bots.length < 2) return { cancels: [], creates: [] };
   const [layerBot, backerBot] = bots;
   // Fresh scraped price for one Match Winner selection/side, or null
   // when there is no fresh snapshot, no such selection, or the
   // selection is suspended / ball-running (no bot price then, ever).
-  // In-memory only — no DB call, so the refresh never pays a
+  // In-memory only — no DB call, so planning never pays a
   // Turso round-trip just to decide a price.
   const freshPriceFor = (ev, selectionName, side) => {
     const mw = matchWinnerMarket(ev);
@@ -977,14 +1007,6 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
     return (typeof price === 'number' && Number.isFinite(price)) ? price : null;
   };
   const pricesEqual = (a, b) => Math.abs(a - b) < 1e-9;
-  // SPEED FIX (1 Dec 2026): the old code cancelled EVERY resting bot
-  // offer and re-posted EVERYTHING every 30s — each cancel/create is
-  // ~10 sequential Turso round-trips, so a refresh with 9 events x 3
-  // selections x 2 bots blocked the whole event loop for many seconds,
-  // freezing /sports/events, WS broadcasts and the admin panel. Now an
-  // offer resting AT the current fresh price is left alone, and a
-  // selection that already has one is not re-posted. End state is
-  // identical (same offers at the same prices); only the churn is gone.
   // keptByKey: `${eventId}|${selection}|${side}` -> odds of a kept offer.
   const keptByKey = new Map();
   // 1) Cancel resting bot offers whose price no longer matches the
@@ -995,7 +1017,7 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
   // live in the DB, so the open/closed check reads the in-memory
   // mirror instead. An offer whose event has left the mirror is
   // cancelled too — the match is over or unlisted.)
-  let cancelled = 0;
+  const cancels = [];
   for (const bot of bots) {
     const resting = db.prepare(`
       SELECT * FROM exchange_offers
@@ -1012,7 +1034,7 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
           continue;
         }
       }
-      try { cancelOffer(db, changeBalance, freshUser(db, bot.id), o.id); cancelled += 1; } catch { /* already moved on */ }
+      cancels.push({ bot, offer: o });
     }
   }
   // 2) Re-post AT the fresh scraped prices on every open real match.
@@ -1020,7 +1042,7 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
   // no bot offers on that event/selection — never a model price.
   const events = liveStore.allEvents()
     .filter((ev) => ev.id.startsWith('cbz-') && (ev.status === 'upcoming' || ev.status === 'live'));
-  let posted = 0;
+  const creates = [];
   for (const ev of events) {
     const mw = matchWinnerMarket(ev);
     if (!mw) continue;
@@ -1047,23 +1069,84 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
         // (kept in step 1) — re-posting it would be pure churn.
         const kept = keptByKey.get(`${ev.id}|${sel.name}|${t.side}`);
         if (kept !== undefined && Math.abs(kept - t.odds) < 1e-9) continue;
-        try {
-          createOffer(db, liveStore, changeBalance, freshUser(db, t.bot.id), {
-            eventId: ev.id, selection: sel.name, side: t.side, odds: t.odds, stake: botStake(),
-          });
-          posted += 1;
-        } catch { /* insufficient float / market moved on — skip quietly */ }
+        creates.push({
+          bot: t.bot, event: ev, selection: sel.name,
+          side: t.side, odds: t.odds, stake: botStake(),
+        });
       }
     }
   }
+  return { cancels, creates };
+}
+
+// Execute ONE planned task (a cancel or a create). Errors are swallowed
+// per task, exactly as the old burst refresh did (already moved on /
+// insufficient float / market moved — skip quietly).
+function executeBotRefreshTask(db, liveStore, changeBalance, task) {
+  try {
+    if (task.kind === 'cancel') {
+      cancelOffer(db, changeBalance, freshUser(db, task.bot.id), task.offer.id);
+      return 'cancelled';
+    }
+    createOffer(db, liveStore, changeBalance, freshUser(db, task.bot.id), {
+      eventId: task.event.id, selection: task.selection, side: task.side,
+      odds: task.odds, stake: task.stake,
+    });
+    return 'posted';
+  } catch { return null; }
+}
+
+function refreshBotLiquidity(db, liveStore, changeBalance) {
+  const plan = planBotRefresh(db, liveStore);
+  let cancelled = 0;
+  let posted = 0;
+  for (const c of plan.cancels) {
+    if (executeBotRefreshTask(db, liveStore, changeBalance, { kind: 'cancel', ...c }) === 'cancelled') cancelled += 1;
+  }
+  for (const c of plan.creates) {
+    if (executeBotRefreshTask(db, liveStore, changeBalance, { kind: 'create', ...c }) === 'posted') posted += 1;
+  }
   return { refreshed: cancelled, posted };
+}
+
+// Chunked production variant: same plan, same tasks, but one task per
+// setImmediate tick, so HTTP/WS interleave and the event loop is never
+// frozen for more than a single offer's queries. Returns the PLANNED
+// counts immediately (the work finishes in the background); completion
+// is logged with its wall time for the Railway logs.
+function refreshBotLiquidityChunked(db, liveStore, changeBalance) {
+  if (botRefreshRunning) return { refreshed: 0, posted: 0, skipped: true };
+  const plan = planBotRefresh(db, liveStore);
+  if (!plan.cancels.length && !plan.creates.length) return { refreshed: 0, posted: 0 };
+  botRefreshRunning = true;
+  const started = Date.now();
+  const tasks = [
+    ...plan.cancels.map((c) => ({ kind: 'cancel', ...c })),
+    ...plan.creates.map((c) => ({ kind: 'create', ...c })),
+  ];
+  let cancelled = 0;
+  let posted = 0;
+  const step = () => {
+    const task = tasks.shift();
+    if (!task) {
+      botRefreshRunning = false;
+      console.log(`[exchange] bot refresh (chunked) done: ${cancelled} cancelled, ${posted} posted in ${Date.now() - started}ms`);
+      return;
+    }
+    const outcome = executeBotRefreshTask(db, liveStore, changeBalance, task);
+    if (outcome === 'cancelled') cancelled += 1;
+    else if (outcome === 'posted') posted += 1;
+    setImmediate(step);
+  };
+  setImmediate(step);
+  return { refreshed: plan.cancels.length, posted: plan.creates.length, chunked: true };
 }
 
 module.exports = {
   HttpError, liabilityFor, escrowFor, offerRow, matchWinnerMarket,
   validateOfferInput, createOffer, cancelOffer, listMyOffers, bookForEvent,
   runMatching, // exported for the CBVS TOCTOU tests (Slice 1)
-  settleExchange, settleExchangeVoid, refreshBotLiquidity,
+  settleExchange, settleExchangeVoid, refreshBotLiquidity, refreshBotLiquidityChunked,
   // Scraped-rate helpers (shared with the HTTP route layer) — owned by
   // server/verifyService.js (CBVS Slice 1), re-exported here so
   // existing callers keep working unchanged.

@@ -120,3 +120,67 @@ test('markFinished locks the event; clearSnapshots drops snapshots only, never e
   assert.equal(store.allEvents().length, 1);
   assert.equal(store.allEvents()[0].id, 'cbz-1');
 });
+
+// Canonical team join (1 Dec 2026 — F/B/P flag join): the reference
+// site and Crex spell the same team differently, so the flags for
+// Melbourne + Sharjah never landed on their Crex events.
+const { teamsEqual, canonicalTeamName } = require('../server/verifyService');
+const FB = { fancy: true, bookmaker: true, premium: false, observed: true };
+
+test('teamsEqual: W/Women, Warriorz/Warriors, Lions/A, U19-W/U19-Women, token order', () => {
+  assert.ok(teamsEqual('Melbourne Renegades W', 'Melbourne Renegades Women'));
+  assert.ok(teamsEqual('Brisbane Heat W', 'Brisbane Heat Women'));
+  assert.ok(teamsEqual('Sharjah Warriors', 'Sharjah Warriorz'));
+  assert.ok(teamsEqual('England Lions', 'England A'));
+  assert.ok(teamsEqual('India U19-W', 'India U19-Women'));
+  assert.ok(teamsEqual('England W U19', 'England U19-Women'));
+  assert.ok(teamsEqual('South Africa A', 'South Africa A'));
+  assert.equal(canonicalTeamName('Melbourne Renegades W'), canonicalTeamName('Melbourne Renegades Women'));
+  // Negatives: different teams must NEVER join.
+  assert.ok(!teamsEqual('South Africa', 'South Africa A'));
+  assert.ok(!teamsEqual('Alpha', 'Beta'));
+  assert.ok(!teamsEqual('Mumbai', 'Mumbai Indians'));
+  assert.ok(!teamsEqual('Delhi', 'Delhi Capitals'));
+  assert.ok(!teamsEqual('', 'Alpha'));
+});
+
+test('findRowForEvent: scraper spelling resolves to Crex-spelled query (either order)', () => {
+  const store = createLiveStore();
+  store.ingestSnapshot(snap('melbourne-renegades-w-vs-brisbane-heat-w', 'Melbourne Renegades W', 'Brisbane Heat W', { marketFlags: FB }));
+  store.ingestSnapshot(snap('sharjah-warriors-vs-gulf-giants', 'Sharjah Warriors', 'Gulf Giants', { marketFlags: FB }));
+  store.ingestSnapshot(snap('south-africa-a-vs-england-lions', 'South Africa A', 'England Lions', { marketFlags: FB }));
+  store.ingestSnapshot(snap('india-u19-w-vs-england-w-u19', 'India U19-W', 'England W U19', { marketFlags: FB }));
+  assert.ok(store.findRowForEvent('Melbourne Renegades Women', 'Brisbane Heat Women'));
+  assert.ok(store.findRowForEvent('Brisbane Heat Women', 'Melbourne Renegades Women'));
+  assert.ok(store.findRowForEvent('Sharjah Warriorz', 'Gulf Giants'));
+  assert.ok(store.findRowForEvent('South Africa A', 'England A'));
+  assert.ok(store.findRowForEvent('India U19-Women', 'England U19-Women'));
+  assert.equal(store.findRowForEvent('South Africa', 'Bangladesh'), null);
+  assert.equal(store.findRowForEvent('South Africa', 'England A'), null);
+});
+
+test('flagsForEvent: snapshot flags land on the Crex event (live bug 1 Dec)', () => {
+  const store = createLiveStore();
+  store.ingestSnapshot(snap('melbourne-renegades-w-vs-brisbane-heat-w', 'Melbourne Renegades W', 'Brisbane Heat W', { marketFlags: FB }));
+  store.ingestSnapshot(snap('sharjah-warriors-vs-gulf-giants', 'Sharjah Warriors', 'Gulf Giants', { marketFlags: FB }));
+  assert.deepEqual(store.flagsForEvent('Melbourne Renegades Women', 'Brisbane Heat Women'), FB);
+  assert.deepEqual(store.flagsForEvent('Sharjah Warriorz', 'Gulf Giants'), FB);
+  assert.equal(store.flagsForEvent('South Africa', 'Bangladesh'), null);
+});
+
+test('flagsForEvent: heartbeat-only flags resolve via stored teams (rule 3)', () => {
+  const store = createLiveStore();
+  store.ingestFlags({ matchKey: 'melbourne-renegades-w-vs-brisbane-heat-w', home: 'Melbourne Renegades W', away: 'Brisbane Heat W', marketFlags: FB });
+  assert.deepEqual(store.flagsForEvent('Melbourne Renegades Women', 'Brisbane Heat Women'), FB);
+  assert.equal(store.flagsForEvent('South Africa', 'Bangladesh'), null);
+});
+
+test('eventForScrapedRow: scraper row finds the Crex live event across spellings', () => {
+  const store = createLiveStore();
+  store.upsertEvent(realEvent('cbz-1', 'Melbourne Renegades Women', 'Brisbane Heat Women', 'live'), null);
+  store.upsertEvent(realEvent('cbz-2', 'Sharjah Warriorz', 'Gulf Giants', 'live'), null);
+  assert.ok(store.eventForScrapedRow({ home: 'Melbourne Renegades W', away: 'Brisbane Heat W' }));
+  assert.equal(store.eventForScrapedRow({ home: 'Melbourne Renegades W', away: 'Brisbane Heat W' }).id, 'cbz-1');
+  assert.ok(store.eventForScrapedRow({ home: 'Sharjah Warriors', away: 'Gulf Giants' }));
+  assert.equal(store.eventForScrapedRow({ home: 'Delhi', away: 'Mumbai' }), null);
+});

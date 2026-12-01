@@ -33,7 +33,7 @@
 // never silently overwritten by the next poll (the old DB code had
 // exactly that bug — marketsForReal() rebuilds every market 'open').
 // ===========================================================================
-const { normaliseTeamName, matchKeyFor, normaliseMarketFlags } = require('./verifyService');
+const { normaliseTeamName, matchKeyFor, teamsEqual, normaliseMarketFlags } = require('./verifyService');
 
 const SNAPSHOT_PRUNE_MS = 2 * 3600 * 1000; // same 2h window as the old lazy DB prune
 const EVENT_PRUNE_MS = 24 * 3600 * 1000; // live/upcoming not refreshed for a day
@@ -254,6 +254,13 @@ function createLiveStore() {
     // row's matchKey (same two rules as findRowForEvent), then a
     // snapshot-carried flags object as a last resort. A heartbeat-only
     // match (no snapshot yet) still resolves via its matchKey.
+    // 1 Dec 2026 — third rule: scan the flags entries themselves and
+    // compare team names canonically (teamsEqual). The reference site
+    // and Crex spell teams differently ("Renegades W" vs "Renegades
+    // Women", "Warriors" vs "Warriorz", "England Lions" vs "England
+    // A"), so the slug rule misses real matches and their flags never
+    // land on the event. Never invents flags: an entry only matches
+    // when its stored teams canonically equal the event's teams.
     flagsForEvent(home, away) {
       pruneSnapshots();
       const key = matchKeyFor(home, away);
@@ -265,7 +272,15 @@ function createLiveStore() {
       }
       if (entry) return entry.marketFlags;
       if (!row) row = this.findRowForEvent(home, away);
-      return row ? (row.marketFlags || null) : null;
+      if (row) return row.marketFlags || null;
+      for (const cand of flags.values()) {
+        if (!cand || !cand.home || !cand.away) continue;
+        if ((teamsEqual(cand.home, home) && teamsEqual(cand.away, away))
+          || (teamsEqual(cand.home, away) && teamsEqual(cand.away, home))) {
+          return cand.marketFlags;
+        }
+      }
+      return null;
     },
 
     // Latest snapshot per match, newest first (GET /api/scraped-rates
@@ -293,17 +308,16 @@ function createLiveStore() {
           const byReceived = new Date(b.received_at) - new Date(a.received_at);
           return byReceived !== 0 ? byReceived : 0;
         });
-      const h = normaliseTeamName(home);
-      const a = normaliseTeamName(away);
       const key = matchKeyFor(home, away);
       for (const row of rows) {
         if (row.match_key === key) return row;
       }
       for (const row of rows) {
-        const sh = normaliseTeamName(row.home);
-        const sa = normaliseTeamName(row.away);
-        if (!sh || !sa) continue;
-        if ((sh === h && sa === a) || (sh === a && sa === h)) return row;
+        // Canonical team comparison (1 Dec 2026): "Renegades W" =
+        // "Renegades Women", "Warriors" = "Warriorz", "England Lions"
+        // = "England A" — exact normalised equality misses these.
+        if (teamsEqual(row.home, home) && teamsEqual(row.away, away)) return row;
+        if (teamsEqual(row.home, away) && teamsEqual(row.away, home)) return row;
       }
       return null;
     },
@@ -390,15 +404,16 @@ function createLiveStore() {
     },
 
     // The live Crex match for a scraped snapshot row (by team names,
-    // either order). Scraped-only rows get no live match.
+    // either order). Scraped-only rows get no live match. Canonical
+    // team comparison (1 Dec 2026): "Renegades W" = "Renegades Women",
+    // "Warriors" = "Warriorz", "England Lions" = "England A".
     eventForScrapedRow(row) {
       const h = normaliseTeamName(row.home);
       const a = normaliseTeamName(row.away);
       if (!h || !a) return null;
       for (const ev of this.liveEvents()) {
-        const eh = normaliseTeamName(ev.home);
-        const ea = normaliseTeamName(ev.away);
-        if ((eh === h && ea === a) || (eh === a && ea === h)) return ev;
+        if ((teamsEqual(ev.home, row.home) && teamsEqual(ev.away, row.away))
+          || (teamsEqual(ev.home, row.away) && teamsEqual(ev.away, row.home))) return ev;
       }
       return null;
     },
