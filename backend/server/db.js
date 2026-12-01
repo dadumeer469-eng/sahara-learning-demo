@@ -152,6 +152,36 @@ CREATE TABLE IF NOT EXISTS exchange_pairs (
   created_at TEXT NOT NULL,
   settled_at TEXT
 );
+-- ------------------------------------------------------------ CBVS audit
+-- Central Bet Verification Service (Slice 1, 1 Dec 2026): one durable
+-- audit row per verification attempt. PENDING = idempotency claim
+-- (updated to the final result); VERIFIED = the bet was authorised;
+-- REJECTED = refused with a reason_code (never a success). The
+-- response is stored so an idempotent retry replays the original
+-- answer instead of placing the bet twice. Live snapshots are NEVER
+-- persisted — only the snapshot identity (match key + received_at)
+-- that authorised the bet. UNIQUE(user_id, idempotency_key): SQLite
+-- treats NULL keys as distinct, so key-less attempts never collide.
+CREATE TABLE IF NOT EXISTS verification_log (
+  id TEXT PRIMARY KEY,
+  idempotency_key TEXT,
+  user_id TEXT NOT NULL,
+  event_id TEXT NOT NULL,
+  market TEXT NOT NULL,
+  selection TEXT NOT NULL,
+  side TEXT NOT NULL,
+  odds REAL NOT NULL,
+  snapshot_match_key TEXT,
+  snapshot_received_at TEXT,
+  result TEXT NOT NULL,                      -- PENDING | VERIFIED | REJECTED
+  reason_code TEXT,                          -- RATE_UNAVAILABLE | RATE_MISMATCH | FANCY_SETTLED | VERIFICATION_PAUSED | IDEMPOTENCY_CONFLICT
+  latency_ms REAL,
+  request_fingerprint TEXT,
+  response_status INTEGER,
+  response_json TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (user_id, idempotency_key)
+);
 -- ------------------------------------------------------------ admin panel
 -- Admin settings (key/value), audit log, demo top-up requests and
 -- promotions. All virtual play credits only — no real money anywhere.
@@ -254,6 +284,11 @@ const MIGRATIONS = [
   { id: 'users.max_stake', sql: 'ALTER TABLE users ADD COLUMN max_stake INTEGER' },
   { id: 'users.vip', sql: 'ALTER TABLE users ADD COLUMN vip INTEGER NOT NULL DEFAULT 0' },
   { id: 'users.tag', sql: 'ALTER TABLE users ADD COLUMN tag TEXT' },
+  // CBVS Slice 1 (1 Dec 2026): verification receipt on offer/pair rows.
+  { id: 'exchange_offers.verified_snapshot_at', sql: 'ALTER TABLE exchange_offers ADD COLUMN verified_snapshot_at TEXT' },
+  { id: 'exchange_offers.verified_at', sql: 'ALTER TABLE exchange_offers ADD COLUMN verified_at TEXT' },
+  { id: 'exchange_pairs.verified_snapshot_at', sql: 'ALTER TABLE exchange_pairs ADD COLUMN verified_snapshot_at TEXT' },
+  { id: 'exchange_pairs.verified_at', sql: 'ALTER TABLE exchange_pairs ADD COLUMN verified_at TEXT' },
 ];
 for (const m of MIGRATIONS) {
   if (db.prepare('SELECT id FROM _migrations WHERE id = ?').get(m.id)) continue;
@@ -274,6 +309,8 @@ for (const [k, v] of [
   ['commission_pct', '0'], ['min_stake', '10'], ['max_stake', '100000'],
   ['site_max_stake', '100000'], ['maintenance_mode', '0'], ['announcement', ''],
   ['commission_ceiling', '50'], ['liability_ceiling', '500000'], ['site_max_win', '500000'],
+  // CBVS Slice 1: 1 = verification paused (all offers 409 VERIFICATION_PAUSED).
+  ['verify_paused', '0'],
 ]) {
   db.prepare('INSERT OR IGNORE INTO admin_settings (key, value) VALUES (?, ?)').run(k, v);
 }

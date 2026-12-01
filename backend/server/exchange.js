@@ -59,39 +59,48 @@
 //
 // Fail-closed scraped-rate rule (owner, 2026-11-30; B-3): no bet may
 // execute at a price that does not match the fresh live scraped rate.
-// The HTTP route validates the TAKER's price at placement; runMatching
-// re-validates the RESTING offer's price against the fresh scraped
-// snapshot at match time and skips any resting offer whose price is
-// stale, suspended, ball-running or out of tolerance — a resting offer
-// priced before the market moved can never fill at the old price.
+// The rule lives in server/verifyService.js (CBVS Slice 1) and is
+// enforced THREE times: the HTTP route validates the TAKER's price at
+// placement; createOffer re-verifies immediately before the escrow
+// debit (covers the liquidity bots, which bypass the route); and
+// runMatching re-validates BOTH the taker and each resting offer
+// against the fresh scraped snapshot at match time — a resting offer
+// whose price is stale, suspended, ball-running or out of tolerance
+// is skipped, never filled at the old price.
 //
 // Rounding: stakes and escrow are integer credits. Liabilities and pots
 // use Math.round() at the moment they are computed; the small rounding
 // residue stays inside the pot (winner takes the rounded pot).
 // ===========================================================================
 const crypto = require('node:crypto');
+// CBVS (Slice 1): the Central Bet Verification Service owns HttpError
+// and every scraped-rate read helper — this module re-exports them
+// below so existing callers (index.js, liveStore.js, tests) keep
+// working unchanged. verifyService has no local requires, so there is
+// no import cycle.
+const verifyService = require('./verifyService');
 
 const id = (p) => `${p}-${crypto.randomUUID().slice(0, 8)}`;
 const nowIso = () => new Date().toISOString();
 
-class HttpError extends Error {
-  // `code` is an optional machine-readable error code (e.g. the
-  // fail-closed scraped-rate codes RATE_MISMATCH / RATE_UNAVAILABLE);
-  // the HTTP layer includes it in the JSON response when present.
-  constructor(status, message, code) { super(message); this.status = status; if (code) this.code = code; }
-}
+const HttpError = verifyService.HttpError;
+const {
+  SCRAPED_FRESH_MAX_AGE_SEC, scrapedPriceTolerance,
+  normaliseTeamName, matchKeyFor,
+  findScrapedRowForEvent, scrapedSnapshotForEvent, isFreshSnapshot,
+  scrapedMatchOddsPrice, scrapedFancyRow, matchWinnerMarket,
+  restingPriceIsFresh,
+} = verifyService;
 
 // ------------------------------------------------------- scraped-rate reads
-// The fail-closed scraped-rate rule lives here (shared by the HTTP route
-// layer in server/index.js and by runMatching below) so both layers
-// apply exactly the same freshness / tolerance / suspension rules to
-// the same snapshot rows.
-//
-// Freshness: ageSec <= 60 (seconds since received_at) — the same value
-// as the frontend display rule SCRAPED_FRESH_MAX_AGE_SEC in
-// src/scraped.ts. The scraper pushes on change (<= every 2s), so a
-// healthy snapshot is a few seconds old; anything older means the feed
-// is dead and betting on that match must pause.
+// MOVED to server/verifyService.js (CBVS Slice 1): HttpError, the
+// scraped-rate read helpers (normaliseTeamName, matchKeyFor,
+// scrapedSnapshotForEvent, scrapedMatchOddsPrice, scrapedFancyRow,
+// matchWinnerMarket, restingPriceIsFresh) and the fail-closed rule
+// itself live there now, so the route layer, the matching layer and
+// the live store all read snapshots through exactly one
+// implementation. This module destructures them from verifyService at
+// the top and re-exports them below for existing callers.
 //
 // RETIRED ACCEPTANCE RULE (owner 1 Dec 2026, 05:45 — loss protection):
 // bet acceptance used to tolerate one odds tick
@@ -99,85 +108,11 @@ class HttpError extends Error {
 // scraper refreshes every ~1s and a tick could move between the user
 // tapping a price and the POST landing. That tolerance is GONE: a taker
 // offering one tick better than the live rate extracts that tick from
-// the counterparty. Acceptance is now EXACT (see validateOfferAgainst-
-// Scraped / validateFancyOfferAgainstScraped in server/index.js and
-// restingPriceIsFresh below) — a moved price is refused (409) and the
-// user re-taps the new price. scrapedPriceTolerance is kept exported
-// for the unit tests that pin its arithmetic; nothing in the bet path
-// uses it any more.
-const SCRAPED_FRESH_MAX_AGE_SEC = 60;
-const scrapedPriceTolerance = (scraped) => Math.max(0.02, 0.01 * scraped);
-
-// Port of the frontend's matching logic (src/scraped.ts:
-// normaliseTeamName / matchKeyFor / findSnapshotForEvent) — same
-// normalisation, same two match rules (matchKey slug, or team names in
-// either order), so backend and frontend agree on which snapshot
-// belongs to an event.
-const normaliseTeamName = (name) => String(name || '')
-  .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
-const slugTeam = (name) => normaliseTeamName(name).replace(/ /g, '-');
-const matchKeyFor = (home, away) => `${slugTeam(home)}-vs-${slugTeam(away)}`;
-
-// Scraped snapshots live ONLY in the in-memory live store
-// (server/liveStore.js) — NEVER in Turso (owner's rule, 1 Dec 2026:
-// live data goes straight to the site, a Turso round-trip is too
-// slow, and a slow remote DB used to freeze every live endpoint for
-// ~30s). Every helper below takes the live store, not `db`.
-// `db` is still the durable store for bets/offers/pairs/users.
-function findScrapedRowForEvent(liveStore, home, away) {
-  // Same two match rules as before (matchKey slug, then team names in
-  // either order), freshest first — now over the memory store.
-  return liveStore.findRowForEvent(home, away);
-}
-
-// The parsed snapshot for an event, or null when there is no row or the
-// stored JSON is unparseable. `ageSec` is measured from received_at.
-function scrapedSnapshotForEvent(liveStore, home, away) {
-  return liveStore.snapshotForEvent(home, away);
-}
-const isFreshSnapshot = (snap) => !!snap
-  && Number.isFinite(snap.ageSec) && snap.ageSec >= 0
-  && snap.ageSec <= SCRAPED_FRESH_MAX_AGE_SEC;
-
-// Match Odds price for one selection from a FRESH snapshot: null when
-// there is no fresh snapshot, the selection is missing, suspended or
-// ball-running, or the side's price is null. `side` is 'back' | 'lay'.
-function scrapedMatchOddsPrice(liveStore, ev, selection, side) {
-  const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
-  if (!isFreshSnapshot(snap)) return null;
-  const sels = snap.data && snap.data.matchOdds && Array.isArray(snap.data.matchOdds.selections)
-    ? snap.data.matchOdds.selections : null;
-  if (!sels) return null;
-  const sel = sels.find((s) => s && typeof s.team === 'string'
-    && normaliseTeamName(s.team) === normaliseTeamName(selection));
-  if (!sel || sel.suspended || sel.ballRunning) return null;
-  const ref = side === 'back' ? (sel.back && sel.back.price) : (sel.lay && sel.lay.price);
-  if (typeof ref !== 'number' || !Number.isFinite(ref)) return null;
-  return ref;
-}
-
-// One fancy row from a FRESH snapshot, or null when there is no fresh
-// snapshot / no fancy array / no such row. The caller checks `settled`
-// (result !== null) and `ballRunning` itself so it can report the right
-// reason. `side` is 'no' | 'yes'; `price` is that side's scraped price
-// (null when the row shows "—" for that side).
-function scrapedFancyRow(liveStore, ev, rowName, side) {
-  const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
-  if (!isFreshSnapshot(snap)) return null;
-  const rows = snap.data && Array.isArray(snap.data.fancy) ? snap.data.fancy : null;
-  if (!rows) return null;
-  const row = rows.find((r) => r && typeof r.name === 'string'
-    && normaliseTeamName(r.name) === normaliseTeamName(rowName));
-  if (!row) return null;
-  const price = side === 'no'
-    ? (row.no && row.no.price) : (row.yes && row.yes.price);
-  return {
-    row,
-    price: (typeof price === 'number' && Number.isFinite(price)) ? price : null,
-    settled: row.result !== null && row.result !== undefined,
-    ballRunning: !!row.ballRunning,
-  };
-}
+// the counterparty. Acceptance is now EXACT (see verifyService.
+// verifyOffer and restingPriceIsFresh) — a moved price is refused
+// (409) and the user re-taps the new price. scrapedPriceTolerance is
+// kept exported for the unit tests that pin its arithmetic; nothing in
+// the bet path uses it any more.
 
 const liabilityFor = (stake, odds) => Math.round(stake * (odds - 1));
 const escrowFor = (side, stake, odds) => (side === 'back' ? stake : liabilityFor(stake, odds));
@@ -196,23 +131,19 @@ const offerRow = (r) => ({
   sizeMatched: r.matched_stake, sizeRemaining: r.stake - r.matched_stake,
   escrowLocked: r.escrow_locked, escrowHeld: r.escrow_held,
   status: r.status, createdAt: r.created_at,
+  // CBVS verification receipt (Slice 1): the snapshot that authorised
+  // this offer, so any bet traces to the live rate it was verified
+  // against. Null for offers placed before CBVS.
+  verifiedSnapshotAt: r.verified_snapshot_at || null,
+  verifiedAt: r.verified_at || null,
   ...(r.home !== undefined ? { eventHome: r.home, eventAway: r.away, eventStatus: r.event_status } : {}),
   currency: 'DEMO', virtual: true,
 });
 
 const freshUser = (db, userId) => db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
 
-function matchWinnerMarket(ev) {
-  // Markets arrive as an array from the in-memory live store, or as a
-  // JSON string from a legacy DB row — both shapes are accepted.
-  let markets;
-  if (Array.isArray(ev.markets)) markets = ev.markets;
-  else { try { markets = JSON.parse(ev.markets); } catch { return null; } }
-  if (!Array.isArray(markets)) return null;
-  // Only an exactly-'open' market takes new offers: a 'suspended' (or
-  // 'settled') Match Winner blocks offers and bot liquidity.
-  return markets.find((m) => m.name === 'Match Winner' && m.status === 'open') || null;
-}
+// (matchWinnerMarket moved to server/verifyService.js — imported at
+// the top; see the scraped-rate reads note above.)
 
 // Admin settings read straight from the admin_settings table (same
 // defaults as server/db.js seeds). The exchange module has no access to
@@ -252,23 +183,10 @@ function enforceStakeLimits(db, user, stake) {
 // their side, fancy resting offers against the scraped No/Yes price.
 // A resting offer whose price no longer matches EXACTLY (market moved,
 // selection suspended/ball-running, row settled, snapshot stale or
-// gone) is SKIPPED, never filled at the old price. The taker's own
-// price was already validated at placement by the HTTP route layer.
-// EXACT match (owner 1 Dec 2026, 05:45 — loss protection): the old
-// one-tick tolerance is gone — a fill one tick off the live rate is a
-// loss to the counterparty. Float noise only (1e-9), never a tick.
-function restingPriceIsFresh(liveStore, ev, offer) {
-  if (!ev) return false;
-  if ((offer.market || 'Match Winner') === 'Fancy') {
-    const found = scrapedFancyRow(liveStore, ev, offer.selection, offer.side);
-    if (!found || found.settled || found.ballRunning) return false;
-    if (found.price === null) return false;
-    return Math.abs(offer.odds - found.price) < 1e-9;
-  }
-  const ref = scrapedMatchOddsPrice(liveStore, ev, offer.selection, offer.side);
-  if (ref === null) return false;
-  return Math.abs(offer.odds - ref) < 1e-9;
-}
+// gone) is SKIPPED, never filled at the old price. The implementation
+// lives in server/verifyService.js as restingPriceIsFresh (imported at
+// the top); the taker's own price is re-validated at the top of
+// runMatching below (CBVS Slice 1 — TOCTOU close).
 
 function runMatching(db, liveStore, changeBalance, taker) {
   const pairs = [];
@@ -278,6 +196,15 @@ function runMatching(db, liveStore, changeBalance, taker) {
   // The event comes from the in-memory live store (live data never
   // waits on Turso); a missing event means the match is not listed.
   const ev = liveStore.getEvent(taker.event_id);
+  // CBVS (Slice 1) — TOCTOU close: the taker was verified at placement,
+  // but the snapshot can move between that check and this match. The
+  // taker is re-verified HERE, immediately before any pair is created,
+  // against the CURRENT snapshot. A moved/stale/suspended price throws
+  // the same 409 the route would have returned; createOffer catches it,
+  // refunds the escrow and cancels the offer (no pairs exist yet at
+  // this point, so the refund is exact). The resting side is still
+  // re-validated per candidate below (restingPriceIsFresh).
+  verifyService.verifyOffer(db, liveStore, ev, takerMarket, taker.selection, taker.side, taker.odds);
   // Fancy matching is price-level matching (see header): opposite side
   // within one tick, oldest first. Match Winner keeps the directional
   // price clauses (back wants the highest lay, lay the lowest back).
@@ -383,8 +310,8 @@ function runMatching(db, liveStore, changeBalance, taker) {
 //     standard back-stake / lay-liability.
 //   * Fancy: side 'no' | 'yes', `odds` is the scraped No/Yes RUNS price
 //     (1..1000 — fancy lines like 1 exist), the row itself is checked
-//     against the fresh scraped snapshot by the ROUTE layer
-//     (validateFancyOfferAgainstScraped in server/index.js), escrow is
+//     against the fresh scraped snapshot by the CBVS (verifyOffer in
+//     server/verifyService.js — route layer + createOffer), escrow is
 //     exactly the stake on both sides (1:1 — the price is a line, not
 //     an odd). The per-account max_win applies to both markets.
 function validateOfferInput(db, liveStore, user, input) {
@@ -450,24 +377,97 @@ function validateOfferInput(db, liveStore, user, input) {
   return { eventId, selection, side, odds, stake, ev, escrow, market };
 }
 
-function createOffer(db, liveStore, changeBalance, user, input) {
+// CBVS (Slice 1): every offer is verified by the Central Bet
+// Verification Service immediately before escrow moves — this covers
+// the route callers AND the direct callers (liquidity bots via
+// refreshBotLiquidity, which never pass through the HTTP route).
+// `opts`:
+//   - skipAudit: the HTTP route already logs this attempt once (it
+//     owns the audit row + the idempotency claim); direct callers
+//     leave it false so createOffer logs the attempt itself.
+//   - idempotencyKey / requestFingerprint: carried onto the audit row.
+// Returns { offer, pairs, verification } where `verification` is the
+// CBVS receipt (verifiedAt + snapshot identity) stamped on the offer.
+function createOffer(db, liveStore, changeBalance, user, input, opts = {}) {
+  const started = process.hrtime.bigint();
+  const latencyMs = () => Number(process.hrtime.bigint() - started) / 1e6;
   const { eventId, selection, side, odds, stake, ev, escrow, market } = validateOfferInput(db, liveStore, user, input);
+  const auditBase = {
+    idempotencyKey: opts.idempotencyKey || null,
+    userId: user.id, eventId: ev.id, market, selection, side, odds,
+    requestFingerprint: opts.requestFingerprint || null,
+  };
+  const audit = (result, reasonCode, receipt, responseStatus, responseJson) => {
+    if (opts.skipAudit) return;
+    verifyService.recordVerification(db, {
+      ...auditBase,
+      snapshotMatchKey: receipt ? receipt.snapshotMatchKey : null,
+      snapshotReceivedAt: receipt ? receipt.snapshotReceivedAt : null,
+      result, reasonCode, latencyMs: latencyMs(), responseStatus, responseJson,
+    });
+    verifyService.noteOutcome(result, latencyMs(), result === 'VERIFIED'
+      ? { eventId: ev.id, market, selection, side, odds }
+      : { reasonCode, eventId: ev.id, market, selection });
+  };
+  // Authoritative verification, immediately before the escrow debit.
+  // The route already ran the same check (user-facing 409); this is
+  // the TOCTOU guard + the bot path — a snapshot that moved between
+  // the route check and here is still refused, with no escrow taken.
+  let receipt;
+  try {
+    receipt = verifyService.verifyOffer(db, liveStore, ev, market, selection, side, odds);
+  } catch (err) {
+    if (err instanceof HttpError && verifyService.isVerificationCode(err.code)) {
+      audit('REJECTED', err.code, null);
+    }
+    throw err;
+  }
   changeBalance(user, -escrow, 'exchange_lock',
     `Exchange ${side} offer locked: ${selection} @ ${odds} on ${ev.home} vs ${ev.away} (stake ${stake})`);
   const offer = {
     id: id('offer'), user_id: user.id, event_id: ev.id, market, selection, side,
     odds, stake, escrow_locked: escrow, escrow_held: escrow, matched_stake: 0,
     status: 'open', created_at: nowIso(), updated_at: nowIso(),
+    verified_snapshot_at: receipt.snapshotReceivedAt,
+    verified_at: receipt.verifiedAt,
   };
   db.prepare(`INSERT INTO exchange_offers
-      (id, user_id, event_id, market, selection, side, odds, stake, escrow_locked, escrow_held, matched_stake, status, created_at, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      (id, user_id, event_id, market, selection, side, odds, stake, escrow_locked, escrow_held, matched_stake, status, created_at, updated_at, verified_snapshot_at, verified_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(offer.id, offer.user_id, offer.event_id, offer.market, offer.selection, offer.side, offer.odds,
       offer.stake, offer.escrow_locked, offer.escrow_held, offer.matched_stake,
-      offer.status, offer.created_at, offer.updated_at);
-  const pairs = runMatching(db, liveStore, changeBalance, offer);
+      offer.status, offer.created_at, offer.updated_at,
+      offer.verified_snapshot_at, offer.verified_at);
+  let pairs;
+  try {
+    pairs = runMatching(db, liveStore, changeBalance, offer);
+  } catch (err) {
+    // Taker re-validation failed inside runMatching (snapshot moved
+    // after the escrow debit). No pairs exist yet — the check is the
+    // first thing runMatching does — so refund the full escrow and
+    // cancel the offer, then surface the same 409. The money is never
+    // stranded and the failed attempt is audit-logged as REJECTED.
+    if (err instanceof HttpError && verifyService.isVerificationCode(err.code)) {
+      const created = db.prepare(
+        'SELECT COUNT(*) c FROM exchange_pairs WHERE backer_offer_id = ? OR layer_offer_id = ?'
+      ).get(offer.id, offer.id).c;
+      if (created === 0) {
+        const held = db.prepare('SELECT escrow_held FROM exchange_offers WHERE id = ?').get(offer.id);
+        if (held && held.escrow_held > 0) {
+          changeBalance(freshUser(db, user.id), held.escrow_held, 'exchange_refund',
+            `Exchange offer ${offer.id} refused after escrow lock (${err.code}) — unmatched escrow refunded`);
+        }
+        db.prepare("UPDATE exchange_offers SET escrow_held = 0, status = 'cancelled', updated_at = ? WHERE id = ?")
+          .run(nowIso(), offer.id);
+        audit('REJECTED', err.code, receipt);
+        throw err;
+      }
+    }
+    throw err;
+  }
   const fresh = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(offer.id);
-  return { offer: offerRow(fresh), pairs };
+  audit('VERIFIED', null, receipt);
+  return { offer: offerRow(fresh), pairs, verification: receipt };
 }
 
 function cancelOffer(db, changeBalance, user, offerId) {
@@ -1018,12 +1018,15 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
 module.exports = {
   HttpError, liabilityFor, escrowFor, offerRow, matchWinnerMarket,
   validateOfferInput, createOffer, cancelOffer, listMyOffers, bookForEvent,
+  runMatching, // exported for the CBVS TOCTOU tests (Slice 1)
   settleExchange, settleExchangeVoid, refreshBotLiquidity,
-  // Scraped-rate helpers (shared with the HTTP route layer).
+  // Scraped-rate helpers (shared with the HTTP route layer) — owned by
+  // server/verifyService.js (CBVS Slice 1), re-exported here so
+  // existing callers keep working unchanged.
   SCRAPED_FRESH_MAX_AGE_SEC, scrapedPriceTolerance,
   normaliseTeamName, matchKeyFor, findScrapedRowForEvent,
   scrapedSnapshotForEvent, isFreshSnapshot,
-  scrapedMatchOddsPrice, scrapedFancyRow,
+  scrapedMatchOddsPrice, scrapedFancyRow, restingPriceIsFresh,
   // Fancy settlement + positions (B-5 / B-8).
   parseFancyResult, settleFancyRow, settleFancyFromSnapshot, positionsForUser,
 };

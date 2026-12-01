@@ -35,7 +35,7 @@ test('turso: seed-on-fresh-DB creates admin, bots, settings, migrations', () => 
     assert.equal(db.prepare('SELECT id FROM users WHERE email = ?').get(demo), undefined, `${demo} must not exist`);
   }
   const migs = db.prepare('SELECT COUNT(*) c FROM _migrations').get().c;
-  assert.equal(migs, 14, 'all 14 versioned migrations applied');
+  assert.equal(migs, 18, 'all 18 versioned migrations applied (14 base + 4 CBVS Slice 1 receipt columns)');
   assert.equal(db.prepare("SELECT value FROM admin_settings WHERE key = 'min_stake'").get().value, '10');
   assert.equal(db.prepare("SELECT value FROM admin_settings WHERE key = 'liability_ceiling'").get().value, '500000');
 });

@@ -33,7 +33,7 @@
 // never silently overwritten by the next poll (the old DB code had
 // exactly that bug — marketsForReal() rebuilds every market 'open').
 // ===========================================================================
-const { normaliseTeamName, matchKeyFor } = require('./exchange');
+const { normaliseTeamName, matchKeyFor } = require('./verifyService');
 
 const SNAPSHOT_PRUNE_MS = 2 * 3600 * 1000; // same 2h window as the old lazy DB prune
 const EVENT_PRUNE_MS = 24 * 3600 * 1000; // live/upcoming not refreshed for a day

@@ -4,6 +4,10 @@
 const crypto = require('node:crypto');
 
 const JWT_SECRET = process.env.JWT_SECRET || process.env.SAHARA_JWT_SECRET || 'demo-secret-for-local-learning-only';
+// CBVS Slice 1 — fail-closed secrets: true when NO env var supplied
+// the secret (i.e. the publicly-known dev fallback above is in use).
+// The server logs loudly on boot in that case (server/index.js).
+const JWT_SECRET_IS_DEFAULT = !process.env.JWT_SECRET && !process.env.SAHARA_JWT_SECRET;
 // NOTE: Railway hosts this backend with JWT_SECRET set; SAHARA_JWT_SECRET is
 // kept as a fallback so older local setups keep working. The dev fallback
 // above is used only when neither is set (local learning only).
@@ -53,4 +57,4 @@ function verifyToken(token) {
   } catch { return null; }
 }
 
-module.exports = { hashPassword, verifyPassword, signToken, verifyToken };
+module.exports = { hashPassword, verifyPassword, signToken, verifyToken, JWT_SECRET_IS_DEFAULT };

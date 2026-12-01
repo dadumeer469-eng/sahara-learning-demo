@@ -13,7 +13,7 @@
 const http = require('node:http');
 const crypto = require('node:crypto');
 const { db } = require('./db');
-const { hashPassword, verifyPassword, signToken, verifyToken } = require('./auth');
+const { hashPassword, verifyPassword, signToken, verifyToken, JWT_SECRET_IS_DEFAULT } = require('./auth');
 const { PROMOTIONS, CATEGORIES, RANKING } = require('./seed');
 const { settleEvent, settleEventVoid, settleLineBets } = require('./settle');
 const agents = require('./agents');
@@ -21,6 +21,7 @@ const { createRealDataPoller, isTodayPkt } = require('./realdata');
 const { createLiveStore } = require('./liveStore');
 const adminReports = require('./adminReports');
 const exchange = require('./exchange');
+const verifyService = require('./verifyService');
 const { attachLivePush } = require('./livePush');
 
 const PORT = process.env.PORT || 4000;
@@ -129,6 +130,7 @@ const SETTING_DEFAULTS = {
   commission_pct: 0, min_stake: 10, max_stake: 100000,
   site_max_stake: 100000, maintenance_mode: 0, announcement: '',
   commission_ceiling: 50, liability_ceiling: 500000, site_max_win: 500000,
+  verify_paused: 0, // CBVS Slice 1: 1 = verification paused (all offers 409 VERIFICATION_PAUSED)
 };
 function getSetting(key) {
   try {
@@ -150,6 +152,7 @@ function getSettings() {
     commissionCeiling: getSetting('commission_ceiling'),
     liabilityCeiling: getSetting('liability_ceiling'),
     siteMaxWin: getSetting('site_max_win'),
+    verifyPaused: getSetting('verify_paused') === 1,
   };
 }
 // Audit log: best-effort, never throws — a logging failure must never
@@ -1247,6 +1250,7 @@ const SETTING_VALIDATORS = {
   commission_ceiling: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 90,
   liability_ceiling: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
   site_max_win: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
+  verify_paused: (v) => v === 0 || v === 1 || typeof v === 'boolean',
 };
 
 route('GET', '/admin/settings', (req, res) => {
@@ -1934,52 +1938,14 @@ route('GET', '/bets', (req, res) => {
 // moved, the bet is refused (RATE_MISMATCH) and the user re-taps the
 // new price; the bet slip already surfaces "price changed". The only
 // slack is 1e-9 for float representation, never a price tick.
-const rateUnavailable = () => new exchange.HttpError(409,
-  'Live rates unavailable — betting paused for this match', 'RATE_UNAVAILABLE');
-const rateMismatch = () => new exchange.HttpError(409,
-  'Live rate changed — please try again', 'RATE_MISMATCH');
-
-// Exact price equality (float-noise only): a one-tick difference is a
-// different price and must be refused, not tolerated (see above).
-const pricesEqual = (a, b) => Math.abs(a - b) < 1e-9;
-
-// Throws HttpError 409 (RATE_UNAVAILABLE / RATE_MISMATCH) unless the
-// requested price EXACTLY matches the fresh scraped Match Odds price
-// for this selection: back offers compare against the scraped BACK
-// price, lay offers against the scraped LAY price. A missing/stale
-// snapshot, a missing, suspended, ball-running or market-closed
-// selection, or a null price all reject as unavailable — never as a
-// match. (B-4: ballRunning is treated exactly like suspended.)
-function validateOfferAgainstScraped(ev, selection, side, odds) {
-  const snap = exchange.scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
-  if (snap && snap.data && (snap.data.suspended === true || snap.data.ballRunning === true
-    || snap.data.marketClosed === true)) throw rateUnavailable();
-  const ref = exchange.scrapedMatchOddsPrice(liveStore, ev, selection, side);
-  if (ref === null) throw rateUnavailable();
-  if (!pricesEqual(odds, ref)) throw rateMismatch();
-}
-
-// Fancy offers (B-5): the requested price must EXACTLY match the fresh
-// scraped No/Yes price of the named fancy row — 'no' against
-// row.no.price, 'yes' against row.yes.price. A missing/stale snapshot,
-// a missing row, a null price, a ball-running row, or a market-level
-// closed flag rejects as unavailable; a price that differs at all
-// rejects as a mismatch; a SETTLED row (result !== null) rejects with
-// its own code — the market is over.
-function validateFancyOfferAgainstScraped(ev, selection, side, odds) {
-  const snap = exchange.scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
-  if (snap && snap.data && (snap.data.suspended === true || snap.data.ballRunning === true
-    || snap.data.marketClosed === true)) throw rateUnavailable();
-  const found = exchange.scrapedFancyRow(liveStore, ev, selection, side);
-  if (!found) throw rateUnavailable();
-  if (found.settled) {
-    throw new exchange.HttpError(409,
-      'This fancy market is settled — betting is closed', 'FANCY_SETTLED');
-  }
-  if (found.ballRunning) throw rateUnavailable();
-  if (found.price === null) throw rateUnavailable();
-  if (!pricesEqual(odds, found.price)) throw rateMismatch();
-}
+// CBVS (Slice 1): the validators below MOVED to server/verifyService.js
+// (verifyOffer / restingPriceIsFresh) — one implementation shared by
+// the route layer, createOffer and runMatching. The route calls
+// verifyService.verifyOffer; the 409 contract (RATE_UNAVAILABLE /
+// RATE_MISMATCH / FANCY_SETTLED / VERIFICATION_PAUSED) and the
+// 400-before-409 ordering are unchanged. See the long comment above
+// (mirror bet acceptance + rate-matched bets only) — the rules are
+// identical, only the home moved.
 
 // ---- betting exchange (back/lay, Match Winner + Fancy markets — ------
 // server/exchange.js). Users offer prices to each other; escrow is
@@ -1992,30 +1958,108 @@ function validateFancyOfferAgainstScraped(ev, selection, side, odds) {
 route('POST', '/exchange/offer', async (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   const b = await readBody(req);
+  const started = process.hrtime.bigint();
+  const latencyMs = () => Number(process.hrtime.bigint() - started) / 1e6;
+  // Idempotency-Key (CBVS Slice 1): a retried POST replays the stored
+  // response instead of placing the bet twice. Scoped per user; the
+  // request fingerprint must match the original or the replay is a
+  // conflict. Keys are 8-128 chars; no key = no replay.
+  const idemKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim() : '';
+  if (idemKey && (idemKey.length < 8 || idemKey.length > 128)) {
+    return send(res, 400, { error: 'Idempotency-Key must be 8-128 characters' });
+  }
+  const fingerprint = idemKey ? verifyService.requestFingerprint(user.id, b) : null;
+  if (idemKey) {
+    const prior = verifyService.findReplay(db, user.id, idemKey);
+    if (prior) {
+      if (prior.request_fingerprint && prior.request_fingerprint !== fingerprint) {
+        return send(res, 409, { error: 'Idempotency-Key already used with a different request', code: 'IDEMPOTENCY_CONFLICT' });
+      }
+      if (prior.response_json) {
+        try {
+          return send(res, prior.response_status || 200, JSON.parse(prior.response_json));
+        } catch { /* corrupt stored response — fall through and re-place */ }
+      }
+      return send(res, 409, { error: 'Duplicate request already in progress', code: 'IDEMPOTENCY_IN_FLIGHT' });
+    }
+  }
+  let v = null;
+  let claimRowId = null;
+  // Exactly one verification_log row per placement attempt (CBVS audit):
+  // a claimed idempotency row is updated in place, otherwise a fresh
+  // row is inserted. Best-effort — logging never fails the bet.
+  const finishAudit = (result, reasonCode, receipt, responseStatus, responseBody) => {
+    const lat = latencyMs();
+    verifyService.noteOutcome(result, lat, result === 'VERIFIED' && v
+      ? { eventId: v.eventId, market: v.market, selection: v.selection, side: v.side, odds: v.odds }
+      : { reasonCode, eventId: v ? v.eventId : null });
+    const responseJson = responseBody != null ? JSON.stringify(responseBody) : null;
+    if (claimRowId) {
+      verifyService.updateVerificationOutcome(db, claimRowId, result, reasonCode, lat, responseStatus, responseJson);
+    } else if (v) {
+      verifyService.recordVerification(db, {
+        idempotencyKey: idemKey || null, userId: user.id,
+        eventId: v.eventId, market: v.market, selection: v.selection, side: v.side, odds: v.odds,
+        snapshotMatchKey: receipt ? receipt.snapshotMatchKey : null,
+        snapshotReceivedAt: receipt ? receipt.snapshotReceivedAt : null,
+        result, reasonCode, latencyMs: lat, requestFingerprint: fingerprint,
+        responseStatus, responseJson,
+      });
+    }
+  };
   try {
     // Input checks first (same 400s/404 as before — exchange.js).
-    const v = exchange.validateOfferInput(db, liveStore, user, b);
-    // Then the fail-closed scraped-rate check (409s) — route layer only.
-    // Fancy offers validate against the scraped fancy row (B-5).
-    if (v.market === 'Fancy') {
-      validateFancyOfferAgainstScraped(v.ev, v.selection, v.side, v.odds);
-    } else {
-      validateOfferAgainstScraped(v.ev, v.selection, v.side, v.odds);
+    v = exchange.validateOfferInput(db, liveStore, user, b);
+    // Then the fail-closed CBVS check (409s) — route layer. createOffer
+    // re-verifies immediately before escrow (TOCTOU guard + bot path).
+    verifyService.verifyOffer(db, liveStore, v.ev, v.market, v.selection, v.side, v.odds);
+    // Claim the idempotency key now that the request is valid (input
+    // errors never claim a key, so a bad request can be retried).
+    if (idemKey) {
+      const claim = verifyService.claimIdempotencyKey(db, user.id, idemKey, fingerprint, {
+        eventId: v.eventId, market: v.market, selection: v.selection, side: v.side, odds: v.odds,
+      });
+      if (claim && claim.conflict) {
+        return send(res, 409, { error: 'Duplicate request already in progress', code: 'IDEMPOTENCY_IN_FLIGHT' });
+      }
+      // A successful claim is the row id (string); a null claim means
+      // the audit DB is unavailable — proceed without a claim row.
+      claimRowId = typeof claim === 'string' ? claim : null;
     }
     // 1-SECOND BET PLACEMENT (owner 1 Dec 2026, 05:45): the bet path
     // does ZERO live-path DB reads (event + scraped rate both come from
     // the in-memory store above); the only Turso writes left are the
     // durable bet records themselves (offer + escrow + pairs), which is
     // what SAVE-ONLY-ON-BET requires. No slow poll, no snapshot read.
-    const { offer, pairs } = exchange.createOffer(db, liveStore, changeBalance, user, b);
+    const { offer, pairs, verification } = exchange.createOffer(db, liveStore, changeBalance, user, b, {
+      skipAudit: true, idempotencyKey: idemKey || null, requestFingerprint: fingerprint,
+    });
     const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
-    return send(res, 201, {
+    const body = {
       offer, matchedPairs: pairs.length, pairs,
       balance: fresh.balance, currency: 'DEMO', virtual: true,
-    });
+      verification: {
+        state: 'VERIFIED',
+        verifiedAt: verification.verifiedAt,
+        snapshotMatchKey: verification.snapshotMatchKey,
+        snapshotReceivedAt: verification.snapshotReceivedAt,
+      },
+    };
+    finishAudit('VERIFIED', null, verification, 201, body);
+    return send(res, 201, body);
   } catch (err) {
     if (err instanceof exchange.HttpError) {
-      return send(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+      const body = { error: err.message, ...(err.code ? { code: err.code } : {}) };
+      if (verifyService.isVerificationCode(err.code)) {
+        finishAudit('REJECTED', err.code, null, err.status, body);
+      }
+      return send(res, err.status, body);
+    }
+    // Non-verification failure (500): release the claim so the key is
+    // reusable — a crash must never permanently block a retry.
+    if (claimRowId) {
+      try { db.prepare('DELETE FROM verification_log WHERE id = ?').run(claimRowId); } catch { /* best-effort */ }
     }
     throw err;
   }
@@ -2106,6 +2150,99 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
 // broadcast → 200, in milliseconds. The fancy settle sweep runs ASYNC
 // afterwards (setImmediate) and can never delay the response or the
 // broadcast. Live rate snapshots are NEVER persisted (SAVE-ONLY-ON-BET).
+// ---- CBVS admin endpoints (Slice 1, master admin only) -------------
+// Central Bet Verification Service monitoring: health, audit log,
+// pause/resume, and scraper feed status. All four routes are master
+// admin only (requireAdmin, role 'admin'); agents get 403. Reads are
+// cheap (in-memory metrics + indexed verification_log queries) and
+// never touch the live snapshot path.
+route('GET', '/admin/verify/health', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const m = verifyService.getMetrics();
+  return send(res, 200, {
+    ok: true,
+    paused: verifyService.verifyPaused(db),
+    service: 'cbvs',
+    uptimeSec: Math.floor(process.uptime()),
+    lastVerificationAt: m.lastVerifiedAt || null,
+    lastRejectionAt: m.lastRejectedAt || null,
+    totals: {
+      verified: m.verified, rejected: m.rejected,
+      byReason: m.byReason,
+    },
+    latencyMs: m.latencyMs,
+    recentRejections: m.recentRejections,
+  });
+});
+
+route('GET', '/admin/verify/logs', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const q = new URL(req.url, 'http://localhost').searchParams;
+  const limit = Math.min(Math.max(parseInt(q.get('limit') || '50', 10) || 50, 1), 200);
+  const offset = Math.max(parseInt(q.get('offset') || '0', 10) || 0, 0);
+  const where = [];
+  const args = [];
+  const result = (q.get('result') || '').trim().toUpperCase();
+  if (result === 'VERIFIED' || result === 'REJECTED' || result === 'PENDING') {
+    where.push('result = ?'); args.push(result);
+  }
+  const reason = (q.get('reason') || '').trim().toUpperCase();
+  if (reason) { where.push('reason_code = ?'); args.push(reason); }
+  const eventId = (q.get('eventId') || '').trim();
+  if (eventId) { where.push('event_id = ?'); args.push(eventId); }
+  const userId = (q.get('userId') || '').trim();
+  if (userId) { where.push('user_id = ?'); args.push(userId); }
+  const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
+  const total = db.prepare(`SELECT COUNT(*) c FROM verification_log ${clause}`).get(...args).c;
+  const rows = db.prepare(
+    `SELECT * FROM verification_log ${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`
+  ).all(...args, limit, offset);
+  return send(res, 200, { ok: true, total, limit, offset, logs: rows });
+});
+
+route('POST', '/admin/verify/suspend', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  await readBody(req).catch(() => null);
+  db.prepare("UPDATE admin_settings SET value = '1' WHERE key = 'verify_paused'").run();
+  logAdmin(admin, 'verify.suspend', 'Verification paused — all offers 409 VERIFICATION_PAUSED');
+  return send(res, 200, { ok: true, verifyPaused: true });
+});
+
+route('POST', '/admin/verify/resume', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  await readBody(req).catch(() => null);
+  db.prepare("UPDATE admin_settings SET value = '0' WHERE key = 'verify_paused'").run();
+  logAdmin(admin, 'verify.resume', 'Verification resumed');
+  return send(res, 200, { ok: true, verifyPaused: false });
+});
+
+route('GET', '/admin/verify/scraper', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const m = verifyService.getMetrics();
+  const snaps = liveStore.latestSnapshots();
+  const perMatch = snaps.map((s) => {
+    const data = s.data || {};
+    const seq = typeof data.seq === 'number' ? data.seq : null;
+    const prevSeq = typeof data.prevSeq === 'number' ? data.prevSeq : null;
+    return {
+      matchKey: s.matchKey, home: s.home, away: s.away,
+      receivedAt: s.receivedAt, ageSec: s.ageSec,
+      fresh: s.ageSec <= 60,
+      // Parser version / seq arrive with Slice 2 pushes; null until then.
+      parserVersion: data.parserVersion || data.version || null,
+      seq, seqGap: seq !== null && prevSeq !== null ? seq - prevSeq - 1 : null,
+      fancyRows: Array.isArray(data.fancy) ? data.fancy.length : 0,
+    };
+  });
+  return send(res, 200, {
+    ok: true,
+    scraperKeyConfigured: SCRAPER_KEY !== 'sahara-demo-scraper-key',
+    realMode: process.env.SAHARA_REAL === '1',
+    matches: perMatch,
+    phantomRowsDroppedTotal: m.phantomRowsDropped,
+  });
+});
+
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
 
 // Snapshot rows from the live store already have the public shape
@@ -2153,6 +2290,16 @@ route('POST', '/api/scraped-rates', async (req, res) => {
   if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
     return send(res, 401, { error: 'missing or wrong X-Scraper-Key' });
   }
+  // CBVS Slice 1 — fail-closed secrets: in real mode (SAHARA_REAL=1)
+  // a push carrying the publicly-known default scraper key is refused
+  // outright, so a leaked/default key can never inject fake rates
+  // into the live feed. ROTATION REQUIRED: set a real SCRAPER_KEY on
+  // Railway AND the same key in the PC scraper's start.bat, or pushes
+  // stop here with 403 until then.
+  if (process.env.SAHARA_REAL === '1' && SCRAPER_KEY === 'sahara-demo-scraper-key') {
+    console.error('[cbvs] REFUSED scraper push: default SCRAPER_KEY in SAHARA_REAL=1 mode — set a real SCRAPER_KEY on Railway and in the PC scraper');
+    return send(res, 403, { error: 'Scraper key must be configured (default key refused in real mode)' });
+  }
   const b = await readBody(req);
   if (!b || typeof b !== 'object' || Array.isArray(b)) {
     return send(res, 400, { error: 'snapshot body must be a JSON object' });
@@ -2169,6 +2316,19 @@ route('POST', '/api/scraped-rates', async (req, res) => {
     return send(res, 400, { error: 'snapshot too large (max 200 KB)' });
   }
   const now = nowIso();
+  // CBVS Slice 1 — backend fancy-name guard (defence-in-depth for
+  // parser misses): time/date-named fancy rows never reach the live
+  // store or verification, even if the parser let one through. The
+  // frontend guard (src/scraped.ts) stays as the display layer.
+  let fancyPhantomDropped = 0;
+  // filterPhantomFancyRows takes the fancy ARRAY (not the snapshot
+  // body) and returns { rows, dropped }; the caller stores `rows`.
+  const cleaned = verifyService.filterPhantomFancyRows(b.fancy);
+  if (cleaned.dropped > 0) {
+    fancyPhantomDropped = cleaned.dropped;
+    b.fancy = cleaned.rows;
+    verifyService.notePhantomRowsDropped(cleaned.dropped);
+  }
   // MEMORY ONLY — no DB write on this path (see header above). The
   // snapshot lands in the store, is broadcast to every WebSocket
   // client FIRST, and only then does the fancy settle sweep run async.
@@ -2186,7 +2346,10 @@ route('POST', '/api/scraped-rates', async (req, res) => {
       console.error('[scraped-rates] fancy settle sweep failed:', err.message);
     }
   });
-  return send(res, 200, { ok: true, matchKey, receivedAt: now });
+  return send(res, 200, {
+    ok: true, matchKey, receivedAt: now,
+    ...(fancyPhantomDropped > 0 ? { fancyPhantomDropped } : {}),
+  });
 });
 
 route('GET', '/api/scraped-rates', (req, res) => {
@@ -2315,6 +2478,17 @@ const livePush = attachLivePush(server, () => liveStore.latestSnapshots());
 if (require.main === module) {
   server.listen(PORT, () => {
     console.log(`Sahara LEARNING backend (virtual credits only) listening on http://localhost:${PORT}`);
+    // CBVS Slice 1 — fail-closed secrets: LOUD boot warnings when a
+    // publicly-known dev fallback is in use. A default JWT secret
+    // means anyone can forge admin tokens; a default scraper key
+    // means anyone can inject fake rates (and in SAHARA_REAL=1 the
+    // ingest route refuses default-key pushes outright).
+    if (JWT_SECRET_IS_DEFAULT) {
+      console.error('[SECURITY] JWT_SECRET is NOT set — using the publicly-known dev fallback. Set JWT_SECRET (or SAHARA_JWT_SECRET) in production.');
+    }
+    if (SCRAPER_KEY === 'sahara-demo-scraper-key') {
+      console.error('[SECURITY] SCRAPER_KEY is NOT set — using the publicly-known default key. Set a real SCRAPER_KEY on Railway and in the PC scraper; in SAHARA_REAL=1 default-key pushes are refused.');
+    }
     if (process.env.SAHARA_REAL !== '0') {
       realdata.start();
       console.log('Real cricket data poller started (Crex live-score feed, 30s poll, demo odds model).');
