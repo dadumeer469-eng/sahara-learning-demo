@@ -134,11 +134,16 @@ test('login + /auth/me round-trip', async () => {
 });
 
 // User self top-up is REMOVED (2026-12-01): money moves ONLY through
-// the admin panel. Both user money endpoints are gone (404).
+// the admin panel. Both user money endpoints are gone (404), as is the
+// admin approve endpoint. EXCEPTION (1 Dec 2026): GET /admin/topup-requests
+// (list only, master-only) was restored for the redesigned panel's
+// Payments section — it returns 200 with [] when the table is empty.
 test('user self top-up endpoints are removed', async () => {
   assert.equal((await call('POST', '/wallet/topup', { amount: 1000 }, token)).status, 404);
   assert.equal((await call('POST', '/wallet/topup-request', { amount: 1000 }, token)).status, 404);
-  assert.equal((await call('GET', '/admin/topup-requests', null, adminToken)).status, 404);
+  const list = await call('GET', '/admin/topup-requests', null, adminToken);
+  assert.equal(list.status, 200);
+  assert.deepEqual(list.data, []);
   assert.equal((await call('POST', '/admin/topup-requests/x/approve', {}, adminToken)).status, 404);
 });
 

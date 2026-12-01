@@ -295,15 +295,50 @@ test('exposure shape', async () => {
   await call('POST', `/admin/bets/${betId}/void`, { reason: 'test cleanup' }, adminToken);
 });
 
-// The top-up request flow is REMOVED (2026-12-01): users can no longer
-// request credits and there is nothing for the admin to approve — money
-// moves ONLY through the admin panel (POST /admin/users/:id/credit,
-// covered in tests/admin-payments-roles.test.js).
-test('top-up request endpoints are gone (admin credit flow replaces them)', async () => {
+// The top-up REQUEST flow stays removed (2026-12-01): users can no
+// longer request credits and there is nothing for the admin to approve
+// — money moves ONLY through the admin panel (POST /admin/users/:id/credit,
+// covered in tests/admin-payments-roles.test.js). EXCEPTION (1 Dec 2026):
+// GET /admin/topup-requests (list only, master-only) was restored for the
+// redesigned panel's Payments section, which lists the table (normally
+// empty); approve/reject + the user request endpoint stay deleted.
+test('top-up request creation/approve/reject are gone; GET list restored (master-only)', async () => {
   assert.equal((await call('POST', '/wallet/topup-request', { amount: 500 }, token)).status, 404);
-  assert.equal((await call('GET', '/admin/topup-requests?status=pending', null, adminToken)).status, 404);
   assert.equal((await call('POST', '/admin/topup-requests/nope/approve', {}, adminToken)).status, 404);
   assert.equal((await call('POST', '/admin/topup-requests/nope/reject', {}, adminToken)).status, 404);
+  // List: unauthenticated 401, plain user 403, master 200 with [].
+  assert.equal((await call('GET', '/admin/topup-requests', null, null)).status, 401);
+  assert.equal((await call('GET', '/admin/topup-requests', null, token)).status, 403);
+  const empty = await call('GET', '/admin/topup-requests', null, adminToken);
+  assert.equal(empty.status, 200);
+  assert.deepEqual(empty.data, []);
+  // One seeded row: shape matches the frontend TopupRequest contract
+  // (src/api.ts) and ?status= filters it.
+  db.prepare(`INSERT INTO topup_requests (id, user_id, amount, status, note, created_at, decided_at, decided_by)
+              VALUES (?,?,?,?,?,?,?,?)`)
+    .run('topup-req-test1', learnerId, 750, 'pending', 'test note', new Date().toISOString(), null, null);
+  const list = await call('GET', '/admin/topup-requests', null, adminToken);
+  assert.equal(list.status, 200);
+  assert.equal(list.data.length, 1);
+  const row = list.data[0];
+  assert.equal(row.id, 'topup-req-test1');
+  assert.equal(row.userId, learnerId);
+  assert.equal(row.userEmail, 'adminlearner@example.com');
+  // agentEmail is the requester's PARENT (agentEmail = parent's email):
+  // the learner was created by the master admin, so the parent here IS
+  // the admin — that is the join working, not a leak.
+  assert.equal(row.agentEmail, 'admin@sahara.local');
+  assert.equal(row.amount, 750);
+  assert.equal(row.status, 'pending');
+  assert.equal(row.note, 'test note');
+  assert.ok(typeof row.createdAt === 'string' && row.createdAt.length > 0);
+  assert.equal(row.decidedAt, null);
+  assert.equal(row.decidedBy, null);
+  const pending = await call('GET', '/admin/topup-requests?status=pending', null, adminToken);
+  assert.equal(pending.data.length, 1);
+  const approved = await call('GET', '/admin/topup-requests?status=approved', null, adminToken);
+  assert.deepEqual(approved.data, []);
+  db.prepare('DELETE FROM topup_requests WHERE id = ?').run('topup-req-test1');
 });
 
 test('promotions: create, grant, double-grant refusal, inactive refusal', async () => {

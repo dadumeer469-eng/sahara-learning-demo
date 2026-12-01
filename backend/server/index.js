@@ -477,6 +477,40 @@ route('POST', '/admin/topup', async (req, res) => {
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
+// GET /admin/topup-requests — RESTORED 1 Dec 2026 (redesigned admin
+// panel, Payments section): the panel lists requests here. Master-only
+// (requireAdmin — agents get 403; the old handler was requireStaff with
+// agent scoping, deliberately narrowed per the panel's master-only
+// design). Returns the bare array the frontend expects (src/api.ts
+// fetchTopupRequests + asArray), [] when empty. The flow itself stays
+// removed: users cannot create requests (POST /wallet/topup-request is
+// gone — money moves ONLY via admin credit) and approve/reject stay
+// deleted, so the table is normally empty.
+route('GET', '/admin/topup-requests', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const status = queryParams(req).get('status');
+  const rows = (status === 'pending' || status === 'approved' || status === 'rejected')
+    ? db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
+                   LEFT JOIN users u ON u.id = t.user_id
+                   LEFT JOIN users p ON p.id = u.parent_id
+                   WHERE t.status = ? ORDER BY t.created_at DESC`).all(status)
+    : db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
+                   LEFT JOIN users u ON u.id = t.user_id
+                   LEFT JOIN users p ON p.id = u.parent_id
+                   ORDER BY t.created_at DESC`).all();
+  return send(res, 200, rows.map((r) => topupRequestRow(r, r.user_email)));
+});
+
+// Shape the frontend's TopupRequest expects (src/api.ts): camelCase,
+// userEmail from the users join, agentEmail from the requester's parent.
+const topupRequestRow = (r, email) => ({
+  id: r.id, userId: r.user_id, userEmail: email || null,
+  agentEmail: r.agent_email || null,
+  amount: r.amount,
+  status: r.status, note: r.note || null, createdAt: r.created_at,
+  decidedAt: r.decided_at || null, decidedBy: r.decided_by || null,
+});
+
 // ---- admin/staff account creation (hierarchy-aware) -------------------
 // POST /admin/users — create an agent or a player. Master admin creates
 // agents (role 'agent', parent = master) and players (role 'user',
