@@ -13,7 +13,7 @@
   "private": true,
   "scripts": {
     "start": "node server.js",
-    "test": "NODE_ENV=test node test-v121.cjs && NODE_ENV=test node test-v122.cjs && NODE_ENV=test node test-ball-running.cjs && NODE_ENV=test node test-v125.cjs && NODE_ENV=test node test-v126.cjs && NODE_ENV=test node test-v127.cjs && NODE_ENV=test node test-v128.cjs"
+    "test": "NODE_ENV=test node test-v121.cjs && NODE_ENV=test node test-v122.cjs && NODE_ENV=test node test-ball-running.cjs && NODE_ENV=test node test-v125.cjs && NODE_ENV=test node test-v126.cjs && NODE_ENV=test node test-v127.cjs && NODE_ENV=test node test-v128.cjs && NODE_ENV=test node test-v129.cjs"
   },
-  "version": "1.2.8"
+  "version": "1.2.9"
 }

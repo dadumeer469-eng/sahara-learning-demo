@@ -1,3 +1,5 @@
 backend/*.db
 backend/sahara-demo.db
 node_modules/
+scraper/failed-pushes.log*
+scraper/.pptr-profile/

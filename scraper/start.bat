@@ -18,6 +18,11 @@ if errorlevel 1 (
 
 cd /d "%~dp0"
 
+REM --- Puppeteer: never download Chromium here; use the Chrome 127 the
+REM --- owner already installed (v3.6 fix, now in the repo copy too).
+set PUPPETEER_SKIP_DOWNLOAD=true
+set PUPPETEER_EXECUTABLE_PATH=%USERPROFILE%\.cache\puppeteer\chrome\win64-127.0.6533.88\chrome-win64\chrome.exe
+
 REM --- First run: install dependencies (includes Chromium download) ---
 if not exist "node_modules" (
   echo Pehli baar setup ho raha hai, thora waqt lagega...

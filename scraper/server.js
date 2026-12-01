@@ -1,5 +1,5 @@
 // ============================================================================
-// Sahara Live Rate Scraper — persistent Puppeteer session (MULTI-MATCH v3, v1.2.8)
+// Sahara Live Rate Scraper — persistent Puppeteer session (MULTI-MATCH v3, v1.2.9)
 // ----------------------------------------------------------------------------
 // One headless browser is opened ONCE at startup and kept alive. It keeps
 // ONE tab on the reference site's In-Play list and ONE TAB PER LIVE MATCH:
@@ -207,6 +207,57 @@
 //     test-v128.cjs (stopped-page fixture -> zero fancy rows; SA-style
 //     live fixture -> all real rows verbatim; mixed + ball-running
 //     time-row fixtures).
+//
+// v1.2.9 changes (CBVS Slice 2 — push identity + reliability + F/B/P gate,
+// on top of v1.2.8, owner rules 1 Dec 08:07–08:10):
+//   * PUSH IDENTITY (contract — backend implements the matching side in
+//     parallel): every push carries `seq` (per-matchKey monotonically
+//     increasing, from 1, per push ATTEMPT), `instanceId` (UUID generated
+//     once at process start, same on every push), `version` (parser
+//     version, from package.json), and `marketFlags` {fancy, bookmaker,
+//     premium, observed} from the Highlights list row for that match
+//     (observed=true ONLY when the row was actually read; otherwise all
+//     false, never invented). On a 409 STALE_SEQ + lastSeq the per-match
+//     seq resyncs to lastSeq and that body is NOT retried.
+//   * F/B/P GATE (owner, FINAL): on the reference site's Highlights
+//     list, ONLY matches carrying F+B, or F+B+P, qualify — F-only,
+//     B-only, P-only and F+P-without-B do NOT. Both F AND B are
+//     mandatory; P is optional. The scraper now ALSO reads the
+//     Highlights list (HIGHLIGHTS_URLS probed like INPLAY_URLS;
+//     extractHighlightsRows + joinHighlightsRows, text-anchored like
+//     extractMatchLinks, icons joined to fullMarket links by row
+//     order/position). Qualifying upcoming matches get tabs in the
+//     pre-start window exactly like existing pre-start tabs; a match
+//     whose flags were OBSERVED and are not F+B never opens pre-start.
+//     A match with NO observed row keeps the old behaviour (the gate
+//     can only judge what was read — the In-Play list still picks the
+//     match up when it goes live). marketFlags ride on every snapshot
+//     push, PLUS a lightweight POST /api/scraped-flags heartbeat for
+//     every qualifying upcoming match after each Highlights read (max
+//     once per 60s per match, or on change). Cricket-only gate still
+//     applies throughout.
+//   * RELIABILITY: process.memoryUsage() + CPU + tab count + Chromium
+//     JS heap in /api/health; scheduled browser restart every 6h (only
+//     when no scrape tick is in flight and no tab is opening —
+//     discovery rebuilds tabs after restart); frozen-tab detection
+//     (per-tab lastChangeAt — a live tab byte-identical for >10 min is
+//     reloaded + flagged); failed-push durability (append-only
+//     failed-pushes.log with snapshot + timestamp, exponential backoff,
+//     4xx = log once, never retry the identical body, 5xx/timeout =
+//     retry with backoff); circuit breaker (a tab whose page is
+//     stable-empty for 10 min stops the 1/s reload loop, logs once,
+//     surfaces `structure-changed` in /api/health, re-probes after
+//     30 min); POST /api/reload now needs X-Reload-Token (RELOAD_TOKEN
+//     env; unset = refuse with 401, never unauthenticated); SIGTERM
+//     handler mirroring SIGINT; clock-skew warning (PC clock vs
+//     backend Date header on GET /sports/events, >60s warns loudly in
+//     logs + /api/health).
+//   * UNVERIFIED (reference site is IP-blocked from here): the
+//     Highlights parser was written defensively from the existing
+//     code patterns + stubbed-innerText fixtures (test-v129.cjs) —
+//     the real Highlights DOM order (icons before/after the team
+//     line, one line vs three) is NOT confirmed. Capture a real
+//     Highlights page-text dump from the owner's PC after first run.
 // so extraction is DEFENSIVE and text-anchored: it finds the section
 // headings ("Match Odds", "Bookmaker Market", "Fancy Bet") and parses the
 // text under each. A missing section never crashes the scrape — it is
@@ -214,15 +265,19 @@
 //
 // Run:  npm install && npm start
 // Env:  TARGET_URL, INPLAY_URL / INPLAY_URLS, UPCOMING_URL / UPCOMING_URLS,
-//       DISCOVERY_INTERVAL_MS, PRE_START_WINDOW_MS, PRE_START_GRACE_MS,
+//       HIGHLIGHTS_URL / HIGHLIGHTS_URLS, DISCOVERY_INTERVAL_MS,
+//       PRE_START_WINDOW_MS, PRE_START_GRACE_MS, BROWSER_RESTART_INTERVAL_MS,
 //       MAX_MATCH_TABS, PORT, SCRAPE_INTERVAL_MS, HEADLESS,
-//       PUPPETEER_EXECUTABLE_PATH, BACKEND_URL, SCRAPER_KEY,
+//       PUPPETEER_EXECUTABLE_PATH, BACKEND_URL, SCRAPER_KEY, RELOAD_TOKEN,
 //       PUSH_INTERVAL_MS, HEARTBEAT_PUSH_MS
 // ============================================================================
 
 const express = require('express');
 const cors = require('cors');
 const puppeteer = require('puppeteer');
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
 
 const TARGET_URL =
   process.env.TARGET_URL ||
@@ -239,6 +294,21 @@ const BACKEND_URL = (process.env.BACKEND_URL ||
   'https://sahara-learning-demo-production.up.railway.app').replace(/\/$/, '');
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
 const PUSH_INTERVAL_MS = Number(process.env.PUSH_INTERVAL_MS || 500);
+// Shared secret for POST /api/reload (v1.2.9). If unset, reloads are
+// REFUSED with 401 — an unauthenticated reload is never accepted.
+const RELOAD_TOKEN = process.env.RELOAD_TOKEN || '';
+// Parser version (v1.2.9): single source is package.json; the fallback
+// only covers a lone-file copy. Sent on every push + in /api/health so
+// the backend can tell a buggy parser version from a fixed one.
+let SCRAPER_VERSION = '1.2.9';
+try {
+  const pkg = require('./package.json');
+  if (pkg && typeof pkg.version === 'string' && pkg.version) SCRAPER_VERSION = pkg.version;
+} catch (_) { /* keep the fallback above */ }
+// Scraper instance id (v1.2.9): one UUID per process lifetime, same on
+// every push — the backend uses (instanceId, seq) to order/dedup the
+// feed and to spot two scraper processes interleaving.
+const INSTANCE_ID = crypto.randomUUID();
 // Re-push an UNCHANGED snapshot at least this often, so a long match whose
 // odds do not move for hours is not pruned from the backend's list
 // (the backend drops snapshots older than ~2h). Default 10 minutes.
@@ -289,6 +359,28 @@ const UPCOMING_URLS = (process.env.UPCOMING_URLS || process.env.UPCOMING_URL || 
   .map((s) => s.trim())
   .filter(Boolean)
   .concat(DEFAULT_UPCOMING_URLS);
+
+// Highlights list (v1.2.9, F/B/P gate — owner rule 1 Dec 08:07–08:10):
+// the page whose rows carry the F (Fancy, green) / B (Bookmaker, blue)
+// / P (Premium, orange) icon squares next to the time + team names.
+// Same probing pattern as the In-Play list; the first candidate
+// yielding fullMarket links is remembered. Override with HIGHLIGHTS_URL
+// (single) or HIGHLIGHTS_URLS (comma-separated, tried in order).
+// UNVERIFIED: the reference site is IP-blocked from here, so the exact
+// Highlights route and row DOM are unknown — the parser is defensive
+// (text-anchored, see extractHighlightsRows) and a failed read never
+// closes anything.
+const DEFAULT_HIGHLIGHTS_URLS = [
+  `${SITE_ORIGIN}/#/highlights`,
+  `${SITE_ORIGIN}/#/r`,
+  `${SITE_ORIGIN}/#/`,
+  `${SITE_ORIGIN}/#/home`,
+];
+const HIGHLIGHTS_URLS = (process.env.HIGHLIGHTS_URLS || process.env.HIGHLIGHTS_URL || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean)
+  .concat(DEFAULT_HIGHLIGHTS_URLS);
 // PRE-START WINDOW (v1.2.7, owner rule 1 Dec 06:24): open a tab and
 // start scraping this long BEFORE a match's start time, so rates are
 // already flowing the moment it goes live. PRE_START_GRACE_MS is how
@@ -296,6 +388,32 @@ const UPCOMING_URLS = (process.env.UPCOMING_URLS || process.env.UPCOMING_URL || 
 // slow to appear on the In-Play list (list lag / delayed start).
 const PRE_START_WINDOW_MS = Number(process.env.PRE_START_WINDOW_MS || 10 * 60 * 1000);
 const PRE_START_GRACE_MS = Number(process.env.PRE_START_GRACE_MS || 30 * 60 * 1000);
+
+// --- v1.2.9 reliability tunables (all env-overridable, ms) -------------
+// BROWSER_RESTART_INTERVAL_MS: scheduled browser restart cadence.
+// 0 disables it. Only fires when no scrape tick is in flight and no
+// tab is opening; discovery rebuilds tabs after the restart.
+const BROWSER_RESTART_INTERVAL_MS = Number(process.env.BROWSER_RESTART_INTERVAL_MS || 6 * 60 * 60 * 1000);
+// FROZEN_TAB_MS: a live tab whose snapshot is byte-identical this long
+// is reloaded + flagged (SPA websocket dead / page JS hung).
+const FROZEN_TAB_MS = Number(process.env.FROZEN_TAB_MS || 10 * 60 * 1000);
+// CIRCUIT_BREAKER_MS: a tab whose page is stable-empty (no market
+// data) this long stops its 1/s reload loop; CIRCUIT_BREAKER_REPROBE_MS
+// later it is tried once more.
+const CIRCUIT_BREAKER_MS = Number(process.env.CIRCUIT_BREAKER_MS || 10 * 60 * 1000);
+const CIRCUIT_BREAKER_REPROBE_MS = Number(process.env.CIRCUIT_BREAKER_REPROBE_MS || 30 * 60 * 1000);
+// FLAGS_HEARTBEAT_MS: max cadence of the /api/scraped-flags heartbeat
+// per match (a flags change always sends immediately).
+const FLAGS_HEARTBEAT_MS = Number(process.env.FLAGS_HEARTBEAT_MS || 60 * 1000);
+// CLOCK_SKEW_WARN_MS: PC clock vs backend Date header beyond this
+// warns loudly — pre-start window / heartbeat / staleness all trust
+// the PC clock.
+const CLOCK_SKEW_WARN_MS = Number(process.env.CLOCK_SKEW_WARN_MS || 60 * 1000);
+// Failed-push durability (v1.2.9): append-only local log, one JSON
+// line per failed push (snapshot + timestamp). Rotated when it passes
+// FAILED_PUSH_LOG_MAX_BYTES (renamed to failed-pushes.log.1).
+const FAILED_PUSH_LOG_PATH = process.env.FAILED_PUSH_LOG_FILE || path.join(__dirname, 'failed-pushes.log');
+const FAILED_PUSH_LOG_MAX_BYTES = 5 * 1024 * 1024;
 
 // A real desktop Chrome user agent — the target site blocks datacenter/bot
 // traffic, so we look like a normal browser. This does NOT bypass an
@@ -347,6 +465,7 @@ let consecutiveFailures = 0;
 let scrapeTimer = null;
 let healthTimer = null;
 let discoveryTimer = null;
+let restartTimer = null; // v1.2.9: 60s ticker that fires the 6h browser restart
 let reloadInFlight = false;
 let scrapeLoopRunning = false;
 
@@ -376,6 +495,43 @@ let lastUpcomingError = null;
 let lastBackendEvents = null;
 let lastBackendEventsAt = null;
 let lastBackendEventsError = null;
+
+// --- v1.2.9 push identity + reliability state ---------------------------
+// Per-matchKey monotonically increasing push seq (start 1, +1 per push
+// ATTEMPT for that matchKey). Resynced from the backend's lastSeq on a
+// 409 STALE_SEQ — never reset while the process runs.
+const pushSeqByMatchKey = new Map();
+// Highlights flags by matchKey: { fancy, bookmaker, premium,
+// observed, startMs } — populated by every successful Highlights read.
+// marketFlagsFor() falls back to all-false + observed=false (never
+// invented) when a match has no observed row.
+const highlightsFlagsByMatchKey = new Map();
+// Flags-heartbeat throttle state by matchKey: { lastSentAt, lastSentJson }.
+const flagsHeartbeatByMatchKey = new Map();
+// Failed-push log counters (the log file itself is failed-pushes.log).
+let failedPushCount = 0;
+let lastFailedPushAt = null;
+let lastFailedPushReason = null;
+// Clock skew vs the backend (ms, signed: PC minus backend). null until
+// the first successful GET /sports/events.
+let clockSkewMs = null;
+let clockSkewWarnedAt = null;
+// Cached resource stats for /api/health (refreshed by healthCheck).
+let lastResourceStats = null;
+let lastResourceStatsAt = 0;
+// Scheduled browser restart bookkeeping.
+let lastBrowserRestartAt = Date.now();
+let nextBrowserRestartAt = Date.now() + BROWSER_RESTART_INTERVAL_MS;
+let browserRestartInFlight = false;
+
+// The Highlights list tab (v1.2.9): same probing pattern as the
+// In-Play / Upcoming list tabs; its rows carry the F/B/P icons.
+let highlightsPage = null;
+let activeHighlightsIndex = -1; // index into HIGHLIGHTS_URLS that yielded links
+let highlightsProbeIndex = 0; // next candidate to try while no working highlights URL
+let lastHighlightsAt = null;
+let lastHighlightsCount = 0;
+let lastHighlightsError = null;
 
 // One entry per live match tab, keyed by eventId (from the fullMarket URL).
 // {
@@ -485,6 +641,16 @@ async function openMatchTab(url, opts = {}) {
     lastGood: null, consecutiveFailures: 0,
     lastPushedJson: null, lastPushAt: null, lastPushOk: null,
     lastPushError: null, lastPushAttemptAt: 0,
+    // v1.2.9 reliability per-tab state:
+    nextPushAttemptAt: 0, // PUSH_INTERVAL_MS gate + 5xx backoff deadline
+    pushBackoffMs: 0, // current exponential backoff (0 = none)
+    lastSnapshotJson: null, // last snapshot comparable (frozen detection)
+    lastChangeAt: 0, // when the snapshot last CHANGED (frozen detection)
+    frozen: false, // set when reloaded for being byte-identical >10 min
+    lastFrozenAt: null,
+    emptySince: null, // first ms the tab scraped empty (circuit breaker)
+    circuitBroken: false, // 1/s reload loop stopped for this tab
+    circuitBrokenAt: null,
     sectionsKey: null, lastSummaryLogAt: 0,
     lastFailDiag: null, lastFailDiagKey: null, lastFailDiagLogAt: 0, // v1.2.6 failure diagnostics
     isSeed: !!opts.isSeed,
@@ -556,6 +722,7 @@ function scheduleReconnect() {
       // and the seed match tab; discovery will re-open the rest.
       listPage = null;
       upcomingPage = null;
+      highlightsPage = null;
       matchTabs.clear();
       await ensureListPage();
       const seed = await openMatchTab(TARGET_URL, { isSeed: true });
@@ -1375,9 +1542,12 @@ function slugify(s) {
 // valid matchKey instead of being unpushable. Parenthesised suffixes
 // like " (V)" are display badges, not part of the team name, so they are
 // stripped; anything after " - " is a status suffix, also stripped.
+// v1.2.9: the Highlights list writes teams with " v " ("South Africa v
+// Bangladesh"), so "vs" and " v " both split. A team name never contains
+// a standalone " v ".
 function parseTitleTeams(title) {
   if (typeof title !== 'string') return null;
-  const parts = title.split(/\s+vs\s+/i);
+  const parts = title.split(/\s+(?:vs|v)\s+/i);
   if (parts.length < 2) return null;
   const clean = (s) => String(s || '')
     .replace(/\s*\([^)]*\)\s*$/, '')
@@ -1703,15 +1873,381 @@ async function scrapeMatchPage(entry) {
   return buildSnapshot(raw, entry.title, entry.sport);
 }
 
+// ---------------------------------------------------------------------------
+// v1.2.9 — Highlights (F/B/P gate) + push identity + reliability helpers
+// ---------------------------------------------------------------------------
+
+// Next push seq for a matchKey: monotonically increasing per match,
+// starting at 1, +1 per push ATTEMPT (a failed attempt still consumes
+// its seq — the backend must see a strictly increasing stream).
+function nextSeq(matchKey) {
+  const n = (pushSeqByMatchKey.get(matchKey) || 0) + 1;
+  pushSeqByMatchKey.set(matchKey, n);
+  return n;
+}
+
+// The market flags for a matchKey, from the last Highlights read.
+// observed=true ONLY when that match's Highlights row was actually
+// read; otherwise all three flags are false and observed=false —
+// flags are NEVER invented.
+function marketFlagsFor(matchKey) {
+  const f = highlightsFlagsByMatchKey.get(matchKey);
+  if (f) return { fancy: !!f.fancy, bookmaker: !!f.bookmaker, premium: !!f.premium, observed: true };
+  return { fancy: false, bookmaker: false, premium: false, observed: false };
+}
+
+// F/B/P GATE (owner rule 1 Dec 08:07–08:10, FINAL): a match qualifies
+// ONLY when it carries BOTH Fancy AND Bookmaker; Premium is optional.
+// F-only, B-only, P-only and F+P-without-B do NOT qualify.
+function fbpQualified(flags) {
+  return !!flags && !!flags.fancy && !!flags.bookmaker;
+}
+
+// The comparable form of a snapshot for change detection: everything
+// that counts as "the market changed" (incl. marketFlags — a flags
+// change alone must push), minus the volatile fields (updatedAt, and
+// the per-attempt seq / instanceId / version, which are added at send
+// time and must never make a snapshot look "changed").
+function snapshotComparable(data) {
+  return JSON.stringify({ ...data, marketFlags: marketFlagsFor(data.matchKey), updatedAt: undefined });
+}
+
+// Clock skew (pure): PC clock minus backend clock, in ms, from the
+// backend's Date response header. null when the header is absent or
+// unparseable. |skew| > CLOCK_SKEW_WARN_MS warns loudly (see
+// fetchBackendEvents).
+function computeClockSkew(dateHeader, nowMs) {
+  if (!dateHeader) return null;
+  const t = Date.parse(dateHeader);
+  if (Number.isNaN(t)) return null;
+  return (typeof nowMs === 'number' ? nowMs : Date.now()) - t;
+}
+
+// POST /api/reload auth (pure): the shared secret comes from env
+// RELOAD_TOKEN. Unset token => refuse ALWAYS (401) — an
+// unauthenticated reload is never accepted, even on a home PC.
+function isReloadAuthorized(req) {
+  if (!RELOAD_TOKEN) return false;
+  const h = req && req.headers
+    ? (req.headers['x-reload-token'] || req.headers['X-Reload-Token'])
+    : null;
+  return typeof h === 'string' && h.length > 0 && h === RELOAD_TOKEN;
+}
+
+// Failed-push durability (v1.2.9): append one JSON line per failed
+// push — timestamp, match, seq, reason, status, full snapshot — to an
+// append-only local log, so a CBVS audit can reconstruct the feed
+// across a backend outage. Rotates at FAILED_PUSH_LOG_MAX_BYTES.
+// filePath / maxBytes are test hooks; production uses the defaults.
+function logFailedPush({ matchKey, eventId, seq, reason, status, snapshot, filePath, maxBytes }) {
+  const file = filePath || FAILED_PUSH_LOG_PATH;
+  // Tests must not write to the repo tree: without an explicit file
+  // (FAILED_PUSH_LOG_FILE env, or the filePath test hook) a test-env
+  // call only bumps the counters. test-v129.cjs sets
+  // FAILED_PUSH_LOG_FILE to a tmp file, so its log assertions still
+  // exercise the real write path.
+  if (process.env.NODE_ENV === 'test' && !filePath && !process.env.FAILED_PUSH_LOG_FILE) {
+    failedPushCount += 1;
+    lastFailedPushAt = new Date().toISOString();
+    lastFailedPushReason = reason || null;
+    return;
+  }
+  const line = JSON.stringify({
+    ts: new Date().toISOString(),
+    matchKey: matchKey || null,
+    eventId: eventId || null,
+    seq: seq === undefined || seq === null ? null : seq,
+    reason: reason || null,
+    status: status === undefined || status === null ? null : status,
+    snapshot: snapshot || null,
+  }) + '\n';
+  try {
+    const limit = maxBytes === undefined ? FAILED_PUSH_LOG_MAX_BYTES : maxBytes;
+    try {
+      const st = fs.statSync(file);
+      if (st.size + Buffer.byteLength(line) > limit) {
+        try { fs.renameSync(file, file + '.1'); } catch (_) { /* keep appending */ }
+      }
+    } catch (_) { /* file does not exist yet — fine */ }
+    fs.appendFileSync(file, line);
+    failedPushCount += 1;
+    lastFailedPushAt = new Date().toISOString();
+    lastFailedPushReason = reason || null;
+  } catch (err) {
+    console.warn('[scraper] could not write failed-push log:', err.message);
+  }
+}
+
+// Frozen-tab detection (pure-ish: mutates the entry's tracking fields).
+// Call with each fresh snapshot's comparable JSON. Returns true when
+// the tab must be reloaded: its snapshot has been byte-identical for
+// longer than frozenMs (default FROZEN_TAB_MS) while the match is in
+// play — the SPA websocket is dead or the page JS is hung, and the
+// tab only LOOKS healthy (consecutiveFailures stays 0). On reload the
+// change clock resets, so a genuinely quiet market reloads at most
+// once per frozenMs.
+function frozenTabDue(entry, comparable, nowMs, frozenMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const limit = frozenMs === undefined ? FROZEN_TAB_MS : frozenMs;
+  if (entry.lastSnapshotJson !== comparable) {
+    entry.lastSnapshotJson = comparable;
+    entry.lastChangeAt = now;
+    entry.frozen = false;
+    return false;
+  }
+  if (!entry.lastChangeAt) { entry.lastChangeAt = now; return false; }
+  if (now - entry.lastChangeAt > limit) {
+    entry.frozen = true;
+    entry.lastFrozenAt = now;
+    entry.lastChangeAt = now; // reset at reload time — no reload spam
+    return true;
+  }
+  return false;
+}
+
+// Circuit breaker (pure-ish: mutates the entry's tracking fields).
+// isEmpty = this scrape found no market data (stable-empty page).
+// Returns 'ok' | 'tripped' | 'broken' | 'reprobe':
+//   'tripped' — empty for longer than breakerMs: stop the 1/s reload
+//     loop for this tab (caller logs once + surfaces structure-changed).
+//   'broken'  — still tripped, keep skipping.
+//   'reprobe' — reprobeMs passed since the trip: try once more.
+// A successful scrape clears the empty clock (caller passes false).
+function updateCircuitBreaker(entry, isEmpty, nowMs, breakerMs, reprobeMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  const bMs = breakerMs === undefined ? CIRCUIT_BREAKER_MS : breakerMs;
+  const rMs = reprobeMs === undefined ? CIRCUIT_BREAKER_REPROBE_MS : reprobeMs;
+  if (entry.circuitBroken) {
+    if (now - (entry.circuitBrokenAt || 0) > rMs) {
+      entry.circuitBroken = false;
+      entry.circuitBrokenAt = null;
+      entry.emptySince = null;
+      return 'reprobe';
+    }
+    return 'broken';
+  }
+  if (!isEmpty) { entry.emptySince = null; return 'ok'; }
+  if (!entry.emptySince) { entry.emptySince = now; return 'ok'; }
+  if (now - entry.emptySince > bMs) {
+    entry.circuitBroken = true;
+    entry.circuitBrokenAt = now;
+    return 'tripped';
+  }
+  return 'ok';
+}
+
+// Scheduled-restart decision (pure). Returns true when the browser
+// may be restarted now, 'defer' when the interval has elapsed but a
+// scrape tick is in flight or a tab is opening (retry shortly —
+// never restart mid-scrape), false when the interval has not elapsed
+// or restarts are disabled (intervalMs <= 0).
+function shouldRestartBrowser(state, nowMs) {
+  const now = typeof nowMs === 'number' ? nowMs : Date.now();
+  if (!state || typeof state.intervalMs !== 'number' || state.intervalMs <= 0) return false;
+  if (now - (state.lastRestartAt || 0) < state.intervalMs) return false;
+  if (state.scrapeLoopRunning) return 'defer';
+  if ((state.openingTabs || 0) > 0) return 'defer';
+  return true;
+}
+
+// --- Highlights list parsing (v1.2.9, F/B/P gate) ------------------------
+// The Highlights rows show icon squares with letters F (green),
+// B (blue), P (orange) next to the time + team names. In flattened
+// innerText a row reads like one of:
+//   "F B P 13:30 / South Africa v Bangladesh"   (one line)
+//   "F B P" / "13:30" / "South Africa v Bangladesh"   (three lines)
+//   "13:30" / "South Africa v Bangladesh"        (no icons — unflagged)
+//   "South Africa v Bangladesh"                  (no icons, no time)
+// extractHighlightsRows(innerText) is PURE (Node-side, unit-tested in
+// test-v129.cjs with stubbed innerText) — the discovery code reads the
+// page's innerText with one tiny evaluate and parses it here, in the
+// same text-anchored style as extractMatchLinks. Rows with NO icons
+// are recorded as unflagged (all false, observed=true) — "no icons"
+// is a real observation, not a missing row.
+// UNVERIFIED: the reference site is IP-blocked from here, so the real
+// Highlights DOM order is unknown — the parser accepts icons/time/
+// teams in any order and on shared or separate lines, and a real
+// page-text dump from the owner's PC must confirm it after first run.
+function extractHighlightsRows(innerText) {
+  const rows = [];
+  const lines = String(innerText || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const TIME_RE = /^(today|tomorrow|yesterday)?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AP]\.?M\.?)?/i;
+  const SECTION_HEADING = /^(cricket|soccer|football|tennis|highlights|in-play|in play|upcoming|live|all)$/i;
+  const parseIcons = (s) => {
+    const letters = String(s || '').replace(/[\s,]+/g, '');
+    if (!/^[FBP]{1,3}$/i.test(letters)) return null;
+    const up = letters.toUpperCase();
+    return { fancy: up.includes('F'), bookmaker: up.includes('B'), premium: up.includes('P') };
+  };
+  const parseTime = (s) => {
+    const m = TIME_RE.exec(String(s || '').trim());
+    return m ? m[0].trim() : null;
+  };
+  const parseTeams = (s) => {
+    const m = /^(.+?)\s+(?:vs|v)\s+(.+)$/i.exec(String(s || '').trim());
+    if (!m) return null;
+    const home = m[1].trim();
+    const away = m[2].trim();
+    if (home.length < 2 || away.length < 2 || home.length > 45 || away.length > 45) return null;
+    return { home, away };
+  };
+  const isTeamLine = (s) => !!parseTeams(s);
+  const mergeIcons = (a, b) => {
+    if (!a) return b;
+    if (!b) return a;
+    return { fancy: a.fancy || b.fancy, bookmaker: a.bookmaker || b.bookmaker, premium: a.premium || b.premium };
+  };
+  const emit = (teams, icons, time) => {
+    rows.push({
+      home: teams.home, away: teams.away,
+      fancy: !!(icons && icons.fancy),
+      bookmaker: !!(icons && icons.bookmaker),
+      premium: !!(icons && icons.premium),
+      startLabel: time || null,
+    });
+  };
+  let pendingIcons = null;
+  let pendingTime = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    // (a) icons + time + teams on one line: "F B P 13:30 South Africa v Bangladesh"
+    let m = /^([FBP](?:[\s,]+[FBP])*)\s+(\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AP]\.?M\.?)?)\s+(.+)$/i.exec(line);
+    if (m) {
+      const teams = parseTeams(m[3]);
+      if (teams) { emit(teams, parseIcons(m[1]), m[2].trim()); pendingIcons = null; pendingTime = null; continue; }
+    }
+    // (b) time + teams on one line: "13:30 South Africa v Bangladesh"
+    //     (or "Tomorrow 13:30 South Africa v Bangladesh")
+    m = /^((?:today|tomorrow|yesterday)?\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AP]\.?M\.?)?)\s+(.+)$/i.exec(line);
+    if (m) {
+      const teams = parseTeams(m[2]);
+      if (teams) { emit(teams, pendingIcons, m[1].trim()); pendingIcons = null; pendingTime = null; continue; }
+    }
+    // (c) icons + teams on one line (no time): "F B South Africa v Bangladesh"
+    m = /^([FBP](?:[\s,]+[FBP])*)\s+(.+)$/i.exec(line);
+    if (m) {
+      const teams = parseTeams(m[2]);
+      if (teams) { emit(teams, parseIcons(m[1]), pendingTime); pendingIcons = null; pendingTime = null; continue; }
+    }
+    // (d) icons + time, no teams yet: "F B P 13:30" — pending for the team line.
+    m = /^([FBP](?:[\s,]+[FBP])*)\s+(\d{1,2}:\d{2}.*)$/i.exec(line);
+    if (m) {
+      pendingIcons = mergeIcons(pendingIcons, parseIcons(m[1]));
+      pendingTime = m[2].trim();
+      continue;
+    }
+    // (e) icon-only line: "F B P" / "FB" / "F" — pending for the team line.
+    const iconsOnly = parseIcons(line);
+    if (iconsOnly) { pendingIcons = mergeIcons(pendingIcons, iconsOnly); continue; }
+    // (f) time-only line: "13:30" / "Tomorrow 13:30" — pending.
+    const timeOnly = parseTime(line);
+    if (timeOnly && line.length <= timeOnly.length + 2) { pendingTime = timeOnly; continue; }
+    // (g) team-only line: "South Africa v Bangladesh" — flush the row.
+    const teams = parseTeams(line);
+    if (teams) {
+      emit(teams, pendingIcons, pendingTime);
+      pendingIcons = null; pendingTime = null;
+      // Icons/time can also TRAIL the team line ("… v …" then "F B"
+      // then "13:30"). A trailing GROUP is an optional icon line +
+      // an optional time line — attach it ONLY when the line after
+      // the group is NOT another team line. Otherwise the group is
+      // the NEXT row's LEADING icons/time (the common three-line
+      // layout: icons, time, teams) and must be left pending for it.
+      // Attaching per-line (instead of per-group) misattributes the
+      // next row's icons to this row.
+      let j = i + 1;
+      let gIcons = null;
+      let gTime = null;
+      if (j < lines.length) {
+        const nxIcons = parseIcons(lines[j]);
+        if (nxIcons) { gIcons = nxIcons; j += 1; }
+      }
+      if (j < lines.length) {
+        const nxTime = parseTime(lines[j]);
+        if (nxTime && lines[j].length <= nxTime.length + 2) { gTime = nxTime; j += 1; }
+      }
+      if ((gIcons || gTime) && !(j < lines.length && isTeamLine(lines[j]))) {
+        const row = rows[rows.length - 1];
+        if (gIcons) {
+          row.fancy = row.fancy || gIcons.fancy;
+          row.bookmaker = row.bookmaker || gIcons.bookmaker;
+          row.premium = row.premium || gIcons.premium;
+        }
+        if (gTime) row.startLabel = row.startLabel || gTime;
+        i = j - 1;
+      }
+      continue;
+    }
+    // (h) section heading ("Cricket", "Highlights", …) — pending icons
+    // cannot belong to a row past a heading; drop them, never misattach.
+    if (SECTION_HEADING.test(line)) { pendingIcons = null; pendingTime = null; continue; }
+    // (i) anything else (league names, counts, …) — leave pending alone.
+  }
+  // Dedupe: the same fixture can appear under two sections.
+  const seen = new Set();
+  return rows.filter((r) => {
+    const k = `${slugify(r.home)}-vs-${slugify(r.away)}`;
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
+
+// Join Highlights text rows to fullMarket links (v1.2.9). Team names
+// come from the row's link text (extractMatchLinks) — icons join to
+// links by row order/position, with a team-slug match preferred when
+// the two lists differ in length (a row with no link has no tab to
+// open, so it is dropped; a link with no row simply stays unflagged).
+// Returns [{ eventId, url, title, sport, home, away, fancy, bookmaker,
+// premium, startLabel, observed: true }].
+function joinHighlightsRows(links, textRows) {
+  const out = [];
+  const usedLinkIdx = new Set();
+  const linkKey = (link) => {
+    const t = parseTitleTeams(link.title || '');
+    return t ? `${slugify(t.home)}-vs-${slugify(t.away)}` : null;
+  };
+  (textRows || []).forEach((row, ri) => {
+    const key = `${slugify(row.home)}-vs-${slugify(row.away)}`;
+    let link = null;
+    let linkIdx = -1;
+    for (let i = 0; i < (links || []).length; i += 1) {
+      if (usedLinkIdx.has(i)) continue;
+      if (linkKey(links[i]) === key) { link = links[i]; linkIdx = i; break; }
+    }
+    if (!link && ri < (links || []).length && !usedLinkIdx.has(ri)) {
+      link = links[ri]; linkIdx = ri;
+    }
+    if (!link) return; // row with no link — no tab to open, flags unusable
+    usedLinkIdx.add(linkIdx);
+    out.push({
+      eventId: link.eventId, url: link.url, title: link.title, sport: link.sport || 'other',
+      home: row.home, away: row.away,
+      fancy: !!row.fancy, bookmaker: !!row.bookmaker, premium: !!row.premium,
+      startLabel: row.startLabel || null, observed: true,
+    });
+  });
+  return out;
+}
+
 // Push one match's fresh snapshot to the Sahara backend when it changed.
 // Throttled to at most once per PUSH_INTERVAL_MS; failures only warn.
 // A heartbeat re-pushes an unchanged snapshot every HEARTBEAT_PUSH_MS so
 // a long match whose odds do not move is not pruned from the backend list.
+// Push identity (v1.2.9, CBVS contract — backend implements the matching
+// side in parallel): every pushed body carries `seq` (per-matchKey
+// monotonic, from 1, +1 per push ATTEMPT), `instanceId` (one UUID per
+// process), `version` (parser version) and `marketFlags` (Highlights
+// F/B/P for that match; observed=false + all false when unobserved —
+// never invented). 4xx = log once, never retry the identical body;
+// 5xx/timeout = retry with exponential backoff (max 60s). A 409 with
+// reason STALE_SEQ + lastSeq resyncs the per-match seq to lastSeq and
+// does NOT retry that body.
 async function pushToBackend(entry, data) {
   // Compare WITHOUT updatedAt — it changes every scrape, so comparing the
   // raw JSON would "change" every second and push constantly. Only a real
-  // market change should push.
-  const comparable = JSON.stringify({ ...data, updatedAt: undefined });
+  // market change (or a flags change) should push.
+  const comparable = snapshotComparable(data);
   const now = Date.now();
   const changed = comparable !== entry.lastPushedJson;
   const heartbeatDue = entry.lastPushAt
@@ -1729,15 +2265,26 @@ async function pushToBackend(entry, data) {
     console.warn(`[scraper] skip push (${entry.eventId}): no team names parsed, matchKey ${data.matchKey === null ? 'null' : data.matchKey} — backend would reject (400)`);
     return;
   }
-  if (now - entry.lastPushAttemptAt < PUSH_INTERVAL_MS) return;
+  // One gate covers both the PUSH_INTERVAL_MS throttle and the 5xx
+  // backoff deadline (nextPushAttemptAt is max(now + 500ms, backoff)).
+  if (now < (entry.nextPushAttemptAt || 0)) return;
   entry.lastPushAttemptAt = now;
+  entry.nextPushAttemptAt = now + PUSH_INTERVAL_MS;
+  const seq = nextSeq(data.matchKey);
+  const body = {
+    ...data,
+    seq,
+    instanceId: INSTANCE_ID,
+    version: SCRAPER_VERSION,
+    marketFlags: marketFlagsFor(data.matchKey),
+  };
   try {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 5000);
     const res = await fetch(`${BACKEND_URL}/api/scraped-rates`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Scraper-Key': SCRAPER_KEY },
-      body: JSON.stringify(data),
+      body: JSON.stringify(body),
       signal: ctrl.signal,
     });
     clearTimeout(timer);
@@ -1746,21 +2293,110 @@ async function pushToBackend(entry, data) {
       entry.lastPushOk = true;
       entry.lastPushError = null;
       entry.lastPushedJson = comparable;
-      console.log(`[scraper] pushed ${data.matchKey || entry.eventId} to backend (${res.status})${heartbeatDue && !changed ? ' [heartbeat]' : ''}`);
-    } else {
-      // The backend body carries the exact reason, e.g.
-      // {"error":"matchKey is required (slug like home-vs-away)"} — the
-      // status alone is unactionable, so capture it (truncated).
-      let bodyText = '';
-      try { bodyText = (await res.text() || '').trim().slice(0, 200); } catch (_) { /* ignore */ }
-      entry.lastPushOk = false;
-      entry.lastPushError = `backend ${res.status}${bodyText ? `: ${bodyText}` : ''}`;
-      console.warn(`[scraper] backend push rejected (${entry.eventId}): ${res.status}${bodyText ? ` ${bodyText}` : ''}`);
+      entry.pushBackoffMs = 0;
+      console.log(`[scraper] pushed ${data.matchKey || entry.eventId} seq=${seq} to backend (${res.status})${heartbeatDue && !changed ? ' [heartbeat]' : ''}`);
+      return;
     }
+    // The backend body carries the exact reason, e.g.
+    // {"error":"matchKey is required (slug like home-vs-away)"} — the
+    // status alone is unactionable, so capture it (truncated).
+    let bodyText = '';
+    try { bodyText = (await res.text() || '').trim().slice(0, 200); } catch (_) { /* ignore */ }
+    // STALE_SEQ resync: the backend already holds a newer seq for this
+    // match (e.g. this process restarted and its counter reset to 1).
+    // Adopt the backend's lastSeq; the NEXT push attempt gets
+    // lastSeq+1. This body is NOT retried.
+    let staleSeq = null;
+    try {
+      const parsed = JSON.parse(bodyText);
+      if (res.status === 409 && parsed && parsed.reason === 'STALE_SEQ' && typeof parsed.lastSeq === 'number') {
+        staleSeq = parsed.lastSeq;
+      }
+    } catch (_) { /* not JSON — not a STALE_SEQ */ }
+    if (staleSeq !== null) {
+      pushSeqByMatchKey.set(data.matchKey, staleSeq);
+      entry.lastPushedJson = comparable;
+      entry.lastPushOk = false;
+      entry.lastPushError = `backend 409 STALE_SEQ (resynced seq to ${staleSeq})`;
+      logFailedPush({ matchKey: data.matchKey, eventId: entry.eventId, seq, reason: 'STALE_SEQ', status: 409, snapshot: body });
+      console.warn(`[scraper] push seq stale (${data.matchKey}): backend lastSeq=${staleSeq} — resynced, body NOT retried`);
+      return;
+    }
+    entry.lastPushOk = false;
+    entry.lastPushError = `backend ${res.status}${bodyText ? `: ${bodyText}` : ''}`;
+    if (res.status >= 400 && res.status < 500) {
+      // 4xx: the identical body will never be accepted — log once and
+      // mark it seen so it is not retried every tick. (The heartbeat
+      // still re-attempts it after HEARTBEAT_PUSH_MS, once — that is a
+      // fresh attempt, and it self-heals if the backend was fixed.)
+      entry.lastPushedJson = comparable;
+      logFailedPush({ matchKey: data.matchKey, eventId: entry.eventId, seq, reason: entry.lastPushError, status: res.status, snapshot: body });
+    } else {
+      // 5xx: retry with exponential backoff — the snapshot is NOT
+      // marked pushed, so the next tick retries after the backoff.
+      entry.pushBackoffMs = Math.min(60000, (entry.pushBackoffMs || 1000) * 2);
+      entry.nextPushAttemptAt = now + Math.max(PUSH_INTERVAL_MS, entry.pushBackoffMs);
+      logFailedPush({ matchKey: data.matchKey, eventId: entry.eventId, seq, reason: entry.lastPushError, status: res.status, snapshot: body });
+    }
+    console.warn(`[scraper] backend push rejected (${entry.eventId}): ${res.status}${bodyText ? ` ${bodyText}` : ''}`);
   } catch (err) {
     entry.lastPushOk = false;
     entry.lastPushError = err.message;
+    entry.pushBackoffMs = Math.min(60000, (entry.pushBackoffMs || 1000) * 2);
+    entry.nextPushAttemptAt = now + Math.max(PUSH_INTERVAL_MS, entry.pushBackoffMs);
+    logFailedPush({ matchKey: data.matchKey, eventId: entry.eventId, seq, reason: err.message, status: null, snapshot: body });
     console.warn(`[scraper] backend push failed (${entry.eventId}):`, err.message);
+  }
+}
+
+// Flags heartbeat (v1.2.9): a lightweight push of a match's Highlights
+// flags for matches that have NO snapshot/tab yet (qualifying upcoming
+// matches). POST /api/scraped-flags with X-Scraper-Key, body
+// {matchKey, home, away, marketFlags, startMs, instanceId, version}.
+// Sent after each Highlights read, at most once per 60s per match —
+// or immediately when the flags changed. Same 5s timeout + failed-push
+// log treatment as snapshots (4xx = mark sent, never retry the
+// identical body; 5xx/timeout = log + leave for the next read).
+// Returns 'sent' | 'throttled' | 'rejected' | 'failed'.
+// NOTE: the backend implements /api/scraped-flags in parallel (CBVS
+// Slice 1); until it lands the endpoint 404s — a 4xx, so the heartbeat
+// is logged once per distinct flags body and never storms.
+async function pushFlagsHeartbeat({ matchKey, home, away, marketFlags, startMs }) {
+  const now = Date.now();
+  const body = { matchKey, home, away, marketFlags, startMs, instanceId: INSTANCE_ID, version: SCRAPER_VERSION };
+  const bodyJson = JSON.stringify(body);
+  const prev = flagsHeartbeatByMatchKey.get(matchKey);
+  if (prev && prev.lastSentJson === bodyJson && now - prev.lastSentAt < FLAGS_HEARTBEAT_MS) {
+    return 'throttled';
+  }
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 5000);
+    const res = await fetch(`${BACKEND_URL}/api/scraped-flags`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Scraper-Key': SCRAPER_KEY },
+      body: bodyJson,
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (res.ok) {
+      flagsHeartbeatByMatchKey.set(matchKey, { lastSentAt: now, lastSentJson: bodyJson });
+      return 'sent';
+    }
+    let bodyText = '';
+    try { bodyText = (await res.text() || '').trim().slice(0, 200); } catch (_) { /* ignore */ }
+    const reason = `flags heartbeat ${res.status}${bodyText ? `: ${bodyText}` : ''}`;
+    logFailedPush({ matchKey, eventId: null, seq: null, reason, status: res.status, snapshot: body });
+    if (res.status >= 400 && res.status < 500) {
+      // 4xx: do not retry the identical body — mark it sent.
+      flagsHeartbeatByMatchKey.set(matchKey, { lastSentAt: now, lastSentJson: bodyJson });
+    }
+    console.warn(`[scraper] flags heartbeat rejected (${matchKey}): ${reason}`);
+    return 'rejected';
+  } catch (err) {
+    logFailedPush({ matchKey, eventId: null, seq: null, reason: err.message, status: null, snapshot: body });
+    console.warn(`[scraper] flags heartbeat failed (${matchKey}):`, err.message);
+    return 'failed';
   }
 }
 
@@ -1787,6 +2423,19 @@ async function scrapeOneMatch(entry) {
       statusDetail = '';
       console.log('[scraper] live — first full-market snapshot captured');
     }
+    // FROZEN TAB (v1.2.9): a live tab whose snapshot is byte-identical
+    // for >10 min looks healthy (failures stay 0) but its SPA feed is
+    // dead — reload it and flag it in /api/health.
+    if (frozenTabDue(entry, snapshotComparable(data), Date.now())) {
+      console.warn(`[scraper] FROZEN TAB (${entry.eventId}): snapshot byte-identical for >10 min while live — reloading tab`);
+      try {
+        if (entry.page && !entry.page.isClosed()) {
+          await entry.page.reload({ waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        }
+      } catch (_) { /* tab is gone; discovery handles it */ }
+    }
+    // A successful scrape clears the circuit-breaker empty clock.
+    updateCircuitBreaker(entry, false, Date.now());
     // Log when the set of found sections changes, plus a 60s summary.
     const secKey = JSON.stringify(data.sectionsFound);
     const now = Date.now();
@@ -1807,6 +2456,16 @@ async function scrapeOneMatch(entry) {
     entry.consecutiveFailures += 1;
     if (err.diag) logFailDiag(entry, err.diag);
     console.warn(`[scraper] scrape failed (${entry.eventId} ${entry.consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}):`, err.message);
+    // CIRCUIT BREAKER (v1.2.9): a tab whose page is stable-empty (no
+    // market data at all) for >10 min means the site structure
+    // changed — stop the 1/s reload loop for this tab, log once, and
+    // surface `structure-changed` in /api/health. It is re-probed once
+    // after 30 min; discovery still closes it when the match ends.
+    const cb = updateCircuitBreaker(entry, /no market data found/.test(err.message), Date.now());
+    if (cb === 'tripped') {
+      console.error(`[scraper] CIRCUIT BREAKER (${entry.eventId}): no market data for >10 min — stopping the 1/s reload loop for this tab (structure-changed); re-probe in 30 min`);
+    }
+    if (entry.circuitBroken) return; // do not reload a broken tab every 3rd failure
     if (entry.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
       // Reload this tab once; discovery drops it if it finished, or
       // re-opens it if it is still listed.
@@ -1831,13 +2490,32 @@ async function scrapeAllLoop() {
   if (scrapeLoopRunning) return;
   scrapeLoopRunning = true;
   try {
-    const entries = [...matchTabs.values()].filter((e) => e.page && !e.page.isClosed());
+    // Circuit-broken tabs are skipped (their 1/s reload loop is
+    // stopped); a breaker past its re-probe time is tried once more.
+    const entries = [...matchTabs.values()].filter((e) => {
+      if (!e.page || e.page.isClosed()) return false;
+      if (e.circuitBroken) {
+        const cb = updateCircuitBreaker(e, true, Date.now());
+        if (cb === 'reprobe') {
+          console.log(`[scraper] circuit breaker re-probe (${e.eventId}) — trying once after 30 min`);
+          return true;
+        }
+        return false;
+      }
+      return true;
+    });
     if (entries.length === 0) {
-      consecutiveFailures += 1;
-      if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES && status !== 'blocked') {
-        status = 'reconnecting';
-        statusDetail = 'no match tabs open';
-        scheduleReconnect();
+      // No scrapeable tabs. Either truly no tabs (reconnect after 3
+      // empty ticks, as before) — or every tab is circuit-broken, in
+      // which case the breaker owns the tab and a reconnect must NOT
+      // fight it (no reload loop, no reconnect storm).
+      if (matchTabs.size === 0) {
+        consecutiveFailures += 1;
+        if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES && status !== 'blocked') {
+          status = 'reconnecting';
+          statusDetail = 'no match tabs open';
+          scheduleReconnect();
+        }
       }
     } else {
       consecutiveFailures = 0;
@@ -1888,6 +2566,33 @@ async function readUpcomingLinks() {
   return readLinksPage(tab, UPCOMING_URLS, idx, 'Upcoming list');
 }
 
+async function ensureHighlightsPage() {
+  if (!highlightsPage || highlightsPage.isClosed()) {
+    highlightsPage = await newTab();
+  }
+  return highlightsPage;
+}
+
+// Read the Highlights list tab (v1.2.9, F/B/P gate). Returns
+// { links, textRows, joined, idx }: fullMarket links (with sport
+// sections, via extractMatchLinks), the parsed Highlights text rows
+// (icons + time + teams), and the join of the two. The text is parsed
+// Node-side by extractHighlightsRows — the page only hands over its
+// innerText, so no DOM structure is assumed.
+async function readHighlightsLinks() {
+  await ensureBrowser();
+  const tab = await ensureHighlightsPage();
+  const idx = activeHighlightsIndex >= 0 ? activeHighlightsIndex : highlightsProbeIndex % HIGHLIGHTS_URLS.length;
+  const { links } = await readLinksPage(tab, HIGHLIGHTS_URLS, idx, 'Highlights list');
+  let innerText = '';
+  try {
+    innerText = await tab.evaluate(() => (document.body ? document.body.innerText || '' : ''));
+  } catch (_) { innerText = ''; }
+  const textRows = extractHighlightsRows(innerText);
+  const joined = joinHighlightsRows(links, textRows);
+  return { links, textRows, joined, idx };
+}
+
 // Backend fixtures (v1.2.7): GET /sports/events carries the Crex
 // fixtures with startTime/home/away — the pre-start window's clock.
 // A failed fetch reuses the last good list (start times barely
@@ -1900,6 +2605,17 @@ async function fetchBackendEvents() {
     const res = await fetch(`${BACKEND_URL}/sports/events`, { signal: ctrl.signal });
     clearTimeout(timer);
     if (!res.ok) throw new Error(`backend /sports/events ${res.status}`);
+    // CLOCK SKEW (v1.2.9): the pre-start window, heartbeat and
+    // staleness all trust the PC clock. Compare it with the backend's
+    // Date header and warn loudly when it is off by >60s.
+    const skew = computeClockSkew(res.headers && res.headers.get ? res.headers.get('date') : null, Date.now());
+    if (skew !== null) {
+      clockSkewMs = skew;
+      if (Math.abs(skew) > CLOCK_SKEW_WARN_MS) {
+        clockSkewWarnedAt = new Date().toISOString();
+        console.error(`[scraper] CLOCK SKEW WARNING: PC clock differs from backend by ${Math.round(skew / 1000)}s (>60s) — pre-start window / heartbeat / staleness all trust the PC clock; fix the PC clock!`);
+      }
+    }
     const events = await res.json();
     if (!Array.isArray(events)) throw new Error('backend /sports/events did not return an array');
     lastBackendEvents = events;
@@ -1950,22 +2666,32 @@ function isPreStartEligible(startMs, nowMs, windowMs, graceMs) {
 //   backendEvents  — GET /sports/events array, or null (no pre-start)
 //   openEntries    — current tabs: { eventId, url, title, sport,
 //                    openReason, startMs }
-// Returns { wanted, toOpen, toClose, skippedNonCricket }.
+//   highlightsByEventId — (v1.2.9) Map eventId -> { fancy, bookmaker,
+//                    premium, observed } from the Highlights list
+// Returns { wanted, toOpen, toClose, skippedNonCricket, skippedNoFbp }.
 //   wanted             — Map eventId -> { url, title, sport, reason, startMs }
 //   toOpen             — wanted entries with no tab yet
 //   toClose            — open eventIds with no wanted entry
 //   skippedNonCricket  — list rows dropped by the cricket-only gate
+//   skippedNoFbp       — (v1.2.9) upcoming rows dropped by the F/B/P gate
 // A tab is wanted when its match is live, OR it is an upcoming cricket
 // match whose start time is inside the pre-start window, OR it is an
 // already-open tab whose stored start time is still eligible (covers a
 // failed upcoming read, a slow In-Play list, or a delayed start).
 // A match that is neither live nor starting within the window never
 // opens a tab, and a finished match's tab closes.
-function computeWantedTabs({ liveLinks, upcomingLinks, backendEvents, openEntries, nowMs }) {
+// F/B/P GATE (v1.2.9): an upcoming match whose Highlights flags were
+// OBSERVED and are not F+B / F+B+P never opens pre-start. A match with
+// NO observed row keeps the old behaviour — the gate can only judge
+// what was read (a failed Highlights read must not kill pre-start,
+// and the In-Play list still picks the match up when it goes live).
+// The gate never applies to live matches or to already-open tabs.
+function computeWantedTabs({ liveLinks, upcomingLinks, backendEvents, openEntries, nowMs, highlightsByEventId }) {
   const now = nowMs === undefined ? Date.now() : nowMs;
   const startByKey = buildStartTimeMap(backendEvents);
   const wanted = new Map();
   let skippedNonCricket = 0;
+  let skippedNoFbp = 0;
   const startMsFor = (title) => {
     const teams = parseTitleTeams(title);
     if (!teams) return undefined;
@@ -1981,6 +2707,10 @@ function computeWantedTabs({ liveLinks, upcomingLinks, backendEvents, openEntrie
   for (const l of upcomingLinks || []) {
     if (wanted.has(l.eventId)) continue; // already live — live wins
     if (!linkSportAllowed(l)) { skippedNonCricket += 1; continue; }
+    // F/B/P gate: observed + not F+B => no pre-start tab.
+    const flags = (highlightsByEventId && highlightsByEventId.get(l.eventId))
+      || (l.flags ? { ...l.flags, observed: true } : null);
+    if (flags && flags.observed && !fbpQualified(flags)) { skippedNoFbp += 1; continue; }
     const startMs = startMsFor(l.title);
     if (startMs === undefined) continue; // unknown start time — the In-Play list picks it up when it starts
     if (isPreStartEligible(startMs, now)) {
@@ -2004,7 +2734,7 @@ function computeWantedTabs({ liveLinks, upcomingLinks, backendEvents, openEntrie
   const openIds = new Set((openEntries || []).map((e) => e.eventId));
   const toOpen = [...wanted.values()].filter((w) => !openIds.has(w.eventId));
   const toClose = [...openIds].filter((id) => !wanted.has(id));
-  return { wanted, toOpen, toClose, skippedNonCricket };
+  return { wanted, toOpen, toClose, skippedNonCricket, skippedNoFbp };
 }
 
 // Discovery cycle (v1.2.7): re-read the In-Play list AND the Upcoming
@@ -2064,12 +2794,84 @@ async function discoverMatches() {
   }
   const backendEvents = await fetchBackendEvents();
 
-  const { wanted, toOpen, toClose, skippedNonCricket } = computeWantedTabs({
+  // Highlights list (v1.2.9, F/B/P gate): which matches carry Fancy +
+  // Bookmaker (+ Premium). A FAILED read never closes anything — the
+  // flags map keeps its last known rows, pre-start falls back to the
+  // unflagged behaviour, and live tabs keep scraping.
+  let highlightsByEventId = new Map();
+  let highlightsJoined = [];
+  try {
+    const hl = await readHighlightsLinks();
+    highlightsJoined = hl.joined;
+    if (activeHighlightsIndex < 0 && highlightsJoined.length > 0) {
+      activeHighlightsIndex = hl.idx;
+      console.log(`[scraper] Highlights list found at ${HIGHLIGHTS_URLS[hl.idx]} (${highlightsJoined.length} rows)`);
+    }
+    // An empty Highlights read means either a quiet hour or a wrong
+    // list URL — same as the other lists, mark the candidate suspect
+    // and try the next one next cycle.
+    if (highlightsJoined.length === 0) {
+      if (activeHighlightsIndex >= 0) {
+        console.log('[scraper] Highlights list page returned no rows — re-probing candidates');
+        highlightsProbeIndex = activeHighlightsIndex + 1;
+        activeHighlightsIndex = -1;
+      } else {
+        highlightsProbeIndex = hl.idx + 1;
+      }
+    }
+    lastHighlightsAt = new Date().toISOString();
+    lastHighlightsCount = highlightsJoined.length;
+    lastHighlightsError = null;
+    const startByKey = buildStartTimeMap(backendEvents);
+    highlightsFlagsByMatchKey.clear();
+    for (const row of highlightsJoined) {
+      const matchKey = `${slugify(row.home)}-vs-${slugify(row.away)}`;
+      const startMs = startByKey.get(matchKey) ?? null;
+      highlightsFlagsByMatchKey.set(matchKey, {
+        fancy: row.fancy, bookmaker: row.bookmaker, premium: row.premium,
+        observed: true, startMs,
+      });
+      highlightsByEventId.set(row.eventId, {
+        fancy: row.fancy, bookmaker: row.bookmaker, premium: row.premium, observed: true,
+      });
+    }
+    // Flags heartbeat: every QUALIFYING upcoming match, after each
+    // Highlights read (throttled 60s/match, or on change). A match
+    // with no backend fixture yet has no startMs to heartbeat.
+    for (const row of highlightsJoined) {
+      const matchKey = `${slugify(row.home)}-vs-${slugify(row.away)}`;
+      const flags = { fancy: row.fancy, bookmaker: row.bookmaker, premium: row.premium, observed: true };
+      if (!fbpQualified(flags)) continue;
+      const startMs = startByKey.get(matchKey);
+      if (typeof startMs !== 'number') continue;
+      await pushFlagsHeartbeat({ matchKey, home: row.home, away: row.away, marketFlags: flags, startMs })
+        .catch(() => {});
+    }
+  } catch (err) {
+    lastHighlightsError = err.message;
+    console.warn('[scraper] highlights list read failed — F/B/P gate uses last known flags:', err.message);
+  }
+  // Highlights rows are a second source of upcoming links: a match can
+  // be on Highlights before the Upcoming list shows it. Merge by
+  // eventId (Upcoming-list links win on duplicates); the flags map
+  // above is what gates them in computeWantedTabs.
+  if (highlightsJoined.length > 0) {
+    if (!upcomingLinks) upcomingLinks = [];
+    const seenUpcoming = new Set(upcomingLinks.map((l) => l.eventId));
+    for (const row of highlightsJoined) {
+      if (seenUpcoming.has(row.eventId)) continue;
+      seenUpcoming.add(row.eventId);
+      upcomingLinks.push({ url: row.url, eventId: row.eventId, title: row.title, sport: row.sport });
+    }
+  }
+
+  const { wanted, toOpen, toClose, skippedNonCricket, skippedNoFbp } = computeWantedTabs({
     liveLinks,
     upcomingLinks,
     backendEvents,
     openEntries: [...matchTabs.values()],
     nowMs: Date.now(),
+    highlightsByEventId,
   });
 
   // Nothing live and nothing starting soon (e.g. end of the night):
@@ -2116,7 +2918,86 @@ async function discoverMatches() {
     await closeMatchTab(eventId, 'no longer live or starting soon');
   }
   const preStartCount = [...wanted.values()].filter((w) => w.reason === 'pre-start').length;
-  console.log(`[scraper] discovery: ${liveLinks.length} live on list, ${preStartCount} starting soon, ${matchTabs.size} tabs open${skippedNonCricket ? `, ${skippedNonCricket} non-cricket rows skipped` : ''}`);
+  console.log(`[scraper] discovery: ${liveLinks.length} live on list, ${preStartCount} starting soon, ${matchTabs.size} tabs open${skippedNonCricket ? `, ${skippedNonCricket} non-cricket rows skipped` : ''}${skippedNoFbp ? `, ${skippedNoFbp} upcoming rows skipped (no F+B)` : ''}`);
+}
+
+// Resource stats for /api/health (v1.2.9): process memory/CPU, open
+// tab count, and the Chromium JS heap summed across tabs (best
+// effort). Cached 10s so the health endpoint never hammers the
+// browser; refreshed by the healthCheck interval.
+async function refreshResourceStats() {
+  const now = Date.now();
+  if (lastResourceStats && now - lastResourceStatsAt < 10000) return lastResourceStats;
+  const memory = process.memoryUsage();
+  const cpu = process.cpuUsage();
+  let tabs = null;
+  let chromiumJsHeapBytes = null;
+  try {
+    if (browser && browser.isConnected()) {
+      const pages = await browser.pages();
+      tabs = pages.length;
+      let heap = 0;
+      let ok = false;
+      for (const p of pages) {
+        try {
+          const m = await p.metrics();
+          if (typeof m.JSHeapUsedSize === 'number') { heap += m.JSHeapUsedSize; ok = true; }
+        } catch (_) { /* one tab's metrics failing must not fail health */ }
+      }
+      chromiumJsHeapBytes = ok ? heap : null;
+    }
+  } catch (_) { /* best effort — memory/CPU above are still reported */ }
+  lastResourceStats = { memory, cpu, tabs, chromiumJsHeapBytes, at: new Date().toISOString() };
+  lastResourceStatsAt = now;
+  return lastResourceStats;
+}
+
+// Scheduled browser restart (v1.2.9): a long-lived Chromium leaks
+// memory over hours on a home PC. Every BROWSER_RESTART_INTERVAL_MS
+// (default 6h) the browser is closed and rebuilt — but ONLY when no
+// scrape tick is in flight and no tab is opening (shouldRestartBrowser
+// defers otherwise); discovery rebuilds the tabs afterwards, exactly
+// like after a reconnect. Called every 60s by restartTimer.
+async function scheduledBrowserRestart() {
+  if (browserRestartInFlight) return;
+  const decision = shouldRestartBrowser({
+    lastRestartAt: lastBrowserRestartAt,
+    intervalMs: BROWSER_RESTART_INTERVAL_MS,
+    scrapeLoopRunning,
+    openingTabs: [...matchTabs.values()].filter((e) => e.status === 'opening').length,
+  }, Date.now());
+  if (decision === false) return;
+  if (decision === 'defer') {
+    // A scrape tick is in flight (or a tab is opening) — retry in 30s,
+    // never restart mid-scrape.
+    setTimeout(() => { scheduledBrowserRestart().catch(() => {}); }, 30000);
+    return;
+  }
+  browserRestartInFlight = true;
+  console.log('[scraper] scheduled browser restart — closing browser, discovery rebuilds tabs');
+  try {
+    listPage = null;
+    upcomingPage = null;
+    highlightsPage = null;
+    matchTabs.clear();
+    if (browser) await browser.close().catch(() => {});
+    browser = null;
+    lastBrowserRestartAt = Date.now();
+    nextBrowserRestartAt = lastBrowserRestartAt + BROWSER_RESTART_INTERVAL_MS;
+    await ensureBrowser();
+    await ensureListPage();
+    const seed = await openMatchTab(TARGET_URL, { isSeed: true });
+    if (seed) seedEventId = seed.eventId;
+    status = 'live';
+    console.log('[scraper] scheduled browser restart done — seed tab open, discovery rebuilds the rest');
+  } catch (err) {
+    console.error('[scraper] scheduled browser restart failed:', err.message);
+    status = 'reconnecting';
+    statusDetail = err.message;
+    scheduleReconnect();
+  } finally {
+    browserRestartInFlight = false;
+  }
 }
 
 // Periodic health check: browser + list tab still responsive? If not,
@@ -2126,6 +3007,7 @@ async function healthCheck() {
     await ensureBrowser();
     const tab = await ensureListPage();
     await tab.evaluate(() => document.title);
+    await refreshResourceStats().catch(() => {});
   } catch (err) {
     console.error('[scraper] health check failed:', err.message);
     status = 'reconnecting';
@@ -2279,12 +3161,17 @@ app.get('/api/get-all-rates', (req, res) => {
 });
 
 // GET /api/health — status for monitoring / uptime checks.
-app.get('/api/health', (req, res) => {
+// healthPayload() builds the object (also used by tests); the route
+// refreshes the cached resource stats first.
+function healthPayload() {
   const primary = primaryEntry();
-  res.json({
+  const res = lastResourceStats;
+  return {
     ok: status === 'live',
     status,
     detail: statusDetail,
+    version: SCRAPER_VERSION, // v1.2.9: parser version
+    instanceId: INSTANCE_ID, // v1.2.9: one UUID per process lifetime
     target: TARGET_URL,
     matches: {
       total: matchTabs.size,
@@ -2302,6 +3189,14 @@ app.get('/api/health', (req, res) => {
       preStartTabs: [...matchTabs.values()].filter((e) => e.openReason === 'pre-start').length,
       backendEventsAt: lastBackendEventsAt,
       backendEventsError: lastBackendEventsError,
+      // v1.2.9: Highlights list + F/B/P gate + frozen tabs + circuit breaker
+      highlightsUrl: activeHighlightsIndex >= 0 ? HIGHLIGHTS_URLS[activeHighlightsIndex] : null,
+      lastHighlightsAt,
+      lastHighlightsCount,
+      lastHighlightsError,
+      highlightsObservedMatches: highlightsFlagsByMatchKey.size,
+      frozenTabs: [...matchTabs.values()].filter((e) => e.frozen).map((e) => e.eventId),
+      structureChanged: [...matchTabs.values()].filter((e) => e.circuitBroken).map((e) => e.eventId),
     },
     lastSnapshotAt: primary && primary.lastGood ? primary.lastGood.at : null,
     consecutiveFailures,
@@ -2312,11 +3207,47 @@ app.get('/api/health', (req, res) => {
       lastPushOk: primary ? primary.lastPushOk : null,
       lastPushError: primary ? primary.lastPushError : null,
     },
-  });
+    // v1.2.9: clock skew vs backend (null until the first events fetch)
+    clockSkewMs,
+    clockSkewWarnedAt,
+    // v1.2.9: memory/CPU monitoring
+    resources: res
+      ? { memory: res.memory, cpu: res.cpu, tabs: res.tabs, chromiumJsHeapBytes: res.chromiumJsHeapBytes, at: res.at }
+      : { memory: process.memoryUsage(), cpu: process.cpuUsage(), tabs: null, chromiumJsHeapBytes: null, at: null },
+    // v1.2.9: scheduled browser restart
+    browserRestart: {
+      intervalMs: BROWSER_RESTART_INTERVAL_MS,
+      lastRestartAt: new Date(lastBrowserRestartAt).toISOString(),
+      nextRestartAt: new Date(nextBrowserRestartAt).toISOString(),
+    },
+    // v1.2.9: failed-push durability
+    failedPushes: {
+      logFile: FAILED_PUSH_LOG_PATH,
+      count: failedPushCount,
+      lastAt: lastFailedPushAt,
+      lastReason: lastFailedPushReason,
+    },
+    reloadAuth: RELOAD_TOKEN ? 'configured' : 'not-configured',
+  };
+}
+app.get('/api/health', async (req, res) => {
+  await refreshResourceStats().catch(() => {});
+  res.json(healthPayload());
 });
 
 // POST /api/reload — force a page reload (admin/manual recovery).
+// v1.2.9: authenticated — requires the X-Reload-Token header matching
+// env RELOAD_TOKEN. If RELOAD_TOKEN is unset, reloads are refused
+// with 401 (never accept an unauthenticated reload).
 app.post('/api/reload', (req, res) => {
+  if (!isReloadAuthorized(req)) {
+    return res.status(401).json({
+      ok: false,
+      error: RELOAD_TOKEN
+        ? 'unauthorized — X-Reload-Token header required'
+        : 'reload auth not configured (set RELOAD_TOKEN)',
+    });
+  }
   scheduleReconnect();
   res.json({ ok: true, status: 'reload scheduled' });
 });
@@ -2326,11 +3257,14 @@ app.post('/api/reload', (req, res) => {
 // ---------------------------------------------------------------------------
 
 async function boot() {
-  console.log('[scraper] starting — target:', TARGET_URL);
+  console.log(`[scraper] starting v${SCRAPER_VERSION} (instance ${INSTANCE_ID}) — target:`, TARGET_URL);
   console.log('[scraper] In-Play list candidates:', INPLAY_URLS.join(' | '));
   console.log('[scraper] Upcoming list candidates:', UPCOMING_URLS.join(' | '));
-  console.log(`[scraper] pre-start window: ${PRE_START_WINDOW_MS / 60000} min before start, ${PRE_START_GRACE_MS / 60000} min grace (cricket only)`);
+  console.log('[scraper] Highlights list candidates:', HIGHLIGHTS_URLS.join(' | '));
+  console.log(`[scraper] pre-start window: ${PRE_START_WINDOW_MS / 60000} min before start, ${PRE_START_GRACE_MS / 60000} min grace (cricket only, F+B gate)`);
+  console.log(`[scraper] scheduled browser restart every ${BROWSER_RESTART_INTERVAL_MS / 3600000}h; frozen-tab ${FROZEN_TAB_MS / 60000} min; circuit breaker ${CIRCUIT_BREAKER_MS / 60000} min`);
   console.log('[scraper] push backend:', BACKEND_URL);
+  console.log(`[scraper] reload auth: ${RELOAD_TOKEN ? 'configured (X-Reload-Token required)' : 'NOT configured — POST /api/reload refuses with 401 until RELOAD_TOKEN is set'}`);
   try {
     await ensureBrowser();
     // Seed match first (v2 single-match fallback): even if the In-Play
@@ -2347,13 +3281,17 @@ async function boot() {
   }
 
   // Scrape loop (setTimeout chain inside scrapeAllLoop) + discovery +
-  // health check. Discovery runs immediately, then every interval.
+  // health check + scheduled browser restart. Discovery runs
+  // immediately, then every interval.
   scrapeAllLoop();
   discoverMatches();
   discoveryTimer = setInterval(() => {
     discoverMatches().catch((err) => console.warn('[scraper] discovery error:', err.message));
   }, DISCOVERY_INTERVAL_MS);
   healthTimer = setInterval(healthCheck, HEALTH_CHECK_MS);
+  restartTimer = setInterval(() => {
+    scheduledBrowserRestart().catch((err) => console.warn('[scraper] scheduled restart error:', err.message));
+  }, 60000);
 
   app.listen(PORT, () => {
     console.log(`[scraper] API listening on :${PORT}`);
@@ -2364,14 +3302,18 @@ async function boot() {
   });
 }
 
-process.on('SIGINT', async () => {
-  console.log('[scraper] shutting down…');
+async function shutdown(signal) {
+  console.log(`[scraper] shutting down (${signal})…`);
   clearTimeout(scrapeTimer);
   clearInterval(discoveryTimer);
   clearInterval(healthTimer);
+  clearInterval(restartTimer);
   if (browser) await browser.close().catch(() => {});
   process.exit(0);
-});
+}
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 if (require.main === module) boot();
 
@@ -2389,6 +3331,18 @@ if (process.env.NODE_ENV === 'test') {
     isPreStartEligible, buildStartTimeMap, computeWantedTabs, // v1.2.7 pre-start window
     isNonCricketSport, linkSportAllowed, // v1.2.7 cricket-only gate
     PRE_START_WINDOW_MS, PRE_START_GRACE_MS,
+    // v1.2.9 push identity + Highlights F/B/P gate + reliability
+    SCRAPER_VERSION, INSTANCE_ID, RELOAD_TOKEN,
+    extractHighlightsRows, joinHighlightsRows, fbpQualified,
+    marketFlagsFor, snapshotComparable, nextSeq, pushFlagsHeartbeat,
+    logFailedPush, computeClockSkew, isReloadAuthorized,
+    frozenTabDue, updateCircuitBreaker, shouldRestartBrowser,
+    healthPayload, HIGHLIGHTS_URLS,
+    FROZEN_TAB_MS, CIRCUIT_BREAKER_MS, CIRCUIT_BREAKER_REPROBE_MS,
+    FLAGS_HEARTBEAT_MS, FAILED_PUSH_LOG_PATH,
+    _seqMap: pushSeqByMatchKey, // test visibility (per-matchKey seq)
+    _flagsMap: highlightsFlagsByMatchKey, // test visibility (Highlights flags)
+    _flagsHeartbeatMap: flagsHeartbeatByMatchKey,
     _setBrowser: (b) => { browser = b; },
   };
 }
