@@ -244,7 +244,23 @@ const realdata = createRealDataPoller({
   // loop for 8-22 s (admin panel stuck on "loading"). The chunked
   // variant plans the same work but executes one offer per setImmediate
   // tick, so HTTP/WS keep flowing; end state is identical.
-  onPoll: () => exchange.refreshBotLiquidityChunked(db, liveStore, changeBalance),
+  // DISABLED BY DEFAULT (1 Dec 2026 ~10:40, live outage): even chunked,
+  // one offer costs ~17 sequential Turso round-trips, and when Turso
+  // latency spikes to 1-2 s per round-trip a single chunk blocks the
+  // loop for 17-34 s — measured live: the backend went from fast
+  // (0.4-0.9 s) to flapping dead (every request timing out at 10-30 s)
+  // from ~05:35 UTC, with only brief 1.6 s windows between bursts.
+  // Resting bot offers keep their last prices (the book thins, it does
+  // not empty) and bet integrity is unaffected: user offers are still
+  // verified against the CURRENT scraped snapshot and runMatching
+  // re-validates the resting price, so a stale bot price can never
+  // fill. Re-enable by setting SAHARA_BOT_REFRESH=1 (Railway env) —
+  // the durable fix is an async/batched refresh that never uses the
+  // blocking sync facade on a timer (see exchange.js).
+  onPoll: () => {
+    if (process.env.SAHARA_BOT_REFRESH !== '1') return;
+    exchange.refreshBotLiquidityChunked(db, liveStore, changeBalance);
+  },
   // BALL-BY-BALL LAG FIX (1 Dec 2026): the moment a poll sees a live
   // score/balls change, push it over the WebSocket so the market page
   // re-renders in ~1 s instead of waiting for its 30 s poll. `livePush`
@@ -2609,6 +2625,7 @@ if (require.main === module) {
     if (process.env.SAHARA_REAL !== '0') {
       realdata.start();
       console.log('Real cricket data poller started (Crex live-score feed, 30s poll, demo odds model).');
+      console.log(`[exchange] bot refresh ${process.env.SAHARA_BOT_REFRESH === '1' ? 'ENABLED (SAHARA_BOT_REFRESH=1)' : 'DISABLED (set SAHARA_BOT_REFRESH=1 to re-enable)'} — see onPoll in server/index.js.`);
     }
   });
 }
