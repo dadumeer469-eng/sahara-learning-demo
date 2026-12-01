@@ -89,43 +89,60 @@ pruned by mistake. `ageSec` still tells you how fresh each item is.
         "team": "Abu Dhabi Knight Riders",
         "back": { "price": 3.75, "amount": "18,633" }, // amount: raw string as displayed ("3.15M" style) | null
         "lay": { "price": 3.85, "amount": "650" },
-        "suspended": false
+        "suspended": false,
+        "ballRunning": false
       },
       {
         "team": "MI Emirates",
         "back": { "price": 1.35, "amount": "3.15M" },
         "lay": { "price": 1.36, "amount": "50,955" },
-        "suspended": false
+        "suspended": false,
+        "ballRunning": false
       }
       // price: number | null. When a side is suspended, back AND lay are
-      // null and suspended is true.
+      // null and suspended is true. When a ball is in play, back AND lay
+      // are null and ballRunning is true (scraper v1.2.4) — the backend
+      // treats ballRunning exactly like suspended (no bets while set).
+      // Old snapshots have no ballRunning field: treat missing as false.
     ]
   },
 
   "bookmaker": {
     "title": "Bookmaker Market | Zero Commission", // string | null, the heading line
     "selections": [
-      { "team": "Abu Dhabi Knight Riders", "back": null, "lay": null, "suspended": true },
-      { "team": "MI Emirates", "back": { "price": 32.5, "amount": null }, "lay": { "price": 34, "amount": null }, "suspended": false }
+      { "team": "Abu Dhabi Knight Riders", "back": null, "lay": null, "suspended": true, "ballRunning": false },
+      { "team": "MI Emirates", "back": { "price": 32.5, "amount": null }, "lay": { "price": 34, "amount": null }, "suspended": false, "ballRunning": false }
       // Bookmaker prices have NO amounts on the reference page, so amount
       // is always null here. (A later screenshot of the same match showed
       // 34.5 / 36 — prices move; the shape is unchanged.)
+      // ballRunning: same meaning as in Match Odds (scraper v1.2.4).
     ]
   },
 
   "fancy": [                                   // array, EVERY row on the page, may be []
-    { "name": "20 Over ADKR", "no": { "price": 156, "amount": "100" }, "yes": { "price": 157, "amount": "100" }, "result": null },
-    { "name": "17 Over ADKR", "no": { "price": 118, "amount": "100" }, "yes": { "price": 119, "amount": "100" }, "result": null },
-    { "name": "16.3 Over ADKR", "no": { "price": 116, "amount": "100" }, "yes": { "price": 117, "amount": "100" }, "result": null },
-    { "name": "6th Wkt ADKR Run Bhav", "no": { "price": 109, "amount": "14" }, "yes": { "price": 109, "amount": "9" }, "result": null },
-    { "name": "Moeen Ali Run Bhav", "no": { "price": 44, "amount": "15" }, "yes": { "price": 44, "amount": "10" }, "result": null },
-    { "name": "A Russell Run Bhav", "no": { "price": 8, "amount": "12" }, "yes": { "price": 8, "amount": "8" }, "result": null },
-    { "name": "6th Wkt Caught Out ADKR @ 1", "no": { "price": 1, "amount": "45" }, "yes": { "price": 1, "amount": "30" }, "result": null },
-    { "name": "18th Over Runs Only ADKR", "no": { "price": 11, "amount": "115" }, "yes": { "price": 11, "amount": "85" }, "result": null },
-    { "name": "LAMBI TOTAL ODD ADKR", "no": { "price": 1, "amount": "102" }, "yes": { "price": 1, "amount": "98" }, "result": null }
+    { "name": "20 Over ADKR", "no": { "price": 156, "amount": "100" }, "yes": { "price": 157, "amount": "100" }, "result": null, "ballRunning": false },
+    { "name": "17 Over ADKR", "no": { "price": 118, "amount": "100" }, "yes": { "price": 119, "amount": "100" }, "result": null, "ballRunning": false },
+    { "name": "16.3 Over ADKR", "no": { "price": 116, "amount": "100" }, "yes": { "price": 117, "amount": "100" }, "result": null, "ballRunning": false },
+    { "name": "6th Wkt ADKR Run Bhav", "no": { "price": 109, "amount": "14" }, "yes": { "price": 109, "amount": "9" }, "result": null, "ballRunning": false },
+    { "name": "Moeen Ali Run Bhav", "no": { "price": 44, "amount": "15" }, "yes": { "price": 44, "amount": "10" }, "result": null, "ballRunning": false },
+    { "name": "A Russell Run Bhav", "no": { "price": 8, "amount": "12" }, "yes": { "price": 8, "amount": "8" }, "result": null, "ballRunning": false },
+    { "name": "6th Wkt Caught Out ADKR @ 1", "no": { "price": 1, "amount": "45" }, "yes": { "price": 1, "amount": "30" }, "result": null, "ballRunning": false },
+    { "name": "18th Over Runs Only ADKR", "no": { "price": 11, "amount": "115" }, "yes": { "price": 11, "amount": "85" }, "result": null, "ballRunning": false },
+    { "name": "LAMBI TOTAL ODD ADKR", "no": { "price": 1, "amount": "102" }, "yes": { "price": 1, "amount": "98" }, "result": null, "ballRunning": false }
     // price: number | null (null when the row is settled and shows "—").
     // amount: raw string as displayed | null. result: string | null —
     // set when the row is settled, e.g. "Over 1.5 (actual 3)".
+    // ballRunning: boolean (scraper v1.2.4) — true while a ball is in
+    // play, with no/yes prices null; the backend refuses bets on the
+    // row while set. A ball-running row is emitted price-less; a
+    // "Suspend" fancy row is still dropped entirely (not emitted).
+    // Old snapshots have no ballRunning field: treat missing as false.
+    // minMax: string | null (scraper v1.2.6, owner 1 Dec 06:04) — the
+    // per-row stake-limit detail VERBATIM as shown, e.g.
+    // "Min/Max 1.00 / 1563.00"; null when the page shows none. The
+    // frontend renders it verbatim under the row name, never invented.
+    // Ball-running rows KEEP their prices (v1.2.6, owner 1 Dec 06:02):
+    // the number is displayed, the bet is blocked.
   ],
 
   "sectionsFound": {                           // which sections the scraper actually found
@@ -146,6 +163,11 @@ pruned by mistake. `ageSec` still tells you how fresh each item is.
 ```
 
 ## `sport` (scraper v1.2.2)
+
+> Rebuild note (1 Dec 2026): `GET /sports/live-all` is cricket-only now
+> and the backend no longer uses `data.sport` or `inferSport()` (both
+> deleted, B-10) — the scraper's `sport` field is ignored by the backend.
+> It is still sent, and the rules below still describe how it is computed.
 
 Every pushed snapshot carries `"sport"`: `'cricket' | 'football' |
 'tennis' | 'other'`. The backend trusts `data.sport` when present
@@ -187,6 +209,53 @@ and the sport-section grouping have only been verified against mock
 pages — they need a text dump of the real market page + In-Play list
 page from the owner's PC before they can be called fixed.
 
+## v1.2.5 (slice 3, 1 Dec 2026) — fancy names + trailing Ball Running
+
+- **PTE… lines are never row names.** Live snapshots (scraper v3.3 on
+  the owner's PC) had fancy rows named `PTE73,472,548.46` — the
+  "Matched" total leaking into the fancy section as a name candidate.
+  v1.2.5 skips `PTE…` lines as name candidates AND while collecting a
+  row's price tokens, in the fancy parser and in `parseOddsRows`
+  (Match Odds / Bookmaker). The real fancy names (e.g. "20 Over IND")
+  now parse; the numbers that used to follow the PTE lines belong to
+  the real rows after them. Covered by `test-v125.cjs`.
+- **Trailing "Ball Running" overlay.** v1.2.4 only saw the overlay
+  BEFORE a row's prices (name → overlay → prices). In `innerText` the
+  overlay can also land AFTER the prices (name → prices → overlay).
+  Both parsers now peek past a parsed row's prices: a "Ball Running"
+  line immediately after means the row is ball-running — prices are
+  nulled, `ballRunning: true`. Covered by `test-v125.cjs`.
+- **"The Draw" is now a known selection** in `parseOddsRows`. It never
+  appears in the win-probability teams, so when any known team parsed,
+  the Draw row was never discovered (the fallback scan only runs when
+  NO known team parses). Tests now get all three Bookmaker rows.
+- **UNVERIFIED — real-DOM order still unknown.** The fix covers both
+  overlay orders, but the reference site is IP-blocked from here, so
+  only a real page-text dump from the owner's PC can confirm which
+  order the reference DOM actually produces. Needed: on the PC, open
+  the real NZ vs India market page in the browser, run
+  `document.body.innerText` in the console (or save the page as text),
+  and send the text file; same for the In-Play list page. Until that
+  dump arrives, the fancy-name fix is mock-verified only.
+- **Live data is NOT fixed by this release.** The owner still runs
+  scraper v3.2/v3.3 on his PC; live snapshots change only when he
+  restarts the scraper with v3.5 (this version). v3.5 also carries the
+  v1.2.4 bookmaker Suspend fix (single-token Suspend rows now form
+  rows instead of being dropped — the reason live Bookmaker showed
+  only The Draw).
+
+## v1.2.6 (1 Dec 2026) — diagnostics + ladder centre-pair + blank-name pages + display/verbatim rules
+
+- **Failure diagnostics.** A failed scrape now logs WHY: page title, parser notes, visible-text length + first ~500 chars, tab URL, failure kind (`loading-or-empty` / `loading` / `no-markets` / `content-but-no-headings`), and whether the market was rain-dimmed. The same diag is kept per tab and served by `/api/get-all-rates` (`diag` field on entries with no snapshot). This logging is the critical path now: the backend has zero snapshots after the rollback redeploy wiped the local DB, and the old scraper mostly fails to parse — without the FAIL-DIAG lines we cannot see the real headings.
+- **Ladder centre-pair rule (owner).** The Match Odds table is a 6-level ladder; ONLY the bright centre Back/Lay pair is the live rate (owner: "teesra wala sahi hota hai"). Side levels (140/150/280/380...) are FAKE and never read. The old code took the FIRST 4 tokens (the fake side values). Same for Bookmaker rows.
+- **Line normalisation.** innerText can carry a whole table row on one line (tab- or space-separated cells); such lines are now split into tokens first (tabs always; space-joined only when every token is numeric). Names are never split.
+- **Blank-name pages.** Match Odds / Bookmaker fall back to POSITIONAL rows (table order = home, away, The Draw; teams assigned from the list title). Fancy has NO positional fallback (verbatim rule below) — unnamed fancy rows are dropped, with a note counting them.
+- **Rain / dimmed = market closed (owner).** Rain / bad-light words in the header/status text, or a dark translucent overlay over the market area (or a dimming filter on it), set `marketClosed: true` on the snapshot. Selections are flagged `suspended: true`, fancy rows `ballRunning: true` — prices KEPT for display (see display rule).
+- **DISPLAY RULE (owner 1 Dec 06:02).** A rate is SHOWN even when its row/market is not bettable (Suspend / Ball Running / dimmed). Display and bettability are separate: the number is shown, the bet is blocked (`suspended`/`ballRunning` flags). State flags NEVER discard prices anywhere in the parser — the v1.2.4/v1.2.5 price-nulling for ball-running rows is reversed. No rate in the backend at all -> nothing shown (no-rate = no-show stands). Frontend: render a suspended/ball-running row WITH its price visible (greyed) + bet disabled, NOT as a bare "Suspend" label.
+- **VERBATIM RULE (owner 1 Dec 06:04).** Fancy detail is captured EXACTLY as written — real row names, No/Yes prices + amounts, and the per-row Min/Max detail (new `minMax` field on fancy rows: verbatim `"Min/Max 1.00 / 1563.00"` or `null`). Placeholder names ("Fancy 1"...) are NEVER emitted; a fancy row whose real name cannot be read is dropped, never guessed. Overlay text ("Ball Running", "Suspend"), PTE lines and Min/Max lines can never become a row name (Min/Max lines used to become a bogus row named "1.00 / 1563.00" — fixed).
+- **"The Draw" is a generic selection** for team resolution (it is the middle row of a 3-way market, never home or away). Found while rebuilding the v1.2.2 mock fixtures.
+- **UNVERIFIED — real-DOM.** All of the above is mock-verified only (`test-v126.cjs`, 42 checks). The real page DOM is still unseen from here; the FAIL-DIAG lines from the owner's next scraper run are the verification. The owner runs the OLD scraper (v3.2/v3.3) — v1.2.6 reaches his PC only when the parent delivers new server.js (the v3.5 zip cannot be repackaged — blocked).
+
 ## Frontend notes
 
 - **Matching to our matches:** the reference has no `cbz-*` ids. Match a
@@ -200,6 +269,21 @@ page from the owner's PC before they can be called fixed.
 - **Missing sections:** any section may be absent (`sectionsFound` tells
   you which). Render only what is present; never invent a missing price.
 - **Suspended:** `suspended: true` means the reference shows "Suspend" —
-  render the cells as Suspend, never as a price.
+  render the cells as Suspend (greyed, bet disabled) WITH the last price
+  still visible (owner 1 Dec 06:02: show the number, block the bet); the
+  backend refuses bets on that selection while it is set.
+- **Ball Running:** `ballRunning: true` (scraper v1.2.4) means a ball is
+  in play — the reference shows "Ball Running" instead of prices.
+  Render the cells as Ball Running (greyed, bet disabled) WITH the last
+  price still visible; the backend refuses bets on that selection/row
+  while it is set. A missing `ballRunning` field (old snapshots) means
+  `false`.
+- **marketClosed:** `marketClosed: true` (scraper v1.2.6) means rain (or
+  bad light) dimmed the whole market — render all rows suspended (prices
+  visible, bets blocked) until the next snapshot clears it.
+- **Fancy Min/Max:** each fancy row carries `minMax` (scraper v1.2.6):
+  the stake-limit detail exactly as shown, e.g. `"Min/Max 1.00 /
+  1563.00"`, or `null` when the page shows none. Render it beside the
+  row's No/Yes prices, verbatim.
 - **Amounts are display strings** (`"18,633"`, `"3.15M"`). Show them
   as-is; do not reformat them into a different unit.

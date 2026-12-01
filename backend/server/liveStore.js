@@ -38,10 +38,6 @@ const { normaliseTeamName, matchKeyFor } = require('./exchange');
 const SNAPSHOT_PRUNE_MS = 2 * 3600 * 1000; // same 2h window as the old lazy DB prune
 const EVENT_PRUNE_MS = 24 * 3600 * 1000; // live/upcoming not refreshed for a day
 const FINISHED_PRUNE_MS = 7 * 24 * 3600 * 1000; // finished matches kept a week
-// A synthetic (scraper-derived) live event is only as alive as its
-// feed: if the scraper stops pushing it for 10 minutes, it drops out
-// of the lists instead of lingering as a stale "live" match.
-const SYNTHETIC_PRUNE_MS = 10 * 60 * 1000;
 
 // Public snapshot shape — identical to the old scrapedRow() in
 // server/index.js (GET /api/scraped-rates contract, see
@@ -87,7 +83,6 @@ function createLiveStore() {
     const now = Date.now();
     for (const [id, ev] of events) {
       const age = now - new Date(ev._updatedAt || 0).getTime();
-      if (ev.synthetic && age > SYNTHETIC_PRUNE_MS) { events.delete(id); continue; }
       if (ev.status === 'finished' ? age > FINISHED_PRUNE_MS : age > EVENT_PRUNE_MS) {
         events.delete(id);
       }
@@ -112,52 +107,17 @@ function createLiveStore() {
         updated_at: now,
       };
       snapshots.set(matchKey, row);
-      // SYNTHETIC LIVE EVENT (1 Dec 2026 outage recovery): a fresh
-      // scraped snapshot is itself proof the match is live on the
-      // reference site. When the Crex feed is down (Railway egress
-      // blocked, poll failing) the mirror would otherwise be empty and
-      // the site would show NO matches at all. So a snapshot whose
-      // teams match NO mirror event at all (any status) creates a
-      // minimal live event — listed with its live rates, never
-      // invented: teams + league/venue come from the snapshot itself.
-      // It is LISTING-ONLY: betting stays gated to cbz-* events
-      // (validateOfferInput), because a match Crex never reports can
-      // only be settled by an admin. The moment the Crex poller
-      // reports the real event, upsertEvent() deletes the synthetic
-      // (same teams). The synthetic expires 10 min after its last
-      // snapshot (see pruneEvents).
-      const hasMirrorEvent = [...events.values()].some((ev) => {
-        const eh = normaliseTeamName(ev.home);
-        const ea = normaliseTeamName(ev.away);
-        const h = normaliseTeamName(row.home);
-        const a = normaliseTeamName(row.away);
-        return (eh === h && ea === a) || (eh === a && ea === h);
-      });
-      if (!hasMirrorEvent) {
-        const synthetic = {
-          id: `scraped-${matchKey}`,
-          sport: 'cricket',
-          league: (typeof body.league === 'string' && body.league) ? body.league : null,
-          home: row.home, away: row.away,
-          startTime: now,
-          status: 'live',
-          result: null,
-          markets: [],
-          real: true, simulated: false, live: true,
-          synthetic: true, source: 'scraper',
-          score: null, statusText: null, matchFormat: null, matchDesc: null,
-          venue: (typeof body.venue === 'string' && body.venue) ? body.venue : null,
-          crr: null, target: null, needsRuns: null, dayNumber: null,
-          inningsLabel: null, overNumber: null,
-          innings: null, liveDetail: null,
-          homeFlagKey: null, awayFlagKey: null,
-        };
-        this.upsertEvent(synthetic, null);
-      } else {
-        // Refresh the synthetic's heartbeat when its snapshot re-pushes.
-        const existing = events.get(`scraped-${matchKey}`);
-        if (existing) existing._updatedAt = now;
-      }
+      // NO SYNTHETIC EVENT (owner 1 Dec 06:05/06:06 — LIVE badge/listing
+      // only on Crex-live; scraped-only rows never earn a listing or a
+      // live mark). An earlier version created a minimal live event here
+      // (scraped-<matchKey>, status 'live') as outage recovery when the
+      // Crex poll was failing; that made non-Crex matches show up in
+      // "Live Now" with a LIVE badge. Removed: a snapshot whose teams
+      // match no mirror event stays a snapshot only — it is served by
+      // GET /api/scraped-rates and the WebSocket broadcast, but it
+      // never becomes an event, never passes the live-all gate
+      // (eventForScrapedRow matches mirror events only), and never
+      // earns a LIVE badge anywhere.
       return publicSnapshot(row);
     },
 
@@ -211,13 +171,8 @@ function createLiveStore() {
     },
 
     // Test helper (replaces `DELETE FROM scraped_rates` in tests).
-    // Synthetic live events are derived from snapshots, so they go
-    // away with the snapshots that created them.
     clearSnapshots() {
       snapshots.clear();
-      for (const [id, ev] of events) {
-        if (ev.synthetic) events.delete(id);
-      }
     },
 
     // TEST-ONLY hook: backdate a stored snapshot's received/updated
@@ -239,19 +194,6 @@ function createLiveStore() {
     upsertEvent(ev, fancy) {
       const prev = events.get(ev.id);
       const overrides = prev ? (prev._marketOverrides || {}) : {};
-      // DEDUP (synthetic fallback): when the Crex poller reports the
-      // REAL event for a match we were listing synthetically, the
-      // synthetic drops out — one listing per match, the real one.
-      if (ev.id.startsWith('cbz-')) {
-        const h = normaliseTeamName(ev.home);
-        const a = normaliseTeamName(ev.away);
-        for (const [id, other] of events) {
-          if (!other.synthetic) continue;
-          const oh = normaliseTeamName(other.home);
-          const oa = normaliseTeamName(other.away);
-          if ((oh === h && oa === a) || (oh === a && oa === h)) events.delete(id);
-        }
-      }
       const markets = Array.isArray(ev.markets) ? ev.markets.map((m) => {
         if (!m || typeof m.name !== 'string') return m;
         const override = overrides[m.name];

@@ -1,5 +1,5 @@
 // ============================================================================
-// Sahara Live Rate Scraper — persistent Puppeteer session (MULTI-MATCH v3, v1.2.2)
+// Sahara Live Rate Scraper — persistent Puppeteer session (MULTI-MATCH v3, v1.2.6)
 // ----------------------------------------------------------------------------
 // One headless browser is opened ONCE at startup and kept alive. It keeps
 // ONE tab on the reference site's In-Play list and ONE TAB PER LIVE MATCH:
@@ -36,6 +36,103 @@
 //   * Section-heading matching is now case/spacing/punctuation tolerant
 //     ("MATCH ODDS:", "MatchOdds", "FancyBet", …).
 //   * openMatchTab's 60s wait uses the same tolerant heading test.
+//
+// v1.2.3 changes (speed only, on top of v1.2.2):
+//   * PUSH_INTERVAL_MS default 2000 -> 500: a changed snapshot is pushed
+//     to the backend at most 0.5s after it is seen, instead of waiting up
+//     to 2s. Worst-case source-change-to-backend drops from ~3s to ~1s.
+//     (Scrape cadence stays 1s — the reference page itself only changes
+//     per ball, so reading it faster adds load, not speed.)
+//
+// v1.2.4 changes (ball-running, on top of v1.2.3):
+//   * The reference site shows "Ball Running" (one line, or "Ball" /
+//     "Running" on two lines) while a ball is in play. parseOddsRows
+//     recognises it alongside "Suspend" in Match Odds + Bookmaker and
+//     emits per-selection `ballRunning: boolean`; the fancy parser emits
+//     ball-running rows as price-less rows with `ballRunning: true`.
+//     The backend treats ballRunning exactly like suspended (409 while
+//     a ball is running), so no bet can be placed mid-ball.
+//   * A row showing a single "Suspend" / "Ball Running" token (no
+//     prices at all) now forms a row instead of being dropped.
+//   * NOTE: fancy rows that show "Suspend" are still dropped (unchanged
+//     behaviour) — only "Ball Running" fancy rows are emitted flagged.
+//
+// v1.2.5 changes (fancy names + trailing Ball Running, on top of v1.2.4):
+//   * LIVE BUG (owner's PC, scraper v3.3): every fancy row on NZ vs India
+//     was named "Ball Running" and on other matches "PTE73,472,548.46"
+//     (the Matched total). Two causes: (a) v3.3's STOP list had no
+//     "ball running" entry, so the overlay text became the row name
+//     (fixed in v1.2.4 for the overlay-before-prices order); (b) the
+//     fancy parser never excluded the "PTE…" Matched-total line as a
+//     name candidate. v1.2.5 skips PTE… lines as names AND while
+//     collecting a row's price tokens, in the fancy parser and in
+//     parseOddsRows.
+//   * Trailing overlay: in innerText the "Ball Running" overlay can land
+//     AFTER a row's prices (name → prices → overlay). v1.2.4 only saw
+//     it before the prices. Both parsers now peek past a parsed row's
+//     prices: a "Ball Running" line immediately after means the row is
+//     ball-running — prices nulled, ballRunning: true.
+//   * UNVERIFIED (real-DOM order still unknown — the reference site is
+//     IP-blocked from here): the fix covers both overlay orders, but
+//     only a real page-text dump from the owner's PC can confirm which
+//     order the reference DOM actually produces. See SCRAPED_MARKET_SHAPE.md.
+//
+// v1.2.6 changes (diagnostics + ladder centre-pair + blank-name pages, on top of v1.2.5):
+//   * DIAGNOSTICS: a failed scrape now logs WHY — page title, the
+//     parser notes, visible-text length, the first ~500 chars of page
+//     text, the tab URL, and a failure kind (loading-or-empty /
+//     no-markets / content-but-no-headings). The same diag is kept on
+//     the tab entry and served by /api/get-all-rates, so the real-DOM
+//     evidence survives without a screenshot. Throttled: logged when
+//     the text changes, else at most once a minute.
+//   * LADDER CENTRE-PAIR RULE (owner, from reference screenshots):
+//     the Match Odds table is a 6-level ladder; ONLY the bright centre
+//     Back/Lay pair is the live rate (owner: "teesra wala sahi hota
+//     hai"). The faded side levels (140/150/280/380...) are FAKE and
+//     must never be read. The old code took the FIRST 4 tokens — the
+//     fake side values. Now: with >4 tokens the row is a ladder and
+//     the centre pair is taken (best back = highest back level, best
+//     lay = lowest lay level). Same for Bookmaker rows.
+//   * LINE NORMALISATION: innerText from the real site can carry a
+//     whole table row on one line (tab- or space-separated cells). The
+//     parsers assume one token per line, so such lines are now split
+//     into tokens first (tabs always; space-joined only when every
+//     token on the line is numeric). Team/market names are never split.
+//   * BLANK-NAME PAGES: on pages where the selection-name column
+//     renders empty, the named parsers find nothing and the tab used
+//     to fail forever. Match Odds / Bookmaker now fall back to
+//     POSITIONAL rows (table order = home, away, The Draw; teams are
+//     assigned in buildSnapshot from the list title), and Fancy falls
+//     back to positional 4-token rows named "Fancy 1..N". A positional
+//     row is never preferred over a named one.
+//   * RAIN / DIMMED = MARKET CLOSED (owner): when rain stops play the
+//     site dims the market (light-black overlay). A dimmed centre pair
+//     must never be read as a live rate. Detection: rain / bad-light
+//     words in the header/status text, plus a dark translucent overlay
+//     overlapping the market area (or a dimming filter on it). When
+//     detected, every selection is flagged suspended and every fancy
+//     row ball-running — with prices KEPT for display (see DISPLAY
+//     RULE below) — fail-closed for betting, self-heals on the next
+//     scrape when the overlay lifts.
+//   * DISPLAY RULE (owner 1 Dec 06:02): a rate is SHOWN even when its
+//     row/market is not bettable (Suspend / Ball Running / dimmed).
+//     Display and bettability are separate: the number is shown, the
+//     bet is blocked (suspended/ballRunning flags). State flags never
+//     discard prices anywhere in the parser now — the v1.2.4/v1.2.5
+//     price-nulling for ball-running rows is reversed. No rate in the
+//     backend at all -> nothing shown (no-rate = no-show stands).
+//   * VERBATIM RULE (owner 1 Dec 06:04): fancy detail is captured
+//     EXACTLY as written — real row names, No/Yes prices + amounts,
+//     and the per-row Min/Max detail (new `minMax` field, verbatim
+//     "Min/Max 1.00 / 1563.00" or null). Placeholder names ("Fancy
+//     1"...) are NEVER emitted: a fancy row whose real name cannot be
+//     read is dropped, never guessed. Overlay text ("Ball Running",
+//     "Suspend") and PTE / Min/Max lines can never become a row name.
+//     (The positional fancy fallback is removed; Match Odds keeps its
+//     positional fallback because its rows can be named by table order.)
+//   * TEAM FALLBACK: when the page yields no team names at all, the
+//     score-header codes (via TEAM_ALIASES) now resolve home/away
+//     before the snapshot is declared unpushable.
 // so extraction is DEFENSIVE and text-anchored: it finds the section
 // headings ("Match Odds", "Bookmaker Market", "Fancy Bet") and parses the
 // text under each. A missing section never crashes the scrape — it is
@@ -66,7 +163,7 @@ const MAX_CONSECUTIVE_FAILURES = 3;
 const BACKEND_URL = (process.env.BACKEND_URL ||
   'https://sahara-learning-demo-production.up.railway.app').replace(/\/$/, '');
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
-const PUSH_INTERVAL_MS = Number(process.env.PUSH_INTERVAL_MS || 2000);
+const PUSH_INTERVAL_MS = Number(process.env.PUSH_INTERVAL_MS || 500);
 // Re-push an UNCHANGED snapshot at least this often, so a long match whose
 // odds do not move for hours is not pruned from the backend's list
 // (the backend drops snapshots older than ~2h). Default 10 minutes.
@@ -265,6 +362,7 @@ async function openMatchTab(url, opts = {}) {
     lastPushedJson: null, lastPushAt: null, lastPushOk: null,
     lastPushError: null, lastPushAttemptAt: 0,
     sectionsKey: null, lastSummaryLogAt: 0,
+    lastFailDiag: null, lastFailDiagKey: null, lastFailDiagLogAt: 0, // v1.2.6 failure diagnostics
     isSeed: !!opts.isSeed,
   };
   try {
@@ -375,14 +473,8 @@ function extractFullMarket(ALIASES) {
       matchOdds: false, bookmaker: false, fancy: false,
     },
     notes: [],
+    marketClosed: false, // rain / dimmed overlay — set near the end (v1.2.6)
   };
-
-  const bodyText = document.body ? document.body.innerText || '' : '';
-  if (/Request blocked|403 ERROR|Access Denied/i.test(bodyText)) {
-    out.blocked = true;
-    return out;
-  }
-  const lines = bodyText.split('\n').map((l) => l.trim()).filter(Boolean);
 
   const isNumTok = (t) => /^-?[\d,]+(\.\d+)?[KM]?$/i.test(t);
   const numVal = (t) => {
@@ -393,6 +485,39 @@ function extractFullMarket(ALIASES) {
     if (/^[Mm]$/.test(m[2] || '')) v *= 1000000;
     return v;
   };
+  const bodyText = document.body ? document.body.innerText || '' : '';
+  // Diagnostic snapshot of the raw page text (v1.2.6): what the page
+  // actually contains when a scrape fails. Kept on `out` (never pushed
+  // to the backend — buildSnapshot does not copy it) and logged by the
+  // Node side on failure, so the real-DOM evidence survives without a
+  // screenshot from the owner's PC.
+  out.textLen = bodyText.length;
+  out.textHead = bodyText.replace(/\s+/g, ' ').trim().slice(0, 500);
+  if (/Request blocked|403 ERROR|Access Denied/i.test(bodyText)) {
+    out.blocked = true;
+    return out;
+  }
+  // Line normalisation (v1.2.6): innerText can carry a whole table row
+  // on ONE line (tab- or space-separated cells). The parsers below all
+  // assume one token per line, so split such lines into tokens first:
+  // tabs always; space-joined only when EVERY token on the line is
+  // numeric — team/market names ("New Zealand", "20 Over ADKR") are
+  // never split. lineSrc[i] = the raw-line index lines[i] came from,
+  // so positional parsing can still group tokens back into rows.
+  const rawLines = bodyText.split('\n').map((l) => l.trim()).filter(Boolean);
+  const lines = [];
+  const lineSrc = [];
+  rawLines.forEach((raw, ri) => {
+    const cells = raw.split('\t').map((c) => c.trim()).filter(Boolean);
+    for (const cell of cells) {
+      const parts = cell.split(/\s+/);
+      if (parts.length > 1 && parts.every((p) => isNumTok(p) || p === '—' || p === '-')) {
+        for (const p of parts) { lines.push(p); lineSrc.push(ri); }
+      } else {
+        lines.push(cell); lineSrc.push(ri);
+      }
+    }
+  });
   // Tolerant section-heading match (v1.2.2): compare on text with case,
   // spacing and punctuation stripped, so "MATCH ODDS:", "MatchOdds",
   // "FancyBet" and "Bookmaker Market | Zero Commission" all match the
@@ -407,8 +532,16 @@ function extractFullMarket(ALIASES) {
     return -1;
   };
   // Words that are UI labels, never a team or market name.
-  const STOP = /^(back|lay|matched|suspend|suspended|no|yes|all|fancy|ball by ball|khadda|lottery|odd-?even|score|in play|in-play|cricket|premium cricket|rules)$/i;
+  // "Ball Running" (+ the split "Ball" / "Running" lines) is the
+  // in-play suspend state — a label here, a real cell value inside
+  // parseOddsRows / the fancy parser, which check for it first.
+  const STOP = /^(back|lay|matched|suspend|suspended|ball running|ball|running|no|yes|all|fancy|ball by ball|khadda|lottery|odd-?even|score|in play|in-play|cricket|premium cricket|rules)$/i;
   const TAB_WORD = /^(all|fancy|ball by ball|khadda|lottery|odd-?even|no|yes|premium cricket)$/i;
+  // A "Matched" total line ("PTE73,472,548.46", "PTE 73,472,548.46") is
+  // never a team or market name — v1.2.5: live snapshots had fancy rows
+  // named after it. Skipped as a name candidate AND while collecting a
+  // row's price tokens (it can sit between a name and its prices).
+  const isMatchedTotalLine = (t) => /^PTE\s*[\d,.]+$/i.test(t);
 
   const moIdx = findHeadingIdx('matchodds', 0);
   const bmIdx = moIdx >= 0 ? findHeadingIdx('bookmaker', moIdx + 1) : findHeadingIdx('bookmaker', 0);
@@ -493,43 +626,121 @@ function extractFullMarket(ALIASES) {
   // Rows are: team-name line, then price/amount tokens. `withAmounts`
   // means tokens come as [backPrice, backAmount, layPrice, layAmount];
   // otherwise [backPrice, layPrice] and amounts stay null. "Suspend"
-  // tokens mean that side is suspended.
+  // tokens mean that side is suspended. "Ball Running" (one line, or
+  // "Ball" / "Running" on two lines) means a ball is in play: the row
+  // is emitted with ballRunning: true and null prices, exactly like a
+  // suspended row. A row showing a single state token forms a row too.
   function parseOddsRows(sec, knownNames, withAmounts) {
     const rows = [];
     const tryName = (name) => {
+      // "Min/Max" is a per-row stake-limit label, never a selection
+      // (v1.2.6) — without this the fallback scan could mint a bogus
+      // "Min/Max" row from the limit values that follow it.
+      if (/^Min\/Max/i.test(name)) return false;
       const idx = sec.findIndex((l) => l === name);
       if (idx < 0) return false;
       const toks = [];
       let lastJ = idx;
-      for (let j = idx + 1; j < sec.length && toks.length < 4; j += 1) {
+      // Trailing state after prices (v1.2.6): the collection bound was
+      // raised for ladder rows, so a state line landing AFTER a row's
+      // prices is now seen by the loop instead of the peek below. A
+      // state token after numeric tokens belongs to THIS row (the next
+      // row starts with its name line) — record it and stop.
+      let trailingState = null;
+      for (let j = idx + 1; j < sec.length && toks.length < (withAmounts ? 12 : 6); j += 1) {
         const t = sec[j];
         // "Suspend" is BOTH a UI label and a real cell value — check it
         // BEFORE the STOP skip, or suspended rows are never parsed.
-        if (/^Suspend$/i.test(t)) { toks.push(t); lastJ = j; continue; }
+        if (/^Suspend$/i.test(t)) {
+          if (toks.some((x) => isNumTok(x))) { trailingState = 'Suspend'; break; }
+          toks.push(t); lastJ = j; continue;
+        }
+        // "Ball Running" the same: one line, or split "Ball" / "Running".
+        if (/^Ball Running$/i.test(t)) {
+          if (toks.some((x) => isNumTok(x))) { trailingState = 'Ball Running'; break; }
+          toks.push('Ball Running'); lastJ = j; continue;
+        }
+        if (/^Ball$/i.test(t) && /^Running$/i.test(sec[j + 1] || '')) {
+          if (toks.some((x) => isNumTok(x))) { trailingState = 'Ball Running'; break; }
+          toks.push('Ball Running'); lastJ = j + 1; j += 1; continue;
+        }
+        if (isMatchedTotalLine(t)) continue;
         if (STOP.test(t)) continue;
         if (isNumTok(t)) { toks.push(t); lastJ = j; continue; }
         break;
       }
-      if (toks.length < 2) return false;
-      const suspended = /^Suspend$/i.test(toks[0]);
+      // Trailing overlay (v1.2.5, v1.2.6): in innerText the overlay can
+      // land AFTER a row's prices (name -> prices -> overlay). A state
+      // line immediately after the last price token belongs to this row.
+      // It flags the row unbettable but does NOT discard the prices:
+      // display and bettability are separate (owner 1 Dec 06:02) — the
+      // number is shown, the bet is blocked.
+      let peekState = null;
+      if (toks.length >= 2) {
+        const ov1 = sec[lastJ + 1];
+        const ov2 = sec[lastJ + 2];
+        if (/^Ball Running$/i.test(ov1 || '')
+          || (/^Ball$/i.test(ov1 || '') && /^Running$/i.test(ov2 || ''))) {
+          peekState = 'Ball Running';
+        } else if (/^Suspend$/i.test(ov1 || '')) {
+          peekState = 'Suspend';
+        }
+      }
+      // A lone state token ("Suspend" / "Ball Running", no prices) is a
+      // real row; a lone price token is not — keep requiring >= 2 there.
+      const leadingState = toks.length > 0
+        && (/^Suspend$/i.test(toks[0]) || /^Ball Running$/i.test(toks[0])) ? toks[0] : null;
+      const singleState = toks.length === 1 && !!leadingState;
+      if (toks.length < 2 && !singleState) return false;
+      const suspended = /^Suspend$/i.test(leadingState || '') || trailingState === 'Suspend' || peekState === 'Suspend';
+      const ballRunning = /^Ball Running$/i.test(leadingState || '') || trailingState === 'Ball Running' || peekState === 'Ball Running';
+      // Price tokens: the numeric tokens in toks (skip a leading state
+      // token). A state flag never discards prices (owner 1 Dec 06:02).
+      const priceToks = leadingState ? toks.slice(1) : toks;
       let back = null;
       let lay = null;
-      if (suspended) {
+      if (priceToks.length === 0) {
         back = null; lay = null;
-      } else if (withAmounts && toks.length >= 4) {
-        back = { price: numVal(toks[0]), amount: toks[1] };
-        lay = { price: numVal(toks[2]), amount: toks[3] };
-      } else if (withAmounts && toks.length === 3) {
-        back = { price: numVal(toks[0]), amount: toks[1] };
-        lay = { price: numVal(toks[2]), amount: null };
+      } else if (withAmounts && priceToks.length > 4 && priceToks.length % 2 === 0) {
+        // Ladder (v1.2.6): >4 tokens means a 6-level ladder, not a single
+        // back/lay pair. Tokens are (price, amount) pairs; the ONLY live
+        // rate is the bright CENTRE pair (owner: the faded side levels
+        // are fake and must never be read). Centre = the last back pair
+        // / first lay pair: with n pairs, back is pair (n-4), lay is
+        // pair (n-3). Full row: 6 pairs -> back pair 2, lay pair 3.
+        // Partial row: 4 pairs -> back pair 0, lay pair 1.
+        const pairs = [];
+        for (let k = 0; k + 1 < priceToks.length; k += 2) {
+          pairs.push({ price: numVal(priceToks[k]), amount: priceToks[k + 1] });
+        }
+        const backIdx = Math.max(0, pairs.length - 4);
+        back = pairs[backIdx] || null;
+        lay = pairs[backIdx + 1] || null;
+      } else if (!withAmounts && priceToks.length > 2) {
+        // Bookmaker ladder (v1.2.6): bare price levels, no amounts.
+        // Same centre-pair rule: back is level (n-4), lay is (n-3).
+        const backIdx = Math.max(0, priceToks.length - 4);
+        back = { price: numVal(priceToks[backIdx]), amount: null };
+        lay = { price: numVal(priceToks[backIdx + 1]), amount: null };
+      } else if (withAmounts && priceToks.length >= 4) {
+        back = { price: numVal(priceToks[0]), amount: priceToks[1] };
+        lay = { price: numVal(priceToks[2]), amount: priceToks[3] };
+      } else if (withAmounts && priceToks.length === 3) {
+        back = { price: numVal(priceToks[0]), amount: priceToks[1] };
+        lay = { price: numVal(priceToks[2]), amount: null };
       } else {
-        back = { price: numVal(toks[0]), amount: null };
-        lay = { price: numVal(toks[1]), amount: null };
+        back = { price: numVal(priceToks[0]), amount: null };
+        lay = { price: numVal(priceToks[1]), amount: null };
       }
-      rows.push({ team: name, back, lay, suspended, _idx: idx });
+      rows.push({ team: name, back, lay, suspended, ballRunning, _idx: idx });
       return true;
     };
     for (const n of knownNames) tryName(n);
+    // "The Draw" is a real selection in Tests (Match Odds + Bookmaker)
+    // but it never appears in the win-probability teams, so it was only
+    // found when the fallback scan ran (knownTeams empty). Try it as a
+    // known name too (v1.2.5) — a missing Draw line simply matches nothing.
+    if (!knownNames.includes('The Draw')) tryName('The Draw');
     if (rows.length > 0) {
       // Rows must follow TABLE order, not known-name order (the win-%
       // bar lists teams in a different order than the odds table).
@@ -538,15 +749,76 @@ function extractFullMarket(ALIASES) {
       return rows;
     }
     // Fallback: any name-like line followed by >= 2 numeric tokens.
-    for (let i = 0; i < sec.length; i += 1) {
+    // Starts at 1: sec[0] is the section heading ("Match Odds" /
+    // "Bookmaker Market ..."), never a selection — on a blank-name
+    // page the heading was minted as a bogus row (v1.2.6). Matched
+    // totals ("PTE...") are skipped the same way.
+    for (let i = 1; i < sec.length; i += 1) {
       const line = sec[i];
-      if (isNumTok(line) || STOP.test(line) || line.length < 3 || line.length > 45) continue;
+      if (isNumTok(line) || STOP.test(line) || isMatchedTotalLine(line) || line.length < 3 || line.length > 45) continue;
       if (!/^[A-Za-z]/.test(line)) continue;
       if (rows.some((r) => r.team === line)) continue;
       if (tryName(line)) i += 4;
     }
     // Fallback scans in section order already; just strip the sort key.
     for (const r of rows) delete r._idx;
+    return rows;
+  }
+
+  // Positional odds rows (v1.2.6) — for pages whose selection-name
+  // column renders empty: the named parser finds nothing, but the
+  // price rows are still there. Group the section's flattened lines
+  // back into their original raw lines (via lineSrc); a raw line whose
+  // tokens are all prices (or a Suspend / Ball Running state) is one
+  // row, in table order. Rows carry team: null — buildSnapshot names
+  // them by position ([home, away, 'The Draw'] from the list title).
+  // A positional row is never preferred over a named one: callers only
+  // use this when the named parse found zero rows.
+  function parsePositionalOddsRows(sec, src, withAmounts) {
+    const rows = [];
+    // Group consecutive flattened lines by their raw-line index.
+    const groups = [];
+    for (let i = 0; i < sec.length; i += 1) {
+      const s = src[i];
+      if (groups.length && groups[groups.length - 1].src === s) {
+        groups[groups.length - 1].toks.push(sec[i]);
+      } else {
+        groups.push({ src: s, toks: [sec[i]] });
+      }
+    }
+    for (const g of groups) {
+      const toks = g.toks;
+      if (rows.length >= 3) break; // at most home / away / Draw
+      const joined = toks.join(' ');
+      if (/ball running/i.test(joined)) {
+        rows.push({ team: null, positional: true, back: null, lay: null, suspended: false, ballRunning: true });
+        continue;
+      }
+      if (/^suspend$/i.test(joined.trim())) {
+        rows.push({ team: null, positional: true, back: null, lay: null, suspended: true, ballRunning: false });
+        continue;
+      }
+      // A price row: every token numeric (or '—'); the header lines
+      // (Back/Lay/Min/Max/Matched...) are never all-numeric.
+      if (toks.length < 2 || !toks.every((t) => isNumTok(t) || t === '—' || t === '-')) continue;
+      // Centre pair (v1.2.6): the ladder's live rate is the bright
+      // centre Back/Lay pair, never the faded side levels.
+      let back = null;
+      let lay = null;
+      if (withAmounts) {
+        if (toks.length < 4 || toks.length % 2 !== 0) continue;
+        const pairs = [];
+        for (let k = 0; k + 1 < toks.length; k += 2) pairs.push({ price: numVal(toks[k]), amount: toks[k + 1] });
+        const bi = Math.max(0, pairs.length - 4);
+        back = pairs[bi] || null; lay = pairs[bi + 1] || null;
+      } else {
+        const bi = Math.max(0, toks.length - 4);
+        back = { price: numVal(toks[bi]), amount: null };
+        lay = { price: numVal(toks[bi + 1]), amount: null };
+      }
+      if (!back || back.price === null || !lay || lay.price === null) continue;
+      rows.push({ team: null, positional: true, back, lay, suspended: false, ballRunning: false });
+    }
     return rows;
   }
 
@@ -569,6 +841,11 @@ function extractFullMarket(ALIASES) {
       out.matchOdds.matchedValue = numVal(mm[1]);
     }
     out.matchOdds.selections = parseOddsRows(sec, knownTeams, true);
+    if (out.matchOdds.selections.length === 0) {
+      // Blank-name page (v1.2.6): no name line exists, so the named
+      // parse found nothing — fall back to positional rows.
+      out.matchOdds.selections = parsePositionalOddsRows(sec, lineSrc.slice(moIdx, end), true);
+    }
     if (out.matchOdds.selections.length > 0) {
       out.sectionsFound.matchOdds = true;
     } else {
@@ -584,6 +861,10 @@ function extractFullMarket(ALIASES) {
     const sec = lines.slice(bmIdx, end);
     out.bookmaker.title = lines[bmIdx];
     out.bookmaker.selections = parseOddsRows(sec, knownTeams, false);
+    if (out.bookmaker.selections.length === 0) {
+      // Blank-name page (v1.2.6): positional fallback, same as Match Odds.
+      out.bookmaker.selections = parsePositionalOddsRows(sec, lineSrc.slice(bmIdx, end), false);
+    }
     if (out.bookmaker.selections.length > 0) {
       out.sectionsFound.bookmaker = true;
     } else {
@@ -596,36 +877,145 @@ function extractFullMarket(ALIASES) {
   // ---- Fancy Bet -----------------------------------------------------------
   // Rows are: name line, then [No price, No amount, Yes price, Yes amount].
   // Settled rows may show "—" instead of prices and/or a "Result: ..." line.
+  // A ball-running row shows "Ball Running" (one line, or "Ball" /
+  // "Running" on two lines) before or after its prices — the prices are
+  // KEPT and ballRunning: true flags it unbettable (display vs
+  // bettability are separate, owner 1 Dec 06:02). Each row also carries
+  // its Min/Max stake-limit detail verbatim ("Min/Max 1.00 / 1563.00",
+  // owner 1 Dec 06:04) or null when the page shows none.
+  // (Suspended fancy rows are still dropped, as before.)
   if (fyIdx >= 0) {
     const sec = lines.slice(fyIdx);
+    // After a row's prices: collect the row's Min/Max detail and a
+    // trailing Ball Running overlay, in either order (v1.2.6). Min/Max
+    // is captured EXACTLY as shown ("Min/Max 1.00 / 1563.00") per the
+    // owner's verbatim rule — never invented, null when absent.
+    // Returns { ballRunning, minMax, end } where end is the index of
+    // the last line consumed.
+    const fancyTail = (start) => {
+      let ballRunning = false;
+      let minMax = null;
+      let k = start;
+      for (let s = 0; s < 4 && k < sec.length; s += 1) {
+        const t = sec[k];
+        if (/^Ball Running$/i.test(t || '')) { ballRunning = true; k += 1; continue; }
+        if (/^Ball$/i.test(t || '') && /^Running$/i.test(sec[k + 1] || '')) { ballRunning = true; k += 2; continue; }
+        if (/^Min\/Max/i.test(t || '') && /^[\d,.]+\s*\/\s*[\d,.]+$/.test(sec[k + 1] || '')) {
+          minMax = `Min/Max ${sec[k + 1]}`; k += 2; continue;
+        }
+        if (/^[\d,.]+\s*\/\s*[\d,.]+$/.test(t || '')) { minMax = t; k += 1; continue; }
+        break;
+      }
+      return { ballRunning, minMax, end: k - 1 };
+    };
     for (let i = 1; i < sec.length; i += 1) {
       const line = sec[i];
       if (TAB_WORD.test(line)) continue;
+      // Min/Max is a per-row stake-limit label ("Min/Max" + a value
+      // line like "1.00 / 1563.00") — never a row name (v1.2.6: the
+      // value line used to become a bogus row named "1.00 / 1563.00"
+      // carrying the NEXT row's prices).
+      if (/^Min\/Max/i.test(line) || /^[\d,.]+\s*\/\s*[\d,.]+$/.test(line)) continue;
       if (/^Result:/i.test(line)) {
         if (out.fancy.length > 0) {
           out.fancy[out.fancy.length - 1].result = line.replace(/^Result:\s*/i, '').trim();
         }
         continue;
       }
-      if (isNumTok(line) || STOP.test(line) || line.length < 3) continue;
+      if (isNumTok(line) || STOP.test(line) || isMatchedTotalLine(line) || line.length < 3) continue;
+      // Ball-running row? Check the lines right after the name.
+      const next1 = sec[i + 1];
+      const next2 = sec[i + 2];
+      const brSingle = /^Ball Running$/i.test(next1 || '');
+      const brSplit = /^Ball$/i.test(next1 || '') && /^Running$/i.test(next2 || '');
+      if (brSingle || brSplit) {
+        // Overlay BEFORE the prices (v1.2.6): the prices still exist
+        // after the overlay — show them (owner 1 Dec 06:02), the bet
+        // stays blocked (ballRunning: true). Same 4-token lookahead
+        // as a normal row; none found -> price-less, as before.
+        const ovEnd = brSingle ? i + 1 : i + 2;
+        const toks = [];
+        let lastJ = ovEnd;
+        for (let j = ovEnd + 1; j < sec.length && toks.length < 4; j += 1) {
+          const t = sec[j];
+          if (isNumTok(t) || t === '—' || t === '-') { toks.push(t); lastJ = j; continue; }
+          if (isMatchedTotalLine(t)) continue;
+          if (TAB_WORD.test(t) || /^Result:/i.test(t)) continue;
+          if (/^Min\/Max/i.test(t) || /^[\d,.]+\s*\/\s*[\d,.]+$/.test(t)) continue;
+          break;
+        }
+        const dash = (t) => (t === '—' || t === '-' ? null : t);
+        const tail = fancyTail(lastJ + 1);
+        out.fancy.push({
+          name: line,
+          no: toks.length === 4 ? { price: numVal(toks[0]), amount: dash(toks[1]) } : { price: null, amount: null },
+          yes: toks.length === 4 ? { price: numVal(toks[2]), amount: dash(toks[3]) } : { price: null, amount: null },
+          result: null,
+          ballRunning: true,
+          minMax: tail.minMax,
+        });
+        i = tail.end;
+        continue;
+      }
       // Look ahead for exactly 4 number-ish tokens (allowing "—").
       const toks = [];
       let lastJ = i;
       for (let j = i + 1; j < sec.length && toks.length < 4; j += 1) {
         const t = sec[j];
         if (isNumTok(t) || t === '—' || t === '-') { toks.push(t); lastJ = j; continue; }
+        if (isMatchedTotalLine(t)) continue;
         if (TAB_WORD.test(t) || /^Result:/i.test(t)) continue;
+        if (/^Min\/Max/i.test(t) || /^[\d,.]+\s*\/\s*[\d,.]+$/.test(t)) continue;
         break;
       }
       if (toks.length === 4) {
         const dash = (t) => (t === '—' || t === '-' ? null : t);
+        // Trailing "Ball Running" overlay (v1.2.5) + Min/Max detail
+        // (v1.2.6): collected together, in either order, by fancyTail.
+        // The overlay flags the row ball-running but does NOT discard
+        // the prices: display and bettability are separate (owner
+        // 1 Dec 06:02) — the number is shown, the bet is blocked.
+        const tail = fancyTail(lastJ + 1);
+        const ballRunning = tail.ballRunning;
+        lastJ = tail.end;
         out.fancy.push({
           name: line,
           no: { price: numVal(toks[0]), amount: dash(toks[1]) },
           yes: { price: numVal(toks[2]), amount: dash(toks[3]) },
           result: null,
+          ballRunning,
+          minMax: tail.minMax,
         });
         i = lastJ;
+      }
+    }
+    if (out.fancy.length === 0) {
+      // VERBATIM RULE (owner 1 Dec 06:04): a fancy row whose real name
+      // cannot be read is DROPPED — never emitted with a placeholder
+      // name ("Fancy 1"...) and never guessed. So there is deliberately
+      // NO positional fallback for fancy rows (unlike Match Odds, whose
+      // rows can be named by table order). All that remains is a
+      // diagnostic note: if price tokens are present but no name was
+      // readable, say so — the FAIL-DIAG text then shows what the page
+      // actually contains, which is what the parser fix needs.
+      let unnamedRuns = 0;
+      let runLen = 0;
+      for (let k = 1; k < sec.length; k += 1) {
+        const t = sec[k];
+        if (isNumTok(t) || t === '—' || t === '-') { runLen += 1; continue; }
+        if (isMatchedTotalLine(t) || TAB_WORD.test(t) || /^Result:/i.test(t)) continue;
+        // A Min/Max line ends a row's prices (it belongs to the row
+        // just seen), so it is a run boundary, not a continuation.
+        if (/^Min\/Max/i.test(t) || /^[\d,.]+\s*\/\s*[\d,.]+$/.test(t)) {
+          if (runLen >= 4) unnamedRuns += 1;
+          runLen = 0; continue;
+        }
+        if (runLen >= 4) unnamedRuns += 1;
+        runLen = 0;
+      }
+      if (runLen >= 4) unnamedRuns += 1;
+      if (unnamedRuns > 0) {
+        out.notes.push(`fancy prices present but no row names readable — ${unnamedRuns} unnamed price-run(s) dropped, never guessed (verbatim rule)`);
       }
     }
     if (out.fancy.length > 0) {
@@ -635,6 +1025,77 @@ function extractFullMarket(ALIASES) {
     }
   } else {
     out.notes.push('Fancy Bet heading not found on page');
+  }
+
+  // Rain / dimmed market = CLOSED (v1.2.6, owner rule): when rain stops
+  // play the site dims the market (light-black overlay) and no bet may
+  // be placed. A dimmed centre pair must never be read as a live rate.
+  // Signals: (a) rain / bad-light words in the header/status text;
+  // (b) a dark translucent overlay covering the market area, or a
+  // dimming filter/opacity on the market element.
+  // NOTE: detectDimmedOverlay is defined INSIDE this function — the
+  // whole extractor is serialised into the page by page.evaluate, so
+  // it must be fully self-contained (no free variables).
+  function detectDimmedOverlay() {
+    try {
+      if (typeof document.querySelectorAll !== 'function'
+        || typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return false;
+      const els = document.querySelectorAll('body *');
+      let marketEl = null;
+      let marketArea = 0;
+      for (const el of els) {
+        if (el.children.length !== 0) continue;
+        if (!/match\s*odds/i.test(el.textContent || '')) continue;
+        const r = el.getBoundingClientRect();
+        const area = (r.width || 0) * (r.height || 0);
+        if (area > marketArea) { marketArea = area; marketEl = el; }
+      }
+      if (!marketEl) return false;
+      const mRect = marketEl.getBoundingClientRect();
+      // (a) dimming filter / opacity on the market element's ancestors.
+      let node = marketEl;
+      for (let depth = 0; node && depth < 8; depth += 1, node = node.parentElement) {
+        const cs = window.getComputedStyle(node);
+        const fb = /brightness\(\s*([\d.]+)\s*\)/.exec(cs.filter || '');
+        if (fb && parseFloat(fb[1]) < 0.85) return true;
+        const op = parseFloat(cs.opacity || '1');
+        if (!Number.isNaN(op) && op < 0.9) return true;
+      }
+      // (b) dark translucent overlay overlapping the market area.
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      for (const el of els) {
+        const r = el.getBoundingClientRect();
+        if ((r.width || 0) < 50 || (r.height || 0) < 50) continue;
+        const cs = window.getComputedStyle(el);
+        const pos = cs.position || '';
+        if (pos !== 'fixed' && pos !== 'absolute') continue;
+        const bg = cs.backgroundColor || '';
+        const m = /rgba?\(\s*0\s*,\s*0\s*,\s*0\s*(?:,\s*([\d.]+)\s*)?\)/.exec(bg);
+        if (!m) continue;
+        const alpha = m[1] === undefined ? 1 : parseFloat(m[1]);
+        const op = parseFloat(cs.opacity || '1');
+        const isTranslucentBlack = alpha >= 0.15 && alpha < 0.99;
+        const isOpaqueBlackDimmed = alpha >= 0.99 && op < 0.95;
+        if (!isTranslucentBlack && !isOpaqueBlackDimmed) continue;
+        const overlaps = r.left < mRect.right && r.right > mRect.left
+          && r.top < mRect.bottom && r.bottom > mRect.top;
+        const big = vw > 0 && vh > 0 && (r.width * r.height) > vw * vh * 0.25;
+        if (overlaps || big) return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+  out.marketClosed = false;
+  const headerText = lines.slice(0, Math.min(headEnd, 80)).join(' ');
+  if (/rain|bad light/i.test(headerText) || (out.statusText && /rain|bad light/i.test(out.statusText))) {
+    out.marketClosed = true;
+    out.notes.push('market closed: rain / bad light in page text');
+  } else if (detectDimmedOverlay()) {
+    out.marketClosed = true;
+    out.notes.push('market closed: dimmed overlay detected on market area');
   }
 
   return out;
@@ -774,9 +1235,10 @@ function cleanTeamName(name) {
 // Match Odds row is one of these, the row is a totals/yes-no market that
 // was scraped in place of the teams (real cases seen live: "over-vs-under",
 // "braga-b-vs-over", "hyderabad-v-vs-over") — it must never become
-// home/away. A bare "Draw" is also generic here: it is the middle row of
-// a football 3-way market, never home or away.
-const GENERIC_SELECTION = /^(over|under|yes|no|draw|tie|odd|even)(\s+.*)?$/i;
+// home/away. "Draw" / "The Draw" is also generic here: it is the middle
+// row of a football 3-way market (and a Test Match Odds row), never home
+// or away.
+const GENERIC_SELECTION = /^(the\s+)?(over|under|yes|no|draw|tie|odd|even)(\s+.*)?$/i;
 
 // Sport inference — a Node-side mirror of the backend's inferSport()
 // (backend/server/index.js). Same lists, same order, same rules, so the
@@ -847,6 +1309,32 @@ function buildSnapshot(raw, fallbackTitle, fallbackSport) {
     // title for a distinct away team (or leave it null: unpushable).
     away = (titleTeams && titleTeams.away !== home) ? titleTeams.away : null;
   }
+  // Score-header codes as a last team source (v1.2.6): when the page
+  // yields no team names anywhere (blank-name pages, generic-only
+  // odds rows, unparseable title), the score header still names both
+  // teams. Order is the header's order, not the odds-table order —
+  // the snapshot still gets a valid matchKey instead of being
+  // unpushable; the backend matches on the team-name set.
+  if ((!home || !away) && raw.codeScores) {
+    const codeTeams = Object.keys(raw.codeScores).map((c) => TEAM_ALIASES[c] || c);
+    if (!home && codeTeams[0]) home = codeTeams[0];
+    if (!away && codeTeams[1] && codeTeams[1] !== home) away = codeTeams[1];
+  }
+  // Positional rows (v1.2.6): name blank-name selections by table
+  // order — home, away, then The Draw.
+  const assignPositional = (list) => {
+    if (!Array.isArray(list)) return;
+    const posTeams = [home, away, 'The Draw'];
+    let pi = 0;
+    for (const s of list) {
+      if (s && s.positional && !s.team) {
+        s.team = posTeams[pi] || null;
+        pi += 1;
+      }
+    }
+  };
+  assignPositional(sels);
+  assignPositional(raw.bookmaker && raw.bookmaker.selections);
   const matchKey = home && away ? `${slugify(home)}-vs-${slugify(away)}` : null;
   // Sport: the In-Play list section heading wins when it named a real
   // sport; 'other'/missing from the list means "no grouping seen", so
@@ -876,12 +1364,32 @@ function buildSnapshot(raw, fallbackTitle, fallbackSport) {
     }
   }
 
+  // Rain-dimmed market = CLOSED (v1.2.6): the market is unbettable,
+  // but the prices are still SHOWN — display and bettability are
+  // separate (owner 1 Dec 06:02): the number is displayed, the bet is
+  // blocked. So selections are flagged suspended and fancy rows
+  // ball-running, with their prices KEPT. The backend refuses bets on
+  // suspended/ball-running rows (409). The next scrape self-heals
+  // when the overlay lifts.
+  if (raw.marketClosed) {
+    for (const list of [raw.matchOdds && raw.matchOdds.selections, raw.bookmaker && raw.bookmaker.selections]) {
+      if (!Array.isArray(list)) continue;
+      for (const s of list) {
+        s.suspended = true; s.ballRunning = false;
+      }
+    }
+    for (const f of raw.fancy || []) {
+      f.ballRunning = true;
+    }
+  }
+
   const data = {
     source: 'wbhbhks5x3.xyz',
     matchKey,
     home,
     away,
     sport, // 'cricket' | 'football' | 'tennis' | 'other' — list section, else inferred (v1.2.2)
+    marketClosed: !!raw.marketClosed, // rain / dimmed overlay — fail-closed (v1.2.6)
     title: home && away ? `${home} vs ${away}` : raw.pageTitle,
     league: raw.league,
     venue: raw.venue,
@@ -910,6 +1418,46 @@ function buildSnapshot(raw, fallbackTitle, fallbackSport) {
   return data;
 }
 
+// Failure classification + diagnostic payload (v1.2.6). The old
+// "no market data found" message said nothing about WHAT the page
+// actually contains — the diag is the only window into the real DOM
+// from the owner's PC, so it carries the page title, the parser
+// notes, the visible-text length and head, the tab URL, whether the
+// market was rain-dimmed, and a failure kind.
+function classifyFailPage(raw) {
+  const head = String(raw.textHead || '').toLowerCase();
+  const len = raw.textLen || 0;
+  if (len < 150) return 'loading-or-empty';
+  if (/loading|please wait|connecting/.test(head)) return 'loading';
+  if (/no (markets|odds|events)|not available|coming soon|market (closed|suspended)|no live/.test(head)) return 'no-markets';
+  return 'content-but-no-headings';
+}
+function makeFailDiag(entry, raw) {
+  return {
+    eventId: entry.eventId,
+    url: entry.url,
+    title: raw.pageTitle || entry.title || null,
+    textLen: raw.textLen || 0,
+    textHead: raw.textHead || '',
+    notes: (raw.notes || []).join(' | '),
+    sectionsFound: raw.sectionsFound || null,
+    marketClosed: !!raw.marketClosed,
+    kind: classifyFailPage(raw),
+  };
+}
+function logFailDiag(entry, diag) {
+  // Throttled: log when the page text changes, else at most once a minute.
+  const now = Date.now();
+  if (diag.textHead === entry.lastFailDiagKey && now - (entry.lastFailDiagLogAt || 0) < 60000) {
+    entry.lastFailDiag = diag;
+    return;
+  }
+  entry.lastFailDiagKey = diag.textHead;
+  entry.lastFailDiagLogAt = now;
+  entry.lastFailDiag = diag;
+  console.warn(`[scraper] FAIL-DIAG (${entry.eventId}) kind=${diag.kind} marketClosed=${diag.marketClosed} title=${JSON.stringify(diag.title)} textLen=${diag.textLen} notes=${diag.notes} | url=${diag.url} | text: ${diag.textHead}`);
+}
+
 async function scrapeMatchPage(entry) {
   if (!entry.page || entry.page.isClosed()) throw new Error('match tab is closed');
   let raw = await entry.page.evaluate(extractFullMarket, TEAM_ALIASES);
@@ -933,7 +1481,13 @@ async function scrapeMatchPage(entry) {
     }
   }
   if (!raw.matchOdds.selections.length && !raw.fancy.length && !raw.winProbability.length) {
-    throw new Error('no market data found in page DOM — headings may have changed');
+    // Failure diagnostics (v1.2.6): the old message said nothing about
+    // WHAT the page actually contains. Attach the diag so the caller
+    // can log it — page title, parser notes, visible-text length and
+    // head, tab URL, and a failure kind. No more blind retries.
+    const err = new Error('no market data found in page DOM — headings may have changed');
+    err.diag = makeFailDiag(entry, raw);
+    throw err;
   }
   // entry.title is the In-Play list title ("X vs Y") — the fallback
   // buildSnapshot uses when the page DOM names no teams. entry.sport is
@@ -1031,6 +1585,7 @@ async function scrapeOneMatch(entry) {
     await pushToBackend(entry, data);
   } catch (err) {
     entry.consecutiveFailures += 1;
+    if (err.diag) logFailDiag(entry, err.diag);
     console.warn(`[scraper] scrape failed (${entry.eventId} ${entry.consecutiveFailures}/${MAX_CONSECUTIVE_FAILURES}):`, err.message);
     if (entry.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
       // Reload this tab once; discovery drops it if it finished, or
@@ -1306,6 +1861,7 @@ app.get('/api/get-all-rates', (req, res) => {
       ageMs: null,
       sectionsFound: null,
       notes: ['no snapshot yet — tab still loading'],
+      diag: e.lastFailDiag || null, // v1.2.6: why this tab is failing
       push: {
         backendUrl: BACKEND_URL,
         lastPushAt: e.lastPushAt,
@@ -1420,6 +1976,7 @@ if (process.env.NODE_ENV === 'test') {
     buildSnapshot, parseTitleTeams, slugify, pushToBackend,
     extractFullMarket, extractMatchLinks, inferSportFromText,
     cleanTeamName, scrapeMatchPage, openMatchTab, TEAM_ALIASES,
+    classifyFailPage, makeFailDiag, // v1.2.6 failure diagnostics
     _setBrowser: (b) => { browser = b; },
   };
 }

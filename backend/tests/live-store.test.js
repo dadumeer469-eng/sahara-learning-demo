@@ -64,20 +64,19 @@ test('snapshots older than ~2h prune lazily', () => {
   assert.ok(list.find((r) => r.matchKey === 'fresh-vs-team'));
 });
 
-test('synthetic live event: a snapshot with no mirror event lists the match (outage recovery)', () => {
+test('scraped-only snapshot creates NO event (owner 1 Dec 06:05/06:06 — no listing, no live mark)', () => {
   const store = createLiveStore();
   store.ingestSnapshot(snap('mumbai-vs-warriorz-women', 'Mumbai', 'Warriorz Women'));
-  const evs = store.allEvents();
-  assert.equal(evs.length, 1);
-  assert.equal(evs[0].id, 'scraped-mumbai-vs-warriorz-women');
-  assert.equal(evs[0].status, 'live');
-  assert.equal(evs[0].synthetic, true);
-  assert.equal(evs[0].home, 'Mumbai');
-  // The scraped row now resolves to a live event (live-all gate).
-  assert.ok(store.eventForScrapedRow({ home: 'Mumbai', away: 'Warriorz Women' }));
+  // No mirror event is created: the match is not on Crex, so it must
+  // never appear in /sports/events, in live-all, or with a LIVE badge.
+  assert.equal(store.allEvents().length, 0);
+  assert.equal(store.eventForScrapedRow({ home: 'Mumbai', away: 'Warriorz Women' }), null);
+  // The snapshot itself is still stored (rates API + WS broadcast).
+  assert.equal(store.latestSnapshots().length, 1);
+  assert.equal(store.latestSnapshots()[0].matchKey, 'mumbai-vs-warriorz-women');
 });
 
-test('synthetic event is NOT created when the mirror already has the match', () => {
+test('snapshot for a mirrored match creates no extra event', () => {
   const store = createLiveStore();
   store.upsertEvent(realEvent('cbz-1', 'Alpha', 'Beta', 'upcoming'), null);
   store.ingestSnapshot(snap('alpha-vs-beta', 'Alpha', 'Beta'));
@@ -85,15 +84,16 @@ test('synthetic event is NOT created when the mirror already has the match', () 
   assert.equal(store.allEvents()[0].id, 'cbz-1');
 });
 
-test('real Crex event replaces its synthetic twin (same teams)', () => {
+test('a later Crex event for a previously scraped-only match lists the real event', () => {
   const store = createLiveStore();
   store.ingestSnapshot(snap('alpha-vs-beta', 'Alpha', 'Beta'));
-  assert.equal(store.allEvents()[0].synthetic, true);
+  assert.equal(store.allEvents().length, 0);
   store.upsertEvent(realEvent('cbz-9', 'Alpha', 'Beta', 'live'), null);
   const evs = store.allEvents();
   assert.equal(evs.length, 1);
   assert.equal(evs[0].id, 'cbz-9');
-  assert.equal(evs[0].synthetic, undefined);
+  // The snapshot now resolves to the live Crex event (live-all gate).
+  assert.ok(store.eventForScrapedRow({ home: 'Alpha', away: 'Beta' }));
 });
 
 test('market overrides survive a poll rebuild; settled markets never resurrect', () => {
@@ -107,11 +107,11 @@ test('market overrides survive a poll rebuild; settled markets never resurrect',
   assert.equal(store.setMarketStatus('cbz-1', 'No Such Market', 'suspended'), null);
 });
 
-test('markFinished locks the event; clearSnapshots drops synthetics too', () => {
+test('markFinished locks the event; clearSnapshots drops snapshots only, never events', () => {
   const store = createLiveStore();
   store.upsertEvent(realEvent('cbz-1', 'Alpha', 'Beta', 'live'), null);
   store.ingestSnapshot(snap('mumbai-vs-warriorz-women', 'Mumbai', 'Warriorz Women'));
-  assert.equal(store.allEvents().length, 2);
+  assert.equal(store.allEvents().length, 1);
   store.markFinished('cbz-1', { winner: 'Alpha' });
   assert.equal(store.getEvent('cbz-1').status, 'finished');
   assert.equal(store.getEvent('cbz-1').result.winner, 'Alpha');

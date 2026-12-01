@@ -225,53 +225,68 @@ selections table, no kill-switch/freeze per agent.
 
 ## 13. Feature checklist for the rebuild (Phase 2)
 
+> Rebuild status (1 Dec 2026, verified in code + backend tests): every
+> item ticked above is implemented and tested (admin/agent test suites:
+> hierarchy, caps, scoping, freeze, differential commission, weekly
+> settlements + CSV, reversals, risk/exposure, liability ceiling,
+> unsettled-but-finished queue via GET /admin/risk + /admin/dashboard,
+> market controls, reports, settings, audit log, agent own view).
+> Deviations (deliberate, do NOT "fix" without the owner):
+> - Role stays `'admin'` (labelled "Master Admin" in the UI) — NOT
+>   renamed to `master_admin` (blast radius).
+> - Sub-agent creation is NOT implemented — master admin creates agents
+>   only; agents create players.
+> - Player top-up requests were intentionally DELETED (2026-12-01).
+>   Money moves only through the admin panel (POST /admin/users/:id/credit,
+>   /admin/agents top-up/top-down). There is no request/approve flow.
+
 ### Hierarchy & roles
 - [ ] Roles: master_admin, agent, player (sub-agent later, same code path).
-- [ ] `users.parent_id` — every agent and player has exactly one parent.
-- [ ] Master admin creates agents (name, email, password, credit limit,
+- [x] `users.parent_id` — every agent and player has exactly one parent.
+- [x] Master admin creates agents (name, email, password, credit limit,
       commission %); agents create players under themselves.
-- [ ] Child commission % can never exceed parent's %; child credit limit can
+- [x] Child commission % can never exceed parent's %; child credit limit can
       never exceed parent's remaining credit. Enforced in the backend.
-- [ ] Visibility scoping in every admin endpoint: an agent's queries return
+- [x] Visibility scoping in every admin endpoint: an agent's queries return
       only its downline.
 
 ### Agents (master admin view)
-- [ ] Agents list: each agent with players count, credit limit, credit used,
+- [x] Agents list: each agent with players count, credit limit, credit used,
       balance, turnover, open exposure, GGR, commission % and commission
       earned (current period).
-- [ ] Agent detail: its players, its bets, its exposure per event, its
+- [x] Agent detail: its players, its bets, its exposure per event, its
       settlement statement.
-- [ ] Credit top-up / top-down per agent (audit-logged).
-- [ ] Block / freeze agent (kills its whole downline's betting instantly);
+- [x] Credit top-up / top-down per agent (audit-logged).
+- [x] Block / freeze agent (kills its whole downline's betting instantly);
       unblock. Delete only with no open bets and no balance.
 
 ### Players (agent + master views)
-- [ ] Players list scoped to the viewer's downline, with owning agent shown.
-- [ ] Player detail: balance, exposure, bet history, transactions, limits
+- [x] Players list scoped to the viewer's downline, with owning agent shown.
+- [x] Player detail: balance, exposure, bet history, transactions, limits
       (max stake, max win), block/unblock, balance adjust with reason.
-- [ ] Player creation by agent (under the agent) and by master admin
+- [x] Player creation by agent (under the agent) and by master admin
       (assign to an agent).
 
 ### Credit & commission engine
-- [ ] Credit limits per account; allocation cannot exceed parent's remaining.
-- [ ] Differential commission: each tier earns (own rate − downline rate) on
+- [x] Credit limits per account; allocation cannot exceed parent's remaining.
+- [x] Differential commission: each tier earns (own rate − downline rate) on
       the downline's settled GGR; computed from settled bets only.
-- [ ] Weekly settlement statement per agent: turnover, GGR, rate, commission,
+- [x] Weekly settlement statement per agent: turnover, GGR, rate, commission,
       balance carried forward; CSV export.
-- [ ] Reversals (void/corrected result) post reversing commission entries;
+- [x] Reversals (void/corrected result) post reversing commission entries;
       history never edited.
 
 ### Risk & exposure
-- [ ] Site-wide, per-event, per-market and per-agent open exposure.
-- [ ] Top selections table (event → market → outcome: bets, stake, potential
+- [x] Site-wide, per-event, per-market and per-agent open exposure.
+- [x] Top selections table (event → market → outcome: bets, stake, potential
       payout, net exposure).
-- [ ] Liability ceilings per market (setting) with warning when approached.
-- [ ] Unsettled-but-finished queue.
+- [x] Liability ceilings per market (setting) with warning when approached.
+- [x] Unsettled-but-finished queue.
 
 ### Market controls
-- [ ] Per-market suspend / resume; per-event settle with result (home/away/
+- [x] Per-market suspend / resume; per-event settle with result (home/away/
       void); void bet with reason; manual settle of a single bet.
-- [ ] Every market action audit-logged with who/when/before/after.
+- [x] Every market action audit-logged with who/when/before/after.
 
 ### Payments (demo credits)
 - [ ] Top-up requests: player requests, owning agent or master approves /
@@ -279,19 +294,19 @@ selections table, no kill-switch/freeze per agent.
 - [ ] Master sees all requests; agent sees only its own players'.
 
 ### Dashboard
-- [ ] Today's book: turnover, potential payout, open liability (live vs
+- [x] Today's book: turnover, potential payout, open liability (live vs
       pre-match), GGR today, bets placed, 7-day trend, top markets, top
       players, unsettled-but-finished count.
-- [ ] Agent leaderboard (turnover, GGR, active players).
+- [x] Agent leaderboard (turnover, GGR, active players).
 
 ### Reports, settings, audit
-- [ ] Reports: per-agent P&L + turnover, daily turnover/GGR, top
+- [x] Reports: per-agent P&L + turnover, daily turnover/GGR, top
       winners/losers, CSV export.
-- [ ] Settings: commission ceilings, min/max stake, site max win, maintenance
+- [x] Settings: commission ceilings, min/max stake, site max win, maintenance
       mode, announcement banner.
-- [ ] Audit log: every admin action with who/when/before/after; not editable.
+- [x] Audit log: every admin action with who/when/before/after; not editable.
 
 ### Agent's own view
-- [ ] When an agent logs in, /admin shows the AGENT panel: only their players,
+- [x] When an agent logs in, /admin shows the AGENT panel: only their players,
       their exposure, their commission, their settlement — never another
       branch, never master settings.
