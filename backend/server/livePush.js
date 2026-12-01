@@ -32,14 +32,34 @@ const HEARTBEAT_MS = 30000;
  * @param {() => Array} getLatestSnapshots — returns the latest snapshot
  *   per match (same shape as GET /api/scraped-rates). Called on every
  *   new connection so the client never waits for the next push.
- * @returns {{ broadcast(snapshot: object): number, clients(): number, close(): void }}
+ * @returns {{ broadcast(snapshot: object): number, broadcastScore(update: object): number, clients(): number, close(): void }}
  */
+//   { type: 'score', eventId, score, statusText, innings, liveDetail,
+//     crr, target, ... } — a live match's score/balls changed (Crex poll
+//     saw a new ball/run). Broadcast the moment the poll ingests it, so
+//     the market page's ScoreCard re-renders in ~1 s instead of waiting
+//     for its 30s poll. Only changed matches are sent; unchanged ticks
+//     send nothing. The payload is the served shape from
+//     GET /sports/events/:id, so the frontend applies it with no refetch.
 function attachLivePush(server, getLatestSnapshots) {
   const wss = new WebSocketServer({ server });
 
   /** Broadcast one snapshot to every connected, still-open client. */
   function broadcast(snapshot) {
     const message = JSON.stringify({ type: 'rate', ...snapshot });
+    let delivered = 0;
+    wss.clients.forEach((ws) => {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(message);
+        delivered += 1;
+      }
+    });
+    return delivered;
+  }
+
+  /** Broadcast one live-score update (see header) to every open client. */
+  function broadcastScore(update) {
+    const message = JSON.stringify({ type: 'score', ...update });
     let delivered = 0;
     wss.clients.forEach((ws) => {
       if (ws.readyState === ws.OPEN) {
@@ -81,6 +101,7 @@ function attachLivePush(server, getLatestSnapshots) {
 
   return {
     broadcast,
+    broadcastScore,
     clients: () => wss.clients.size,
     close: () => {
       clearInterval(heartbeat);

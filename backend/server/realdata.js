@@ -112,9 +112,17 @@ const MAPPING_URL = 'https://oc.crickapi.com/mapping/getHomeMapData';
 // per LIVE match per poll (usually 1–3); failures never fail the poll.
 const SV3_URL = 'https://api.goscorer.com/api/v3/getSV3';
 const FEED_URL = TOP_MATCHES_URL;
-// 30 s poll, same as before — the feed itself refreshes on roughly that
-// cadence, and polling faster would only re-read the same payload.
-const POLL_MS = Math.max(30000, Number(process.env.SAHARA_REAL_POLL_MS || 30000));
+// 10 s poll (was 30 s) — owner-measured 1 Dec 2026: at 30 s our site ran
+// 1-2 balls behind the reference site (Crex moved a ball inside one poll
+// window, and the frontend's own 30 s poll added a second window). The
+// feed's SV3 detail updates ball-by-ball, so the old "feed refreshes on
+// roughly a 30 s cadence" assumption was wrong. A full poll is cheap —
+// 1 top-matches POST + 1 SV3 GET per live match + mapping only for
+// uncached keys; ingest writes in-memory only, Turso only on settlement
+// — so 10 s costs ~3x the requests of 30 s and no extra Turso writes.
+// Floor 5 s: faster than that would only re-read the same SV3 payload
+// between balls (a ball takes ~25-40 s in any format).
+const POLL_MS = Math.max(5000, Number(process.env.SAHARA_REAL_POLL_MS || 10000));
 const USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 '
   + '(KHTML, like Gecko) Chrome/120.0 Safari/537.36';
 // The crex-web platform header is what unlocks the full top-matches list
@@ -1206,7 +1214,7 @@ function sv3PlayerKeys(raw) {
 // and age out of the mirror; finished matches are kept a week for
 // reports/history.
 
-function createRealDataPoller({ db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets, fetchImpl, onPoll }) {
+function createRealDataPoller({ db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets, fetchImpl, onPoll, onLiveScore }) {
   const doFetch = fetchImpl || globalThis.fetch;
   let timer = null;
   let running = false;
@@ -1216,6 +1224,27 @@ function createRealDataPoller({ db, liveStore, changeBalance, settleEvent, settl
   // Mapping cache (f_key -> entry), like the site's localStorage cache:
   // only keys never seen before are requested.
   const mapCache = { t: new Map(), s: new Map(), v: new Map(), p: new Map() };
+
+// Score signature for the live-score diff: everything the ScoreCard
+// renders for a live match. JSON of the served fields — cheap and exact;
+// a new ball changes liveDetail.balls, a new run changes score.
+function scoreSignature(ev) {
+  return JSON.stringify([ev.score, ev.statusText, ev.innings, ev.liveDetail,
+    ev.crr, ev.target, ev.needsRuns, ev.dayNumber, ev.inningsLabel, ev.overNumber]);
+}
+
+// Served-shape score payload for the WS 'score' message — the same fields
+// the market page's ScoreCard reads from GET /sports/events/:id, so the
+// frontend can apply it straight onto its event state with no refetch.
+function scorePayload(ev) {
+  return {
+    eventId: ev.id, status: ev.status, score: ev.score, statusText: ev.statusText,
+    innings: ev.innings ?? null, liveDetail: ev.liveDetail ?? null,
+    crr: ev.crr ?? null, target: ev.target ?? null, needsRuns: ev.needsRuns ?? null,
+    dayNumber: ev.dayNumber ?? null, inningsLabel: ev.inningsLabel ?? null,
+    overNumber: ev.overNumber ?? null, updatedAt: ev._updatedAt ?? new Date().toISOString(),
+  };
+}
 
   async function pollOnce() {
     try {
@@ -1291,10 +1320,33 @@ function createRealDataPoller({ db, liveStore, changeBalance, settleEvent, settl
         // outage on first boot) — do NOT wipe the DB with an empty ingest.
         throw new Error('Crex parse: 0 matches parsed from a non-empty feed');
       }
+      // BALL-BY-BALL LAG FIX (1 Dec 2026): snapshot the live scores
+      // BEFORE ingest so the diff below can tell exactly which matches
+      // moved (a new ball, a new run, a status change) in this tick.
+      const beforeScores = new Map();
+      for (const ev of liveStore.allEvents()) {
+        if (ev.status === 'live') beforeScores.set(ev.id, scoreSignature(ev));
+      }
       lastCounts = ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid,
         payload: { topMatches: top, mapping, liveDetail }, settleLineBets });
       lastOkAt = nowIso();
       lastError = null;
+      // Broadcast live-score changes the moment a poll sees them, so the
+      // market page re-renders in ~1 s over the WebSocket instead of
+      // discovering the new ball on its 30 s poll. Only changed matches
+      // are sent (unchanged ticks send nothing); a match that just went
+      // live or just finished is included, so the page never shows a
+      // stale score. A failing hook must never break polling.
+      if (onLiveScore) {
+        try {
+          const changed = [];
+          for (const ev of liveStore.allEvents()) {
+            if (ev.status !== 'live' && ev.status !== 'finished') continue;
+            if (beforeScores.get(ev.id) !== scoreSignature(ev)) changed.push(scorePayload(ev));
+          }
+          if (changed.length) onLiveScore(changed);
+        } catch (err) { console.error('[realdata] onLiveScore hook failed:', err.message); }
+      }
       // Optional hook after each successful ingest (the exchange module
       // uses it to refresh bot liquidity around the new model odds). A
       // failing hook must never break polling.

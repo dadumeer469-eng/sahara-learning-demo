@@ -224,10 +224,10 @@ const eventRow = (r) => {
 const liveStore = createLiveStore();
 
 // Real cricket data poller (Crex live-score feed — see realdata.js).
-// Polls every 30 s (the feed's own CDN cache floor), upserts real
-// fixtures/live scores/results into the IN-MEMORY events mirror (ids
-// "cbz-*"), prices them with our own demo odds model and settles
-// finished matches through the same shared settlement logic.
+// Polls every 10 s (was 30 s — owner-measured 1-2 ball lag at 30 s),
+// upserts real fixtures/live scores/results into the IN-MEMORY events
+// mirror (ids "cbz-*"), prices them with our own demo odds model and
+// settles finished matches through the same shared settlement logic.
 // Started only when this file is run as the server; SAHARA_REAL=0 disables.
 //
 // NOTE (2026-11-30, Meer's direct order): the simulated live-cricket
@@ -239,7 +239,21 @@ const realdata = createRealDataPoller({
   // After every successful feed ingest, the exchange's two disclosed
   // liquidity bots re-post their standing offers around the fresh
   // SCRAPED rates (server/exchange.js). Demo liquidity only — play credits.
-  onPoll: () => exchange.refreshBotLiquidity(db, liveStore, changeBalance),
+  // CHUNKED (speed fix 2, 1 Dec 2026): the old synchronous refresh did
+  // ~210 sequential Turso round-trips in one burst and froze the event
+  // loop for 8-22 s (admin panel stuck on "loading"). The chunked
+  // variant plans the same work but executes one offer per setImmediate
+  // tick, so HTTP/WS keep flowing; end state is identical.
+  onPoll: () => exchange.refreshBotLiquidityChunked(db, liveStore, changeBalance),
+  // BALL-BY-BALL LAG FIX (1 Dec 2026): the moment a poll sees a live
+  // score/balls change, push it over the WebSocket so the market page
+  // re-renders in ~1 s instead of waiting for its 30 s poll. `livePush`
+  // is created below (line ~2545) but this hook only ever fires after
+  // realdata.start(), so the reference is live by then.
+  onLiveScore: (updates) => {
+    if (!livePush) return;
+    for (const u of updates) livePush.broadcastScore(u);
+  },
 });
 const betRow = (r) => ({
   id: r.id, eventId: r.event_id, market: r.market, selection: r.selection,
