@@ -1323,9 +1323,16 @@ function scorePayload(ev) {
       // BALL-BY-BALL LAG FIX (1 Dec 2026): snapshot the live scores
       // BEFORE ingest so the diff below can tell exactly which matches
       // moved (a new ball, a new run, a status change) in this tick.
+      // Snapshot live AND finished matches: a match that finished in an
+      // EARLIER tick must stay silent on later unchanged polls. (Bug
+      // found live 1 Dec ~10:30: the before-map held live matches only,
+      // so every already-finished match — NZ v India, etc. — looked
+      // "changed" on every 10 s poll and re-broadcast its stale score
+      // forever; the WS log showed the same 8 finished events every
+      // poll with identical server timestamps.)
       const beforeScores = new Map();
       for (const ev of liveStore.allEvents()) {
-        if (ev.status === 'live') beforeScores.set(ev.id, scoreSignature(ev));
+        if (ev.status === 'live' || ev.status === 'finished') beforeScores.set(ev.id, scoreSignature(ev));
       }
       lastCounts = ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid,
         payload: { topMatches: top, mapping, liveDetail }, settleLineBets });

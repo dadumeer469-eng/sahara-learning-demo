@@ -123,3 +123,58 @@ test('ball lag: live-score changes broadcast on change, silent when unchanged', 
   assert.equal(ev.score.team1[0].runs, 2);
   assert.equal(ev.liveDetail.balls.find((o) => o.over === 2).balls.length, 4);
 });
+
+// Finished matches must NOT re-broadcast on later unchanged polls
+// (regression, found live 1 Dec ~10:30: the before-map held live
+// matches only, so every already-finished match re-broadcast its stale
+// score on every 10 s poll — the WS log showed the same 8 finished
+// events every poll with identical server timestamps).
+test('ball lag: finished match broadcasts once on finishing, then stays silent', async () => {
+  const calls = [];
+  const finFetch = (headline, balls, finished) => {
+    const f = makeFetch(headline, balls);
+    if (!finished) return f;
+    // Same match, finished: n 8 + result text (mirrors the Complete
+    // payloads the admin tests use).
+    return async (url) => {
+      const res = await f(url);
+      if (String(url).startsWith(TOP_MATCHES_URL)) {
+        const top = await res.json();
+        top['990051'] = {
+          ...top['990051'], n: 8, res: 'Match Drawn', a: '',
+        };
+        return { ok: true, json: async () => top };
+      }
+      return res;
+    };
+  };
+  const poller = createRealDataPoller({
+    db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+    fetchImpl: finFetch('2/0(2.1', ['1', '0', '0', '0'], false),
+    onLiveScore: (updates) => calls.push(...updates),
+  });
+  // Live tick first (the match is already in the mirror from the
+  // previous test at 2/0, 2.1 ov — an unchanged live poll stays silent).
+  const r1 = await poller.pollOnce();
+  assert.equal(r1.ok, true);
+  assert.equal(calls.length, 0, `unchanged live poll must stay silent, got ${calls.length}`);
+
+  // The match finishes (same score, result set): exactly one broadcast.
+  const pollerFin = createRealDataPoller({
+    db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+    fetchImpl: finFetch('2/0(2.1', ['1', '0', '0', '0'], true),
+    onLiveScore: (updates) => calls.push(...updates),
+  });
+  const r2 = await pollerFin.pollOnce();
+  assert.equal(r2.ok, true);
+  assert.equal(calls.length, 1, `finishing must broadcast once, got ${calls.length}`);
+  assert.equal(calls[0].status, 'finished');
+
+  // Two more unchanged finished polls: silent both times (the regression).
+  const r3 = await pollerFin.pollOnce();
+  assert.equal(r3.ok, true);
+  assert.equal(calls.length, 1, `unchanged finished poll must stay silent, got ${calls.length}`);
+  const r4 = await pollerFin.pollOnce();
+  assert.equal(r4.ok, true);
+  assert.equal(calls.length, 1, `second unchanged finished poll must stay silent, got ${calls.length}`);
+});
