@@ -1,6 +1,6 @@
 'use strict';
 // ===========================================================================
-// SAHARA LEARNING BACKEND — demo/teaching server for the sahara-frontend UI.
+// SAHARA BACKEND — server for the sahara-frontend UI.
 //
 // *** VIRTUAL PLAY CREDITS ONLY. NO REAL MONEY. ***
 // There are deliberately NO payment gateways, NO real deposit/withdraw,
@@ -76,15 +76,15 @@ function getUser(req) {
 
 function requireUser(req, res) {
   const user = getUser(req);
-  if (!user) { send(res, 401, { error: 'Unauthorized — login required (demo auth)' }); return null; }
+  if (!user) { send(res, 401, { error: 'Unauthorized — login required' }); return null; }
   // A blocked user's existing token stops working immediately.
-  if (user.blocked) { send(res, 403, { error: 'This account has been blocked by the admin (demo)' }); return null; }
+  if (user.blocked) { send(res, 403, { error: 'This account has been blocked by the admin' }); return null; }
   // Kill-switch: a blocked AGENT freezes its whole downline instantly —
   // every player under it is refused, even though the player row itself
   // is not blocked (research §3/§6).
   const frozen = agents.blockedAncestor(db, user);
   if (frozen && frozen.id !== user.id) {
-    send(res, 403, { error: 'Your agent account has been frozen by the admin — betting is paused (demo)' });
+    send(res, 403, { error: 'Your agent account has been frozen by the admin — betting is paused' });
     return null;
   }
   return user;
@@ -98,7 +98,7 @@ function requireUser(req, res) {
 function requireStaff(req, res) {
   const user = requireUser(req, res); if (!user) return null;
   if (user.role !== 'admin' && user.role !== 'agent') {
-    send(res, 403, { error: 'Admin access required (demo)' }); return null;
+    send(res, 403, { error: 'Admin access required' }); return null;
   }
   return user;
 }
@@ -107,7 +107,7 @@ function requireStaff(req, res) {
 // from the token payload or anything the client sends. Non-admins get 403.
 function requireAdmin(req, res) {
   const user = requireUser(req, res); if (!user) return null;
-  if (user.role !== 'admin') { send(res, 403, { error: 'Admin access required (demo)' }); return null; }
+  if (user.role !== 'admin') { send(res, 403, { error: 'Admin access required' }); return null; }
   return user;
 }
 
@@ -226,7 +226,7 @@ const liveStore = createLiveStore();
 // Real cricket data poller (Crex live-score feed — see realdata.js).
 // Polls every 10 s (was 30 s — owner-measured 1-2 ball lag at 30 s),
 // upserts real fixtures/live scores/results into the IN-MEMORY events
-// mirror (ids "cbz-*"), prices them with our own demo odds model and
+// mirror (ids "cbz-*"), prices them with our own odds model and
 // settles finished matches through the same shared settlement logic.
 // Started only when this file is run as the server; SAHARA_REAL=0 disables.
 //
@@ -238,7 +238,7 @@ const realdata = createRealDataPoller({
   db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
   // After every successful feed ingest, the exchange's two disclosed
   // liquidity bots re-post their standing offers around the fresh
-  // SCRAPED rates (server/exchange.js). Demo liquidity only — play credits.
+  // SCRAPED rates (server/exchange.js). Liquidity bots only — play credits.
   // CHUNKED (speed fix 2, 1 Dec 2026): the old synchronous refresh did
   // ~210 sequential Turso round-trips in one burst and froze the event
   // loop for 8-22 s (admin panel stuck on "loading"). The chunked
@@ -289,10 +289,10 @@ const route = (method, pattern, handler) => routes.push({ method, pattern, handl
 
 // ---- health / info
 route('GET', '/', (req, res) => send(res, 200, {
-  name: 'sahara-learning-backend', demo: true, virtualCreditsOnly: true,
-  note: 'Learning demo. All balances are fake play credits. No real money, no payments.',
+  name: 'sahara-learning-backend', virtualCreditsOnly: true,
+  note: 'All balances are fake play credits. No real money, no payments.',
   realData: realdata.status(),
-  exchange: { market: 'Match Winner', note: 'Back/lay exchange between users, play credits in escrow; two disclosed bot accounts (is_bot) provide demo liquidity.' },
+  exchange: { market: 'Match Winner', note: 'Back/lay exchange between users, play credits in escrow; two disclosed bot accounts (is_bot) provide liquidity.' },
 }));
 
 // ---- auth (frontend: /auth/login, /auth/register, /auth/me, /auth/logout)
@@ -309,10 +309,10 @@ route('POST', '/auth/login', async (req, res) => {
   const b = await readBody(req);
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(b.email || '');
   if (!user || !verifyPassword(b.password || '', user.password_hash)) {
-    return send(res, 401, { error: 'Invalid email or password (demo auth)' });
+    return send(res, 401, { error: 'Invalid email or password' });
   }
   if (user.blocked) {
-    return send(res, 403, { error: 'This account has been blocked by the admin (demo)' });
+    return send(res, 403, { error: 'This account has been blocked by the admin' });
   }
   return send(res, 200, { accessToken: signToken(user), user: publicUser(user) });
 });
@@ -322,13 +322,13 @@ route('GET', '/auth/me', (req, res) => {
   return send(res, 200, { user: publicUser(user) });
 });
 
-route('POST', '/auth/logout', (req, res) => send(res, 200, { success: true, note: 'Demo JWT is stateless; the frontend discards the token.' }));
+route('POST', '/auth/logout', (req, res) => send(res, 200, { success: true, note: 'JWT is stateless; the frontend discards the token.' }));
 
 // ---- profile (frontend: PUT /users/:id, POST /users/categories)
 route('PUT', '/users/:userId', async (req, res, params) => {
   const user = requireUser(req, res); if (!user) return;
-  if (params.userId !== user.id) return send(res, 403, { error: 'Can only update your own demo profile' });
-  const b = await readBody(req); // frontend sends multipart; demo accepts JSON fields, ignores uploads
+  if (params.userId !== user.id) return send(res, 403, { error: 'Can only update your own profile' });
+  const b = await readBody(req); // frontend sends multipart; accepts JSON fields, ignores uploads
   const fields = ['firstname', 'lastname', 'username', 'country'];
   const sets = fields.filter((f) => typeof b[f] === 'string');
   if (sets.length) {
@@ -358,12 +358,12 @@ route('POST', '/users/getTransaction', myTransactions); // exact frontend endpoi
 
 route('POST', '/users/mailsend', async (req, res) => {
   await readBody(req);
-  return send(res, 200, { success: true, mocked: true, note: 'Demo: no email is actually sent.' });
+  return send(res, 200, { success: true, mocked: true, note: 'No email is actually sent.' });
 });
 
-// ---- ADMIN PANEL (DEMO ONLY — virtual play credits, no real money) ------
+// ---- ADMIN PANEL (virtual play credits, no real money) ------
 // Every route here requires a logged-in user whose users.role is 'admin'
-// (requireAdmin, server-side). The demo admin account is seeded in
+// (requireAdmin, server-side). The admin account is seeded in
 // server/db.js: admin@sahara.local / admin1234 — see ADMIN.md.
 route('GET', '/admin/stats', (req, res) => {
   const staff = requireStaff(req, res); if (!staff) return;
@@ -473,22 +473,22 @@ route('POST', '/admin/topup', async (req, res) => {
   const b = await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
-  if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts (demo)' });
+  if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts' });
   // Agents top up only their own players, and only up to their
   // remaining credit (child credit can never exceed the parent's).
   if (!agents.isMaster(staff)) {
     if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
-      return send(res, 403, { error: 'you can only top up players in your own downline (demo)' });
+      return send(res, 403, { error: 'you can only top up players in your own downline' });
     }
   }
   const amount = Math.floor(Number(b.amount));
   if (!amount || amount <= 0 || amount > 100000) {
-    return send(res, 400, { error: 'amount must be 1..100000 virtual credits' });
+    return send(res, 400, { error: 'amount must be 1..100000 credits' });
   }
   if (!agents.isMaster(staff) && amount > agents.remainingCredit(db, staff)) {
-    return send(res, 400, { error: 'amount exceeds your remaining credit limit (demo)' });
+    return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
   }
-  const balance = changeBalance(target, amount, 'topup', 'Admin demo top-up of play credits (no real payment)');
+  const balance = changeBalance(target, amount, 'topup', 'Admin top-up of play credits (no real payment)');
   logAdmin(staff, 'topup', `${target.email} +${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
@@ -543,7 +543,7 @@ async function createAccountRoute(req, res, caller, preBody) {
   if (!email || !password) return send(res, 400, { error: 'email and password are required' });
   if (password.length < 6) return send(res, 400, { error: 'password must be at least 6 characters' });
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
-    return send(res, 400, { error: 'An account with this email already exists (demo)' });
+    return send(res, 400, { error: 'An account with this email already exists' });
   }
   const wantRole = String(b.role || 'user').toLowerCase();
   const role = agents.isMaster(caller)
@@ -551,7 +551,7 @@ async function createAccountRoute(req, res, caller, preBody) {
     : 'user'; // agents create players only, never agents
   const initialBalance = b.initialBalance === undefined ? 0 : b.initialBalance;
   if (!Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
-    return send(res, 400, { error: 'initialBalance must be an integer 0..100000 virtual credits' });
+    return send(res, 400, { error: 'initialBalance must be an integer 0..100000 credits' });
   }
   // Resolve the parent: agent -> itself; master creating an agent ->
   // master; master creating a player -> the named agent, else master.
@@ -563,7 +563,7 @@ async function createAccountRoute(req, res, caller, preBody) {
   } else if (b.parentId) {
     parent = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.parentId));
     if (!parent || parent.role !== 'agent') {
-      return send(res, 400, { error: 'parentId must be an existing agent (demo)' });
+      return send(res, 400, { error: 'parentId must be an existing agent' });
     }
   } else {
     parent = caller;
@@ -574,24 +574,24 @@ async function createAccountRoute(req, res, caller, preBody) {
   }
   if (role === 'agent') {
     if (commissionPct > getSetting('commission_ceiling')) {
-      return send(res, 400, { error: `agent commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling (demo)` });
+      return send(res, 400, { error: `agent commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling` });
     }
     if (commissionPct > (parent.commission_pct || 0)) {
-      return send(res, 400, { error: 'agent commission cannot exceed the parent commission (demo)' });
+      return send(res, 400, { error: 'agent commission cannot exceed the parent commission' });
     }
   }
   const creditLimit = b.creditLimit === undefined ? 0 : b.creditLimit;
   if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
-    return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 virtual credits' });
+    return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 credits' });
   }
   if (role === 'agent' && !agents.isMaster(caller)) {
-    return send(res, 403, { error: 'agents cannot create agents (demo)' });
+    return send(res, 403, { error: 'agents cannot create agents' });
   }
   // A player's initial balance is credit from the parent — it must fit
   // the parent's remaining credit (master admin is uncapped).
   if (role === 'user' && initialBalance > 0 && !agents.isMaster(parent)) {
     if (initialBalance > agents.remainingCredit(db, parent)) {
-      return send(res, 400, { error: 'initial balance exceeds the parent agent remaining credit (demo)' });
+      return send(res, 400, { error: 'initial balance exceeds the parent agent remaining credit' });
     }
   }
   const user = {
@@ -628,16 +628,16 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
-    return send(res, 403, { error: 'the admin account and internal bot accounts cannot be blocked (demo)' });
+    return send(res, 403, { error: 'the admin account and internal bot accounts cannot be blocked' });
   }
   // Agents block only players in their own downline (never another
   // agent, never a sibling branch). Blocking an agent freezes its whole
   // downline — see requireUser's blocked-ancestor check.
   if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
-    return send(res, 403, { error: 'you can only block accounts in your own downline (demo)' });
+    return send(res, 403, { error: 'you can only block accounts in your own downline' });
   }
   if (!agents.isMaster(staff) && target.role === 'agent') {
-    return send(res, 403, { error: 'agents cannot block other agents (demo)' });
+    return send(res, 403, { error: 'agents cannot block other agents' });
   }
   db.prepare('UPDATE users SET blocked = ? WHERE id = ?').run(b.blocked ? 1 : 0, target.id);
   logAdmin(staff, b.blocked ? 'user.block' : 'user.unblock', target.email);
@@ -645,27 +645,27 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
   return send(res, 200, { user: publicUser(fresh) });
 });
 
-// POST /admin/deduct — subtract virtual credits from a user. Refuses
+// POST /admin/deduct — subtract credits from a user. Refuses
 // invalid amounts, missing users, admin/bot targets, and overdrafts.
 route('POST', '/admin/deduct', async (req, res) => {
   const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   const amount = b.amount;
   if (!Number.isInteger(amount) || amount <= 0) {
-    return send(res, 400, { error: 'amount must be a positive integer number of virtual credits' });
+    return send(res, 400, { error: 'amount must be a positive integer number of credits' });
   }
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
   if (!target) return send(res, 400, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
-    return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts (demo)' });
+    return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts' });
   }
   if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
-    return send(res, 403, { error: 'you can only deduct from players in your own downline (demo)' });
+    return send(res, 403, { error: 'you can only deduct from players in your own downline' });
   }
   if (amount > target.balance) {
     return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
   }
-  const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits (demo)');
+  const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits');
   logAdmin(staff, 'deduct', `${target.email} -${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
@@ -687,25 +687,25 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
-    return send(res, 400, { error: 'cannot adjust the admin account or internal bot accounts (demo)' });
+    return send(res, 400, { error: 'cannot adjust the admin account or internal bot accounts' });
   }
   const amount = b.amount;
   if (!Number.isInteger(amount) || amount === 0 || Math.abs(amount) > 1000000) {
-    return send(res, 400, { error: 'amount must be a non-zero integer -1000000..1000000 virtual credits' });
+    return send(res, 400, { error: 'amount must be a non-zero integer -1000000..1000000 credits' });
   }
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
   if (!agents.isMaster(staff)) {
     if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
-      return send(res, 403, { error: 'you can only adjust players in your own downline (demo)' });
+      return send(res, 403, { error: 'you can only adjust players in your own downline' });
     }
     if (amount > 0 && amount > agents.remainingCredit(db, staff)) {
-      return send(res, 400, { error: 'amount exceeds your remaining credit limit (demo)' });
+      return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
     }
   } else if (target.role === 'agent' && amount > 0) {
     // Master topping up an agent: balance can never exceed the agent's
     // credit limit (same cap as POST /admin/agents/:id/credit).
     if (target.balance + amount > (target.credit_limit || 0)) {
-      return send(res, 400, { error: 'top-up would exceed the agent credit limit (demo)' });
+      return send(res, 400, { error: 'top-up would exceed the agent credit limit' });
     }
   }
   if (amount < 0 && -amount > target.balance) {
@@ -732,21 +732,21 @@ route('DELETE', '/admin/users/:id', async (req, res, params) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
-    return send(res, 403, { error: 'the admin account and internal bot accounts cannot be deleted (demo)' });
+    return send(res, 403, { error: 'the admin account and internal bot accounts cannot be deleted' });
   }
   if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
-    return send(res, 403, { error: 'you can only delete players in your own downline (demo)' });
+    return send(res, 403, { error: 'you can only delete players in your own downline' });
   }
   // Delete only with no open bets and no balance (research §5/§13).
   // For an agent, the whole downline must be empty and flat.
   const scopeIds = target.role === 'agent' ? agents.downlineIds(db, target.id) : [target.id];
   const ph = scopeIds.map(() => '?').join(',');
   if (target.balance > 0) {
-    return send(res, 400, { error: 'cannot delete an account with a remaining balance — deduct it first (demo)' });
+    return send(res, 400, { error: 'cannot delete an account with a remaining balance — deduct it first' });
   }
   const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE user_id IN (${ph}) AND status IN ('open', 'pending')`).get(...scopeIds).c;
   if (openBets > 0) {
-    return send(res, 400, { error: 'cannot delete a user with open bets (demo)' });
+    return send(res, 400, { error: 'cannot delete a user with open bets' });
   }
   // Open exchange exposure: resting unmatched offers (escrow still held)
   // or matched pairs not yet settled. Either blocks deletion.
@@ -757,14 +757,14 @@ route('DELETE', '/admin/users/:id', async (req, res, params) => {
                                  WHERE (backer_id IN (${ph}) OR layer_id IN (${ph})) AND status = 'open'`)
     .get(...scopeIds, ...scopeIds).c;
   if (openOffers > 0 || openPairs > 0) {
-    return send(res, 400, { error: 'cannot delete a user with open exchange offers or matched pairs (demo)' });
+    return send(res, 400, { error: 'cannot delete a user with open exchange offers or matched pairs' });
   }
   // An agent with players still under it cannot be deleted — the
   // downline must be removed (or moved) first.
   if (target.role === 'agent') {
     const kids = db.prepare('SELECT COUNT(*) c FROM users WHERE parent_id = ?').get(target.id).c;
     if (kids > 0) {
-      return send(res, 400, { error: 'cannot delete an agent that still has players — delete or move them first (demo)' });
+      return send(res, 400, { error: 'cannot delete an agent that still has players — delete or move them first' });
     }
   }
   db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
@@ -795,23 +795,23 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.is_bot) {
-    return send(res, 400, { error: 'cannot change the role of internal bot accounts (demo)' });
+    return send(res, 400, { error: 'cannot change the role of internal bot accounts' });
   }
   if (target.id === admin.id) {
-    return send(res, 400, { error: 'you cannot change your own role (demo)' });
+    return send(res, 400, { error: 'you cannot change your own role' });
   }
   const want = String(b.role || '').toLowerCase();
   const roleMap = { player: 'user', agent: 'agent', master_admin: 'admin' };
   if (!roleMap[want]) {
-    return send(res, 400, { error: 'role must be one of player, agent, master_admin (demo)' });
+    return send(res, 400, { error: 'role must be one of player, agent, master_admin' });
   }
   const newRole = roleMap[want];
   const oldRole = target.role || 'user';
   if (newRole === oldRole) {
-    return send(res, 400, { error: `user is already a ${want} (demo)` });
+    return send(res, 400, { error: `user is already a ${want}` });
   }
   if (oldRole === 'admin') {
-    return send(res, 400, { error: 'a master admin cannot be demoted (demo)' });
+    return send(res, 400, { error: 'a master admin cannot be demoted' });
   }
   const ceiling = getSetting('commission_ceiling');
 
@@ -820,24 +820,24 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
     // be that same master admin (agents sit directly under the master —
     // sub-agents are a later phase, research §13).
     if (b.parentId !== undefined && b.parentId !== null && String(b.parentId) !== admin.id) {
-      return send(res, 400, { error: 'an agent\'s parent must be the acting master admin (demo)' });
+      return send(res, 400, { error: 'an agent\'s parent must be the acting master admin' });
     }
     const commissionPct = b.commissionPct === undefined ? (target.commission_pct || 0) : b.commissionPct;
     if (typeof commissionPct !== 'number' || commissionPct < 0 || commissionPct > 100) {
       return send(res, 400, { error: 'commissionPct must be a number 0..100' });
     }
     if (commissionPct > ceiling) {
-      return send(res, 400, { error: `agent commission cannot exceed the ${ceiling}% ceiling (demo)` });
+      return send(res, 400, { error: `agent commission cannot exceed the ${ceiling}% ceiling` });
     }
     if (commissionPct > (admin.commission_pct || 0)) {
-      return send(res, 400, { error: 'agent commission cannot exceed the parent commission (demo)' });
+      return send(res, 400, { error: 'agent commission cannot exceed the parent commission' });
     }
     const creditLimit = b.creditLimit === undefined ? (target.credit_limit || 0) : b.creditLimit;
     if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
-      return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 virtual credits' });
+      return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 credits' });
     }
     if (creditLimit > agents.remainingCredit(db, admin)) {
-      return send(res, 400, { error: 'credit limit exceeds the parent remaining credit (demo)' });
+      return send(res, 400, { error: 'credit limit exceeds the parent remaining credit' });
     }
     db.prepare("UPDATE users SET role = 'agent', parent_id = ?, commission_pct = ?, credit_limit = ? WHERE id = ?")
       .run(admin.id, commissionPct, creditLimit, target.id);
@@ -853,11 +853,11 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
       return send(res, 400, { error: 'commissionPct must be a number 0..100' });
     }
     if (commissionPct > ceiling) {
-      return send(res, 400, { error: `commission cannot exceed the ${ceiling}% ceiling (demo)` });
+      return send(res, 400, { error: `commission cannot exceed the ${ceiling}% ceiling` });
     }
     const creditLimit = b.creditLimit === undefined ? (target.credit_limit || 0) : b.creditLimit;
     if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
-      return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 virtual credits' });
+      return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 credits' });
     }
     db.prepare("UPDATE users SET role = 'admin', parent_id = NULL, commission_pct = ?, credit_limit = ? WHERE id = ?")
       .run(commissionPct, creditLimit, target.id);
@@ -865,7 +865,7 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
     const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
     return send(res, 200, {
       user: publicUser(fresh),
-      note: 'Additional root admin created — this account now has full master-admin access (demo).',
+      note: 'Additional root admin created — this account now has full master-admin access.',
     });
   }
 
@@ -873,16 +873,16 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
   // no downline, no balance, no open bets, no open exchange exposure.
   const kids = db.prepare('SELECT COUNT(*) c FROM users WHERE parent_id = ?').get(target.id).c;
   if (kids > 0) {
-    return send(res, 400, { error: 'cannot demote an agent that still has players or agents under it — move or delete them first (demo)' });
+    return send(res, 400, { error: 'cannot demote an agent that still has players or agents under it — move or delete them first' });
   }
   if (target.balance > 0) {
-    return send(res, 400, { error: 'cannot demote an agent with a remaining balance — withdraw it first (demo)' });
+    return send(res, 400, { error: 'cannot demote an agent with a remaining balance — withdraw it first' });
   }
   const scopeIds = agents.downlineIds(db, target.id);
   const ph = scopeIds.map(() => '?').join(',');
   const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE user_id IN (${ph}) AND status IN ('open', 'pending')`).get(...scopeIds).c;
   if (openBets > 0) {
-    return send(res, 400, { error: 'cannot demote an agent with open bets (demo)' });
+    return send(res, 400, { error: 'cannot demote an agent with open bets' });
   }
   const openOffers = db.prepare(`SELECT COUNT(*) c FROM exchange_offers
                                   WHERE user_id IN (${ph}) AND (status IN ('open', 'partially_matched') OR escrow_held > 0)`)
@@ -891,7 +891,7 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
                                  WHERE (backer_id IN (${ph}) OR layer_id IN (${ph})) AND status = 'open'`)
     .get(...scopeIds, ...scopeIds).c;
   if (openOffers > 0 || openPairs > 0) {
-    return send(res, 400, { error: 'cannot demote an agent with open exchange offers or matched pairs (demo)' });
+    return send(res, 400, { error: 'cannot demote an agent with open exchange offers or matched pairs' });
   }
   db.prepare("UPDATE users SET role = 'user', commission_pct = 0, credit_limit = 0 WHERE id = ?").run(target.id);
   logAdmin(admin, 'user.role.demote', `${target.email} agent -> player`);
@@ -983,7 +983,7 @@ route('GET', '/admin/users/:id', (req, res, params) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target || target.is_bot) return send(res, 404, { error: 'user not found' });
   if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
-    return send(res, 403, { error: 'this account is not in your downline (demo)' });
+    return send(res, 403, { error: 'this account is not in your downline' });
   }
   const parent = target.parent_id ? db.prepare('SELECT email FROM users WHERE id = ?').get(target.parent_id) : null;
   const targetWithParent = { ...target, parent_email: parent ? parent.email : null };
@@ -1017,10 +1017,10 @@ route('PATCH', '/admin/users/:id/limits', async (req, res, params) => {
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
-    return send(res, 403, { error: 'limits cannot be set on the admin account or internal bot accounts (demo)' });
+    return send(res, 403, { error: 'limits cannot be set on the admin account or internal bot accounts' });
   }
   if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
-    return send(res, 403, { error: 'you can only set limits for players in your own downline (demo)' });
+    return send(res, 403, { error: 'you can only set limits for players in your own downline' });
   }
   const sets = []; const vals = [];
   if ('maxStake' in b) {
@@ -1114,7 +1114,7 @@ route('POST', '/admin/events/:id/settle', async (req, res, params) => {
   const b = await readBody(req);
   const ev = liveStore.getEvent(String(params.id || ''));
   if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
-  if (ev.status === 'finished') return send(res, 400, { error: 'event already finished (demo)' });
+  if (ev.status === 'finished') return send(res, 400, { error: 'event already finished' });
   if (b.void === true) {
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
     const settled = settleEventVoid(db, changeBalance, ev, { reason });
@@ -1202,7 +1202,7 @@ route('POST', '/admin/promotions', async (req, res) => {
     return send(res, 400, { error: 'description must be a string of at most 300 characters' });
   }
   if (!Number.isInteger(b.bonusAmount) || b.bonusAmount < 1 || b.bonusAmount > 100000) {
-    return send(res, 400, { error: 'bonusAmount must be an integer 1..100000 virtual credits' });
+    return send(res, 400, { error: 'bonusAmount must be an integer 1..100000 credits' });
   }
   const promo = {
     id: id('promo'), title, description: typeof b.description === 'string' ? b.description : null,
@@ -1234,14 +1234,14 @@ route('POST', '/admin/promotions/:id/grant', async (req, res, params) => {
   const b = await readBody(req);
   const promo = db.prepare('SELECT * FROM promotions WHERE id = ?').get(String(params.id || ''));
   if (!promo) return send(res, 404, { error: 'promotion not found' });
-  if (!promo.active) return send(res, 400, { error: 'promotion is not active (demo)' });
+  if (!promo.active) return send(res, 400, { error: 'promotion is not active' });
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
   if (!target || target.is_bot || target.role === 'admin') {
-    return send(res, 400, { error: 'cannot grant a promotion to this user (demo)' });
+    return send(res, 400, { error: 'cannot grant a promotion to this user' });
   }
   const already = db.prepare('SELECT 1 FROM promo_grants WHERE promotion_id = ? AND user_id = ?')
     .get(promo.id, target.id);
-  if (already) return send(res, 400, { error: 'this promotion was already granted to this user (demo)' });
+  if (already) return send(res, 400, { error: 'this promotion was already granted to this user' });
   const balance = changeBalance(target, promo.bonus_amount, 'bonus', `Promo: ${promo.title}`);
   db.prepare('INSERT INTO promo_grants (promotion_id, user_id, created_at) VALUES (?,?,?)')
     .run(promo.id, target.id, nowIso());
@@ -1315,7 +1315,7 @@ route('POST', '/admin/settings', async (req, res) => {
   const b = await readBody(req);
   const key = String(b.key || '');
   if (!(key in SETTING_VALIDATORS)) {
-    return send(res, 400, { error: 'unknown setting key (demo)' });
+    return send(res, 400, { error: 'unknown setting key' });
   }
   if (!SETTING_VALIDATORS[key](b.value)) {
     return send(res, 400, { error: `invalid value for ${key}` });
@@ -1348,7 +1348,7 @@ route('GET', '/admin/audit-log', (req, res) => {
 // ------------------------------------------------------------ master-admin
 // hierarchy endpoints (research §13). All staff-guarded; master-only
 // routes use requireAdmin, agent-scoped routes use requireStaff +
-// agents.isInDownline() checks. Every amount is virtual demo credits.
+// agents.isInDownline() checks. Every amount is play credits.
 
 // Who am I in the tree — the frontend uses this to pick the master panel
 // vs the agent panel, and to show the agent's own credit/commission.
@@ -1425,7 +1425,7 @@ route('GET', '/admin/agents/:id', (req, res, params) => {
   const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'agent not found' });
   if (!agents.isMaster(staff) && staff.id !== target.id) {
-    return send(res, 403, { error: 'agents can only view their own record (demo)' });
+    return send(res, 403, { error: 'agents can only view their own record' });
   }
   const period = queryParams(req).get('period') || agents.currentPeriod();
   const stats = agents.agentStats(db, target, period);
@@ -1472,19 +1472,19 @@ route('POST', '/admin/agents/:id/credit', async (req, res, params) => {
   const direction = b.direction === 'topdown' ? 'topdown' : 'topup';
   const amount = Math.floor(Number(b.amount));
   if (!amount || amount <= 0 || amount > 1000000) {
-    return send(res, 400, { error: 'amount must be an integer 1..1000000 virtual credits' });
+    return send(res, 400, { error: 'amount must be an integer 1..1000000 credits' });
   }
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
   if (direction === 'topup') {
     if (target.balance + amount > (target.credit_limit || 0)) {
-      return send(res, 400, { error: 'top-up would exceed the agent credit limit (demo)' });
+      return send(res, 400, { error: 'top-up would exceed the agent credit limit' });
     }
     const balance = changeBalance(target, amount, 'agent_credit', `Agent credit top-up by master${reason ? `: ${reason}` : ''}`);
     logAdmin(admin, 'agent.credit.topup', `${target.email} +${amount}${reason ? ` — ${reason}` : ''}`);
     return send(res, 200, { agentId: target.id, email: target.email, balance });
   }
   if (amount > target.balance) {
-    return send(res, 400, { error: 'top-down exceeds the agent balance (demo)' });
+    return send(res, 400, { error: 'top-down exceeds the agent balance' });
   }
   const balance = changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by master${reason ? `: ${reason}` : ''}`);
   logAdmin(admin, 'agent.credit.topdown', `${target.email} -${amount}${reason ? ` — ${reason}` : ''}`);
@@ -1507,7 +1507,7 @@ route('PATCH', '/admin/agents/:id/limits', async (req, res, params) => {
       return send(res, 400, { error: 'creditLimit must be an integer 0..10000000' });
     }
     if (v < agents.creditUsed(db, target.id)) {
-      return send(res, 400, { error: 'credit limit cannot go below the credit already extended (demo)' });
+      return send(res, 400, { error: 'credit limit cannot go below the credit already extended' });
     }
     sets.push('credit_limit = ?'); vals.push(v);
   }
@@ -1517,10 +1517,10 @@ route('PATCH', '/admin/agents/:id/limits', async (req, res, params) => {
       return send(res, 400, { error: 'commissionPct must be a number 0..100' });
     }
     if (v > getSetting('commission_ceiling')) {
-      return send(res, 400, { error: `commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling (demo)` });
+      return send(res, 400, { error: `commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling` });
     }
     if (v > (admin.commission_pct || 0)) {
-      return send(res, 400, { error: 'commission cannot exceed the master admin rate (demo)' });
+      return send(res, 400, { error: 'commission cannot exceed the master admin rate' });
     }
     sets.push('commission_pct = ?'); vals.push(v);
   }
@@ -1589,7 +1589,7 @@ route('GET', '/admin/settlements/:agentId', (req, res, params) => {
   const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
   if (!target) return send(res, 404, { error: 'agent not found' });
   if (!agents.isMaster(staff) && staff.id !== target.id) {
-    return send(res, 403, { error: 'agents can only view their own settlement (demo)' });
+    return send(res, 403, { error: 'agents can only view their own settlement' });
   }
   const period = queryParams(req).get('period') || agents.currentPeriod();
   const entries = db.prepare('SELECT * FROM commission_entries WHERE agent_id = ? AND period = ? ORDER BY created_at')
@@ -1635,7 +1635,7 @@ route('GET', '/admin/settlements/:agentId/export', (req, res, params) => {
   const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
   if (!target) return send(res, 404, { error: 'agent not found' });
   if (!agents.isMaster(staff) && staff.id !== target.id) {
-    return send(res, 403, { error: 'agents can only export their own settlement (demo)' });
+    return send(res, 403, { error: 'agents can only export their own settlement' });
   }
   const period = queryParams(req).get('period') || agents.currentPeriod();
   const stmt = computeSettlement(db, target, period);
@@ -1812,7 +1812,7 @@ route('POST', '/admin/bets/:id/settle', async (req, res, params) => {
   const b = await readBody(req);
   const result = String(b.result || '').toLowerCase();
   if (!['won', 'lost', 'void'].includes(result)) {
-    return send(res, 400, { error: 'result must be won, lost or void (demo)' });
+    return send(res, 400, { error: 'result must be won, lost or void' });
   }
   const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
   if (!bet) return send(res, 404, { error: 'bet not found' });
@@ -1838,9 +1838,9 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
   const result = String(b.result || '').toLowerCase();
   const reason = typeof b.reason === 'string' ? b.reason.trim().slice(0, 200) : '';
   if (!['won', 'lost', 'void'].includes(result)) {
-    return send(res, 400, { error: 'result must be won, lost or void (demo)' });
+    return send(res, 400, { error: 'result must be won, lost or void' });
   }
-  if (!reason) return send(res, 400, { error: 'reason is required for a correction (demo)' });
+  if (!reason) return send(res, 400, { error: 'reason is required for a correction' });
   const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
   if (!bet) return send(res, 404, { error: 'bet not found' });
   if (!['won', 'lost', 'void', 'refunded'].includes(bet.status)) {
@@ -1848,7 +1848,7 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
   }
   const newStatus = result === 'void' ? 'void' : result;
   if (newStatus === bet.status || (newStatus === 'void' && bet.status === 'refunded')) {
-    return send(res, 400, { error: 'correction must change the result (demo)' });
+    return send(res, 400, { error: 'correction must change the result' });
   }
   const oldPayout = betPayout(bet);
   const newBet = { ...bet, status: newStatus };
@@ -1896,7 +1896,7 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
   return send(res, 200, { bet: betRow(fresh), delta });
 });
 
-// ---- sports events + betting (demo API surface; the frontend opens an
+// ---- sports events + betting (the frontend opens an
 //      external sportsbook via /sportsbook/callback/open, mocked below)
 route('GET', '/sports/events', (req, res) => {
   // REAL matches only (ids "cbz-*", from the Crex feed). Simulated and
@@ -2164,7 +2164,7 @@ route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
   }
 });
 
-// Demo settlement override: post a final score for a REAL match, open
+// Settlement override: post a final score for a REAL match, open
 // bets on it settle. (Normal settlement is automatic from the feed —
 // see realdata.js. Fake/seeded events no longer exist to settle.)
 // MASTER-ONLY (Slice 0, 1 Dec 2026): this route settles real matches
@@ -2176,18 +2176,18 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
   const ev = liveStore.getEvent(String(params.eventId || ''));
   if (!ev) return send(res, 404, { error: 'event not found' });
   if (!ev.id.startsWith('cbz-')) {
-    return send(res, 400, { error: 'only real matches can be settled (demo)' });
+    return send(res, 400, { error: 'only real matches can be settled' });
   }
   if (ev.status === 'finished') return send(res, 400, { error: 'event already settled' });
   const homeScore = Number(b.homeScore); const awayScore = Number(b.awayScore);
   if (Number.isNaN(homeScore) || Number.isNaN(awayScore)) {
-    return send(res, 400, { error: 'homeScore and awayScore are required (demo result)' });
+    return send(res, 400, { error: 'homeScore and awayScore are required' });
   }
   const winner = homeScore > awayScore ? ev.home : homeScore < awayScore ? ev.away : 'Draw';
   const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
   liveStore.markFinished(ev.id, { homeScore, awayScore, winner });
   logAdmin(admin, 'demo.settle', { eventId: ev.id, winner, homeScore, awayScore });
-  return send(res, 200, { eventId: ev.id, winner, settledBets: settled, demo: true });
+  return send(res, 200, { eventId: ev.id, winner, settledBets: settled });
 });
 
 // ---- scraped reference-market rates (Puppeteer scraper ingest) --------
@@ -2198,8 +2198,8 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
 // SCRAPED_MARKET_SHAPE.md at the repo root.
 //
 // POST is guarded by a shared secret (header X-Scraper-Key, env
-// SCRAPER_KEY, default 'sahara-demo-scraper-key'). This is a learning
-// demo, not a hardened API — the key only keeps random POSTs out.
+// SCRAPER_KEY, default 'sahara-demo-scraper-key'). This is not a
+// hardened API — the key only keeps random POSTs out.
 //
 // LIVE PATH (1 Dec 2026, owner order): snapshots live ONLY in the
 // in-memory store (server/liveStore.js). NO Turso write happens here —
@@ -2522,7 +2522,7 @@ route('GET', '/sports/live', (req, res) => {
   const ev = liveStore.liveEvents()[0] || null;
   if (!ev) {
     return send(res, 200, { live: null,
-      note: 'No real match is live right now (demo).' });
+      note: 'No real match is live right now.' });
   }
   return send(res, 200, liveStore.publicEvent(ev));
 });
@@ -2530,7 +2530,7 @@ route('GET', '/sports/live', (req, res) => {
 route('POST', '/sportsbook/callback/open', async (req, res) => {
   await readBody(req);
   return send(res, 200, { mocked: true, url: null,
-    note: 'Demo: the real product embeds a third-party sportsbook here. Not connected — use /sports/events + /bets for the learning flow.' });
+    note: 'Not connected — use /sports/events + /bets.' });
 });
 
 // ---- casino routes DELETED (rebuild B-10, 2026-12-01) ----------------
@@ -2568,7 +2568,7 @@ route('GET', '/dashboard/get-ranking', (req, res) => send(res, 200, RANKING));
 route('GET', '/dashboard/get-monthlyranking', (req, res) => send(res, 200, RANKING));
 route('POST', '/dashboard/get-recentlygames', async (req, res) => { await readBody(req); return send(res, 200, []); });
 
-// ---- promotions (static mock; demo API surface)
+// ---- promotions (static mock)
 route('GET', '/promotions', (req, res) => send(res, 200, PROMOTIONS));
 
 // ---------------------------------------------------------------- server
@@ -2594,23 +2594,23 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'OPTIONS') return send(res, 204, {});
     const { pathname } = new URL(req.url, 'http://localhost');
     const m = matchRoute(req.method, pathname);
-    if (!m) return send(res, 404, { error: `No demo route for ${req.method} ${pathname}` });
+    if (!m) return send(res, 404, { error: `No route for ${req.method} ${pathname}` });
     return await m.handler(req, res, m.params);
   } catch (err) {
-    return send(res, 500, { error: `Demo server error: ${err.message}` });
+    return send(res, 500, { error: `Server error: ${err.message}` });
   }
 });
 
 // WebSocket live push (see server/livePush.js): every scraped snapshot is
 // broadcast the moment it lands, and a new client gets the latest
 // snapshots on connect. Same HTTP port — no extra listener, no extra
-// deploy. The 30s poll in the frontend stays as the fallback.
+// deploy. The 5s poll in the frontend stays as the fallback.
 // The welcome snapshot list comes from the in-memory store (never Turso).
 const livePush = attachLivePush(server, () => liveStore.latestSnapshots());
 
 if (require.main === module) {
   server.listen(PORT, () => {
-    console.log(`Sahara LEARNING backend (virtual credits only) listening on http://localhost:${PORT}`);
+    console.log(`Sahara backend listening on http://localhost:${PORT}`);
     // CBVS Slice 1 — fail-closed secrets: LOUD boot warnings when a
     // publicly-known dev fallback is in use. A default JWT secret
     // means anyone can forge admin tokens; a default scraper key
@@ -2624,7 +2624,7 @@ if (require.main === module) {
     }
     if (process.env.SAHARA_REAL !== '0') {
       realdata.start();
-      console.log('Real cricket data poller started (Crex live-score feed, 30s poll, demo odds model).');
+      console.log('Real cricket data poller started (Crex live-status feed, 10s poll).');
       console.log(`[exchange] bot refresh ${process.env.SAHARA_BOT_REFRESH === '1' ? 'ENABLED (SAHARA_BOT_REFRESH=1)' : 'DISABLED (set SAHARA_BOT_REFRESH=1 to re-enable)'} — see onPoll in server/index.js.`);
     }
   });

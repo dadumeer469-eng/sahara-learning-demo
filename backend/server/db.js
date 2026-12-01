@@ -11,7 +11,7 @@
 // @libsql/client; the main thread blocks synchronously on each call,
 // which preserves the single-threaded read-modify-write safety the money
 // flows rely on (there are no explicit transactions anywhere in the code).
-// ALL money in this demo is VIRTUAL PLAY CREDITS. There is no real-money
+// ALL money here is VIRTUAL PLAY CREDITS. There is no real-money
 // table, no payment data, and nothing here can touch an external account.
 const path = require('node:path');
 const { hashPassword } = require('./auth');
@@ -183,7 +183,7 @@ CREATE TABLE IF NOT EXISTS verification_log (
   UNIQUE (user_id, idempotency_key)
 );
 -- ------------------------------------------------------------ admin panel
--- Admin settings (key/value), audit log, demo top-up requests and
+-- Admin settings (key/value), audit log, top-up requests and
 -- promotions. All virtual play credits only — no real money anywhere.
 CREATE TABLE IF NOT EXISTS admin_settings (
   key TEXT PRIMARY KEY,
@@ -325,9 +325,9 @@ for (const [k, v] of [
 // master admin via POST /admin/users (see ADMIN.md). The master admin
 // below is the only seeded login.
 
-// Seed a demo ADMIN account for the admin panel (/admin):
+// Seed the ADMIN account for the admin panel (/admin):
 // admin@sahara.local / admin1234, 0 play credits, role 'admin'.
-// DEMO ONLY — see ADMIN.md at the repo root. Never give this account
+// See ADMIN.md at the repo root. Never give this account
 // real money or real user data; the whole site is virtual credits only.
 const adminExists = db.prepare('SELECT id FROM users WHERE email = ?').get('admin@sahara.local');
 if (!adminExists) {
@@ -345,7 +345,7 @@ if (!adminExists) {
 // REMOVED 2026-12-01 (owner's order — demo logins retired). Agents are
 // created by the master admin via POST /admin/agents only.
 
-// Exchange liquidity bots (DEMO ONLY — see server/exchange.js). A fresh
+// Exchange liquidity bots (see server/exchange.js). A fresh
 // exchange has no other users, so the book would be empty; these two
 // internal accounts keep standing back/lay offers around the model odds.
 // They are seeded with a large stack of play credits and a random,
@@ -364,7 +364,7 @@ for (const n of [1, 2]) {
     db.prepare(`INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at)
                 VALUES (?,?,?,?,?,?,?)`)
       .run(`txn-seed-bot-${n}`, `user-bot-${n}`, 'bonus', BOT_BALANCE, BOT_BALANCE,
-        'Exchange liquidity bot float (virtual play credits, demo only)', new Date().toISOString());
+        'Exchange liquidity bot float (play credits)', new Date().toISOString());
   }
 }
 

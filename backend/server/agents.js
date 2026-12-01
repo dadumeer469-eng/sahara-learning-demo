@@ -2,7 +2,7 @@
 // Agent hierarchy + differential commission helpers (master-admin rebuild,
 // MASTER_ADMIN_RESEARCH.md §13). Pure functions over the SQLite db — no
 // HTTP here, so the same code is used by the routes and the tests.
-// DEMO ONLY: all amounts are virtual play credits.
+// All amounts are virtual play credits.
 //
 // Hierarchy: master admin ('admin', parent NULL) -> agent ('agent') ->
 // player ('user'). Every agent/player has exactly one parent_id.
@@ -13,7 +13,7 @@
 //      downline (master admin sees everything).
 //
 // Commission (differential model): each tier earns (own rate − downline
-// rate) on the downline's settled GGR. With the two-tier demo tree the
+// rate) on the downline's settled GGR. With the two-tier tree the
 // agent earns its own rate on its players' settled GGR and the master
 // earns (master rate − agent rate) on the same GGR. Computed from
 // SETTLED bets only; rounding happens once, at the period total.
@@ -22,7 +22,7 @@ function isMaster(u) { return u && u.role === 'admin'; }
 function isAgent(u) { return u && u.role === 'agent'; }
 
 // All user ids in the subtree rooted at rootId (root included). BFS over
-// parent_id; the tree is small in this demo, so a loop is fine.
+// parent_id; the tree is small, so a loop is fine.
 function downlineIds(db, rootId) {
   const ids = [rootId];
   const seen = new Set([rootId]);

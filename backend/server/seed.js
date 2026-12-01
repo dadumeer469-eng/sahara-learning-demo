@@ -1,61 +1,61 @@
 'use strict';
 // ---------------------------------------------------------------------------
-// SEED DATA — everything here is FAKE / MOCK data for a learning demo.
+// SEED DATA — static promotions, categories and ranking.
 // No real matches, no real odds feed, no real casino games.
 // ---------------------------------------------------------------------------
 
 const now = Date.now();
 const hours = (h) => new Date(now + h * 3600 * 1000).toISOString();
 
-// Sports events with simple 1X2 / match-winner markets and plausible demo odds.
+// Sports events with simple 1X2 / match-winner markets and plausible odds.
 const EVENTS = [
   {
-    id: 'evt-001', sport: 'football', league: 'Demo Premier League',
+    id: 'evt-001', sport: 'football', league: 'Premier League',
     home: 'Karachi Kings FC', away: 'Lahore United', startTime: hours(5), status: 'upcoming',
     markets: [{ name: '1X2', selections: [
       { name: 'Karachi Kings FC', odds: 2.10 }, { name: 'Draw', odds: 3.30 }, { name: 'Lahore United', odds: 3.10 },
     ] }],
   },
   {
-    id: 'evt-002', sport: 'football', league: 'Demo Premier League',
+    id: 'evt-002', sport: 'football', league: 'Premier League',
     home: 'Islamabad City', away: 'Faisalabad Rovers', startTime: hours(9), status: 'upcoming',
     markets: [{ name: '1X2', selections: [
       { name: 'Islamabad City', odds: 1.75 }, { name: 'Draw', odds: 3.50 }, { name: 'Faisalabad Rovers', odds: 4.20 },
     ] }],
   },
   {
-    id: 'evt-003', sport: 'football', league: 'Demo Champions Cup',
-    home: 'Demo Real FC', away: 'Demo Athletic', startTime: hours(26), status: 'upcoming',
+    id: 'evt-003', sport: 'football', league: 'Champions Cup',
+    home: 'Real FC', away: 'Athletic', startTime: hours(26), status: 'upcoming',
     markets: [{ name: '1X2', selections: [
-      { name: 'Demo Real FC', odds: 2.45 }, { name: 'Draw', odds: 3.15 }, { name: 'Demo Athletic', odds: 2.80 },
+      { name: 'Real FC', odds: 2.45 }, { name: 'Draw', odds: 3.15 }, { name: 'Athletic', odds: 2.80 },
     ] }],
   },
   {
-    id: 'evt-004', sport: 'football', league: 'Demo Champions Cup',
+    id: 'evt-004', sport: 'football', league: 'Champions Cup',
     home: 'Harbor Town', away: 'Mountain FC', startTime: hours(30), status: 'upcoming',
     markets: [{ name: '1X2', selections: [
       { name: 'Harbor Town', odds: 3.60 }, { name: 'Draw', odds: 3.25 }, { name: 'Mountain FC', odds: 1.95 },
     ] }],
   },
   {
-    id: 'evt-005', sport: 'cricket', league: 'Demo T20 League',
+    id: 'evt-005', sport: 'cricket', league: 'T20 League',
     home: 'Sindh Strikers', away: 'Punjab Panthers', startTime: hours(7), status: 'upcoming',
     markets: [{ name: 'Match Winner', selections: [
       { name: 'Sindh Strikers', odds: 1.85 }, { name: 'Punjab Panthers', odds: 1.95 },
     ] }],
   },
   {
-    id: 'evt-006', sport: 'cricket', league: 'Demo T20 League',
+    id: 'evt-006', sport: 'cricket', league: 'T20 League',
     home: 'KPK Warriors', away: 'Balochistan Bears', startTime: hours(14), status: 'upcoming',
     markets: [{ name: 'Match Winner', selections: [
       { name: 'KPK Warriors', odds: 2.05 }, { name: 'Balochistan Bears', odds: 1.72 },
     ] }],
   },
   {
-    id: 'evt-007', sport: 'cricket', league: 'Demo ODI Series',
-    home: 'Demo Greens', away: 'Demo Blues', startTime: hours(50), status: 'upcoming',
+    id: 'evt-007', sport: 'cricket', league: 'ODI Series',
+    home: 'Greens', away: 'Blues', startTime: hours(50), status: 'upcoming',
     markets: [{ name: 'Match Winner', selections: [
-      { name: 'Demo Greens', odds: 1.65 }, { name: 'Demo Blues', odds: 2.20 },
+      { name: 'Greens', odds: 1.65 }, { name: 'Blues', odds: 2.20 },
     ] }],
   },
 ];
@@ -64,9 +64,9 @@ const EVENTS = [
 // The /casino/* mock routes and the CASINO_GAMES seed were deleted.
 
 const PROMOTIONS = [
-  { id: 'promo-1', title: 'Welcome Play Credits', description: 'Demo only: new accounts start with 5,000 virtual play credits. Not real money, cannot be withdrawn.', active: true },
-  { id: 'promo-2', title: 'Demo Free Bonus', description: 'Demo only: set a free-bonus value from the dashboard to see how the frontend flow works.', active: true },
-  { id: 'promo-3', title: 'Weekend Demo Tournament', description: 'Fake promotion entry used to demonstrate a promotions list endpoint.', active: false },
+  { id: 'promo-1', title: 'Welcome Play Credits', description: 'New accounts start with 5,000 play credits. Not real money, cannot be withdrawn.', active: true },
+  { id: 'promo-2', title: 'Free Bonus', description: 'Set a free-bonus value from the dashboard.', active: true },
+  { id: 'promo-3', title: 'Weekend Tournament', description: 'Sample promotion entry for the promotions list.', active: false },
 ];
 
 // Nav categories the frontend asks for via POST /users/categories (mock-real).
@@ -80,11 +80,11 @@ const CATEGORIES = [
 
 // Fake leaderboard rows for the ranking endpoints (mock).
 const RANKING = [
-  { rank: 1, username: 'demo_player_1', points: 15200 },
-  { rank: 2, username: 'demo_player_2', points: 13150 },
-  { rank: 3, username: 'demo_player_3', points: 11800 },
-  { rank: 4, username: 'demo_player_4', points: 9400 },
-  { rank: 5, username: 'demo_player_5', points: 8025 },
+  { rank: 1, username: 'player_1', points: 15200 },
+  { rank: 2, username: 'player_2', points: 13150 },
+  { rank: 3, username: 'player_3', points: 11800 },
+  { rank: 4, username: 'player_4', points: 9400 },
+  { rank: 5, username: 'player_5', points: 8025 },
 ];
 
 module.exports = { EVENTS, PROMOTIONS, CATEGORIES, RANKING };

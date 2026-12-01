@@ -5,7 +5,7 @@
 // The owner's PC scraper POSTs full-market snapshots to /api/scraped-rates
 // (HTTP, unchanged). The moment one lands, this module broadcasts it to
 // every connected WebSocket client — the React market page updates in
-// ~1s instead of waiting for its 30s poll.
+// ~1s instead of waiting for its 5s poll.
 //
 // Messages (JSON):
 //   { type: 'rates', rates: [...] }   — sent once per new connection:
@@ -17,7 +17,7 @@
 //
 // Only REAL scraped snapshots are ever sent — nothing is invented here.
 // If the scraper stops, no new messages go out; the frontend keeps its
-// 30s poll as a fallback and its own 60s freshness rule, so a dead
+// 5s poll as a fallback and its own 60s freshness rule, so a dead
 // feed degrades to the old behaviour instead of showing stale prices.
 // ===========================================================================
 const { WebSocketServer } = require('ws');
@@ -38,7 +38,7 @@ const HEARTBEAT_MS = 30000;
 //     crr, target, ... } — a live match's score/balls changed (Crex poll
 //     saw a new ball/run). Broadcast the moment the poll ingests it, so
 //     the market page's ScoreCard re-renders in ~1 s instead of waiting
-//     for its 30s poll. Only changed matches are sent; unchanged ticks
+//     for its 5s poll. Only changed matches are sent; unchanged ticks
 //     send nothing. The payload is the served shape from
 //     GET /sports/events/:id, so the frontend applies it with no refetch.
 function attachLivePush(server, getLatestSnapshots) {

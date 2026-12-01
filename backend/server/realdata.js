@@ -1,12 +1,12 @@
 'use strict';
 // ===========================================================================
 // REAL CRICKET DATA — CREX (crex.com) live-score feed, wired into the
-// learning demo.
+// backend.
 //
 // *** SCOPE (unchanged): VIRTUAL PLAY CREDITS ONLY. ***
 // The feed supplies real fixtures, real live scores and real results.
 // It contains NO odds — every price shown for a real match is computed by
-// OUR OWN demo model below (see "demo odds model"). No bookmaker data is
+// OUR OWN odds model below. No bookmaker data is
 // fetched, copied or implied anywhere in this file. Never present Crex as
 // an odds source: it is a live-score site, scores/fixtures only.
 //
@@ -141,7 +141,7 @@ const logistic = (x) => 1 / (1 + Math.exp(-x));
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 // Same wickets-in-hand discount as the simulated engine (live.js).
 const wicketFactor = (wktsLeft) => 0.55 + 0.45 * (wktsLeft / 10);
-// Decimal odds from a probability, with the demo's flat 5% margin.
+// Decimal odds from a probability, with the flat 5% margin.
 const toOdds = (p) => clamp(Math.round((0.95 / clamp(p, 0.001, 0.999)) * 100) / 100, 1.01, 501);
 
 // Cricket overs notation -> legal balls. Crex writes overs as
@@ -637,7 +637,7 @@ function classifyOutcome(statusText, home, away, homeShort, awayShort) {
   return { type: 'unknown' };
 }
 
-// ------------------------------------------------------------- demo odds
+// ------------------------------------------------------------- model odds
 // OUR OWN model — deliberately simple and explainable, like live.js:
 // limited-overs games project the innings forward with a wickets-in-hand
 // discount and push the projection through a logistic curve. It is a
@@ -704,7 +704,7 @@ function limitedOversWinProb(m) {
 
 // TEST matches: a deliberately COARSE three-way estimate. Multi-day games
 // turn on time, weather, pitch wear and declarations — none of which this
-// feed quantifies — so the demo only nudges probabilities from the runs
+// feed quantifies — so it only nudges probabilities from the runs
 // lead and how far the match has progressed, and lets the draw share grow
 // as innings accumulate without a decisive lead. Do not read precision
 // into these numbers; they exist so the market shape (1-X-2 with a Draw)
@@ -1072,7 +1072,7 @@ function ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventV
     const markets = applyTrends(advanced.markets,
       existing ? JSON.stringify(existing.markets) : null);
     // Served-shape event (same fields eventRow() used to build from a
-    // DB row). Rates: none here — the demo model odds in `markets` are
+    // DB row). Rates: none here — the model odds in `markets` are
     // market STRUCTURE only; no scraped/model price is ever displayed
     // as a live rate or bet upon (see Market.tsx / F-2).
     const ev = {
@@ -1116,7 +1116,7 @@ function ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventV
       liveStore.markFinished(m.id, { ...resultBase, winner: null, void: true, reason: outcome.reason });
     } else {
       // Winner not parseable: finish the event but leave bets OPEN and say
-      // so loudly — a human/demo-admin can resolve it later. Never guess.
+      // so loudly — a human admin can resolve it later. Never guess.
       console.warn(`[realdata] ${m.id}: could not parse a winner from status `
         + `"${m.statusText}" — open bets left unsettled.`);
       liveStore.markFinished(m.id, { ...resultBase, winner: null, settlementPending: true });

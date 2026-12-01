@@ -1,6 +1,6 @@
 'use strict';
 // ===========================================================================
-// BETTING EXCHANGE (back / lay) — Sahara LEARNING DEMO.
+// BETTING EXCHANGE (back / lay) — Sahara.
 //
 // A Betfair-style exchange for the Match Winner market of REAL matches
 // only (the Crex-fed events, ids "cbz-*"), plus FANCY markets (B-5):
@@ -30,7 +30,7 @@
 //     layer keeps the backer's S.
 //   * A matched pair's pot is therefore S + round(S * (O_matched - 1)):
 //     backer stake + layer liability, paid in full to the winning side
-//     when the event settles. No commission (demo).
+//     when the event settles. No commission.
 //   * FANCY offers (side 'no'/'yes') lock exactly S on both sides and
 //     the pair's pot is 2*S: the fancy price is a runs line, not an odd,
 //     so there is no liability multiplier. In a fancy pair the 'yes'
@@ -52,7 +52,7 @@
 //   * Partial fills are normal: matched_stake tracks the filled part and
 //     the remainder keeps resting until matched, cancelled or settled.
 //   * A user never matches their own offer, and the two liquidity bots
-//     never match EACH OTHER (deliberate demo simplification — their
+//     never match EACH OTHER (deliberate simplification — their
 //     standing prices straddle the scraped prices, so without this rule
 //     they would cross and fill each other every refresh and the book
 //     would be empty again; users can always match bots and each other).
@@ -146,7 +146,7 @@ const freshUser = (db, userId) => db.prepare('SELECT * FROM users WHERE id = ?')
 // the top; see the scraped-rate reads note above.)
 
 // Admin settings read through the shared cache (server/settings.js) —
-// one bulk SELECT per 30s instead of a Turso round-trip per offer.
+// one bulk SELECT per 5s instead of a Turso round-trip per offer.
 // Same defaults as before when a key is missing/non-numeric.
 const { getSetting: cachedGetSetting } = require('./settings');
 function adminSetting(db, key, def) {
@@ -161,14 +161,14 @@ function adminSetting(db, key, def) {
 // maintenance window simply leaves the book as it is).
 function enforceStakeLimits(db, user, stake) {
   if (adminSetting(db, 'maintenance_mode', 0) === 1) {
-    throw new HttpError(503, 'Site is in maintenance mode (demo)');
+    throw new HttpError(503, 'Site is in maintenance mode');
   }
   const min = adminSetting(db, 'min_stake', 10);
   const max = adminSetting(db, 'max_stake', 100000);
-  if (stake < min) throw new HttpError(400, `stake must be at least ${min} virtual credits`);
-  if (stake > max) throw new HttpError(400, `stake must be at most ${max} virtual credits`);
+  if (stake < min) throw new HttpError(400, `stake must be at least ${min} credits`);
+  if (stake > max) throw new HttpError(400, `stake must be at most ${max} credits`);
   if (user && user.max_stake != null && stake > user.max_stake) {
-    throw new HttpError(400, `stake exceeds your per-account limit of ${user.max_stake} virtual credits`);
+    throw new HttpError(400, `stake exceeds your per-account limit of ${user.max_stake} credits`);
   }
 }
 
@@ -343,9 +343,9 @@ function validateOfferInput(db, liveStore, user, input) {
   const ev = liveStore.getEvent(eventId || '');
   if (!ev) throw new HttpError(404, 'event not found');
   // REAL matches only — same rule as the bookmaker flow.
-  if (!ev.id.startsWith('cbz-')) throw new HttpError(400, 'exchange is open for real matches only (demo)');
+  if (!ev.id.startsWith('cbz-')) throw new HttpError(400, 'exchange is open for real matches only');
   if (ev.status !== 'upcoming' && ev.status !== 'live') {
-    throw new HttpError(400, 'event is not open for exchange offers (demo)');
+    throw new HttpError(400, 'event is not open for exchange offers');
   }
   if (!isFancy) {
     const mw = matchWinnerMarket(ev);
@@ -360,10 +360,10 @@ function validateOfferInput(db, liveStore, user, input) {
   if (escrow <= 0) throw new HttpError(400, 'escrow for this offer rounds to zero credits');
   if (escrow > user.balance) {
     throw new HttpError(400, isFancy
-      ? 'Insufficient virtual balance — top up demo credits first'
+      ? 'Insufficient balance — top up credits first'
       : side === 'lay'
-        ? `Insufficient virtual balance — laying ${stake} @ ${odds} locks ${escrow} credits of liability`
-        : 'Insufficient virtual balance — top up demo credits first');
+        ? `Insufficient balance — laying ${stake} @ ${odds} locks ${escrow} credits of liability`
+        : 'Insufficient balance — top up credits first');
   }
   // Per-account max win (was enforced on POST /bets before that route
   // was deleted, B-1): back wins stake*(odds-1), a layer wins the
@@ -371,7 +371,7 @@ function validateOfferInput(db, liveStore, user, input) {
   const potentialWin = isFancy ? stake
     : side === 'back' ? Math.round(stake * (odds - 1)) : stake;
   if (user.max_win != null && potentialWin > user.max_win) {
-    throw new HttpError(400, `potential win exceeds your per-account max win of ${user.max_win} virtual credits`);
+    throw new HttpError(400, `potential win exceeds your per-account max win of ${user.max_win} credits`);
   }
   return { eventId, selection, side, odds, stake, ev, escrow, market };
 }
@@ -568,7 +568,7 @@ function bookForEvent(db, ev) {
     market: 'Match Winner', modelOdds, book,
     totalMatched,
     currency: 'DEMO', virtual: true,
-    note: 'Demo exchange — all amounts are virtual play credits.',
+    note: 'All amounts are play credits.',
   };
 }
 
@@ -938,7 +938,7 @@ function positionsForUser(db, userId, eventIdFilter, liveStore) {
 }
 
 // ------------------------------------------------------------ liquidity bots
-// DEMO LIQUIDITY — disclosed, not hidden. A fresh exchange has no other
+// LIQUIDITY BOTS — disclosed, not hidden. A fresh exchange has no other
 // users, so without these two internal accounts the book would be empty
 // and there would be nothing to learn from. They are seeded in db.js
 // (is_bot = 1, random unrecorded password — they can never log in) and

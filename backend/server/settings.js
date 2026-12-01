@@ -14,7 +14,7 @@
 // live (Turso) they took 1.7-30s and 5.2s.
 //
 // Settings change rarely (admin writes), so they are cached in memory:
-// one bulk SELECT loads all of them, then reads are free for 30s.
+// one bulk SELECT loads all of them, then reads are free for 5s.
 // Every app write path invalidates the cache immediately, so an admin
 // change (incl. verify suspend/resume) takes effect on the very next
 // read — never a stale window in production.
@@ -34,7 +34,7 @@ const SETTING_DEFAULTS = {
   verify_paused: 0,
 };
 
-const TTL_MS = 30000;
+const TTL_MS = 5000;
 let cache = null; // { values: {key: rawString}, loadedAt: number }
 
 function loadAll(db) {

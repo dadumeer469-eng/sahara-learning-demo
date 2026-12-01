@@ -1,6 +1,6 @@
 'use strict';
 // Auth helpers — zero dependencies: scrypt password hashing + HS256 JWT
-// built on node:crypto. Demo secret only; this is a local learning project.
+// built on node:crypto.
 const crypto = require('node:crypto');
 
 const JWT_SECRET = process.env.JWT_SECRET || process.env.SAHARA_JWT_SECRET || 'demo-secret-for-local-learning-only';

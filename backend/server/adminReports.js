@@ -10,7 +10,7 @@
 // (bets / exchange_offers / exchange_pairs / transactions / users);
 // the in-memory live store is used ONLY for match labels.
 //
-// ADMIN P/L DEFINITION (the house in this demo):
+// ADMIN P/L DEFINITION (the house):
 //   * the two disclosed liquidity bots (is_bot = 1) ARE the house's
 //     market-making accounts — their realised P/L on a match is the
 //     house's exchange P/L on it;
@@ -20,7 +20,7 @@
 //            + legacy house net (lost stakes − won payouts).
 //   adminProfit = max(adminNet, 0); adminLoss = max(-adminNet, 0).
 //   Real users betting against each other net to zero for the house
-//   (commission is 0 in this demo) — exactly as a commission-free
+//   (commission is 0) — exactly as a commission-free
 //   exchange should.
 //
 // REALISED P/L (from the actual money movement — settleExchange pays

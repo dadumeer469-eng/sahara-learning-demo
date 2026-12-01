@@ -1,8 +1,8 @@
 'use strict';
 const { settleExchange, settleExchangeVoid } = require('./exchange');
 // ---------------------------------------------------------------------------
-// Shared demo settlement logic — ONE implementation, two callers:
-//   1. POST /demo/events/:id/result   (a human posts a fake final score)
+// Shared settlement logic — ONE implementation, two callers:
+//   1. POST /demo/events/:id/result   (a human posts a final score)
 //   2. The simulated live-cricket engine (server/live.js) when a match ends
 // Marks the event finished with the given result and settles every open bet
 // on it: winners are credited their potential return in VIRTUAL PLAY CREDITS
@@ -26,7 +26,7 @@ function settleEvent(db, changeBalance, ev, winner, result) {
       const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
       if (owner) {
         changeBalance(owner, Math.round(bet.potential_return), 'bet_win',
-          `Bet ${bet.id} won (demo result: ${winner} won)`);
+          `Bet ${bet.id} won (result: ${winner} won)`);
       }
     }
     settled += 1;
@@ -52,7 +52,7 @@ function settleEventVoid(db, changeBalance, ev, result) {
     const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
     if (owner) {
       changeBalance(owner, bet.stake, 'refund',
-        `Bet ${bet.id} refunded — match void (demo: ${result.reason || 'no result'})`);
+        `Bet ${bet.id} refunded — match void (${result.reason || 'no result'})`);
     }
     refunded += 1;
   }

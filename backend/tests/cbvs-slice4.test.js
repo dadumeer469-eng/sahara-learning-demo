@@ -286,7 +286,7 @@ test('Slice 4 DB failure: escrow write fails -> 500, no escrow, no offer, retry 
     db.prepare = originalPrepare;
   }
   assert.equal(r.status, 500, JSON.stringify(r.data));
-  assert.match(r.data.error, /Demo server error/, 'global handler returns the 500');
+  assert.match(r.data.error, /Server error/, 'global handler returns the 500');
   assert.equal(balanceOf('bettor4@example.com'), beforeBal, 'no escrow taken on DB failure');
   const openAfter = db.prepare("SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ? AND status = 'open'").get(bettorId).c;
   assert.equal(openAfter, openBefore, 'no offer created on DB failure');

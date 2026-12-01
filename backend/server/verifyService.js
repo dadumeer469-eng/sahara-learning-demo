@@ -30,8 +30,7 @@
 // verification call itself; VERIFIED is the receipt on the offer row;
 // REJECTED is a 409 with no escrow taken; PROCESSING is escrow locked
 // + matching; COMPLETED is matched/settled. A verification result alone
-// never implies an external wager was executed — this is a learning
-// demo, virtual credits only, no real-money wagering anywhere.
+// never implies an external wager was executed — virtual credits only, no real-money wagering anywhere.
 //
 // This module has NO local requires (it is required BY exchange.js,
 // liveStore.js and index.js) so there is no import cycle. The scraped
