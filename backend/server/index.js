@@ -2064,7 +2064,11 @@ route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
 // Demo settlement override: post a final score for a REAL match, open
 // bets on it settle. (Normal settlement is automatic from the feed —
 // see realdata.js. Fake/seeded events no longer exist to settle.)
+// MASTER-ONLY (Slice 0, 1 Dec 2026): this route settles real matches
+// and pays out exchange pairs — it must never be callable without an
+// admin login. Previously it had no auth at all.
 route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const ev = liveStore.getEvent(String(params.eventId || ''));
   if (!ev) return send(res, 404, { error: 'event not found' });
@@ -2079,6 +2083,7 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
   const winner = homeScore > awayScore ? ev.home : homeScore < awayScore ? ev.away : 'Draw';
   const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
   liveStore.markFinished(ev.id, { homeScore, awayScore, winner });
+  logAdmin(admin, 'demo.settle', { eventId: ev.id, winner, homeScore, awayScore });
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled, demo: true });
 });
 

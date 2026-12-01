@@ -202,3 +202,123 @@ test('HTTP: GET /admin/matches + /admin/matches/:id + user detail carry the same
   assert.equal(bets.status, 200);
   assert.ok(bets.data.some((b) => b.kind === 'pair' && b.eventId === 'cbz-770001'));
 });
+
+// ---- Slice 0 (CBVS, 1 Dec 2026) -----------------------------------------
+// 0a: POST /demo/events/:eventId/result is master-only — it settles a
+// real match and pays out exchange pairs. 0b: agent match reports show
+// ONLY the agent's own downline P/L — no house adminProfit/adminLoss/
+// adminNet, no house-bot rows, no bot stakes in totals, no
+// bot-counterparty pair rows (owner decision 1 Dec ~06:47).
+let agentToken; let agentId; let ap1;
+const loginAs = async (email, password) => {
+  const r = await call('POST', '/auth/login', { email, password });
+  assert.equal(r.status, 200, `login failed for ${email}: ${JSON.stringify(r.data)}`);
+  return r.data.accessToken;
+};
+
+test('Slice 0a: demo result route requires master admin', async () => {
+  ingest(fakeRealPayload({ matchId: 770003, state: 'In Progress', status: 'Real Alpha innings in progress' }));
+  const body = { homeScore: 150, awayScore: 120 };
+  const noAuth = await call('POST', '/demo/events/cbz-770003/result', body, null);
+  assert.equal(noAuth.status, 401, 'unauthenticated demo settle must be refused');
+  const asPlayer = await call('POST', '/demo/events/cbz-770003/result', body, p1.token);
+  assert.equal(asPlayer.status, 403, 'a player must not settle a match');
+  // Agent (created here for the 0b test below).
+  const agent = await call('POST', '/admin/agents',
+    { email: 'report-agent@example.com', password: 'agent1234', commissionPct: 30, creditLimit: 100000, initialBalance: 20000 }, adminToken);
+  assert.equal(agent.status, 201, JSON.stringify(agent.data));
+  agentId = agent.data.user.id;
+  agentToken = await loginAs('report-agent@example.com', 'agent1234');
+  const asAgent = await call('POST', '/demo/events/cbz-770003/result', body, agentToken);
+  assert.equal(asAgent.status, 403, 'an agent must not settle a match');
+  const asAdmin = await call('POST', '/demo/events/cbz-770003/result', body, adminToken);
+  assert.equal(asAdmin.status, 200, JSON.stringify(asAdmin.data));
+  assert.equal(asAdmin.data.winner, 'Real Alpha');
+  // Player under the agent (for the 0b test).
+  const created = await call('POST', '/admin/users',
+    { email: 'report-ap1@example.com', password: 'secret123', parentId: agentId, initialBalance: 5000 }, adminToken);
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  ap1 = { id: created.data.user.id, email: 'report-ap1@example.com', token: await loginAs('report-ap1@example.com', 'secret123') };
+});
+
+test('Slice 0b: agent match report hides house figures + bot rows, keeps own downline P/L', async () => {
+  // Fresh snapshot (the suite may have run past the 60 s freshness
+  // window since setup) + a fresh live event for this test.
+  await seedScraped();
+  ingest(fakeRealPayload({ matchId: 770004, state: 'In Progress', status: 'Real Alpha innings in progress' }));
+  // ap1 (agent's player) backs Real Alpha; p2 (outside the downline)
+  // lays — a matched player-vs-player pair.
+  const b1 = await offer(ap1.token, { eventId: 'cbz-770004', selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 1000 });
+  assert.equal(b1.status, 201, JSON.stringify(b1.data));
+  const b2 = await offer(p2.token, { eventId: 'cbz-770004', selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 1000 });
+  assert.equal(b2.status, 201, JSON.stringify(b2.data));
+  assert.equal(b2.data.matchedPairs, 1, 'the lay must fill the resting back');
+  // Settle: Real Alpha wins → ap1 +1000, p2 −1000 on the player pair.
+  ingest(fakeRealPayload({ matchId: 770004, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
+  // House-bot pairs, inserted directly (bots never log in): bot-1
+  // backs vs ap1 (bot wins the 500 liability), bot-2 lays vs p2
+  // (bot wins the 700 stake). House net on this match: +1200.
+  const now = new Date().toISOString();
+  const insertPair = (id, backerId, layerId, odds, stake, liability, winner) => {
+    db.prepare(`INSERT INTO exchange_pairs (id, event_id, market, selection, backer_offer_id, layer_offer_id,
+      backer_id, layer_id, odds, stake, liability, status, winner, created_at, settled_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .run(id, 'cbz-770004', 'Match Winner', 'Real Alpha', `off-${id}-b`, `off-${id}-l`,
+        backerId, layerId, odds, stake, liability, 'settled', winner, now, now);
+  };
+  insertPair(`pair-${crypto.randomUUID().slice(0, 8)}`, 'user-bot-1', ap1.id, 2.0, 500, 500, 'backer');
+  insertPair(`pair-${crypto.randomUUID().slice(0, 8)}`, p2.id, 'user-bot-2', 2.0, 700, 700, 'layer');
+
+  // ---- Agent view (HTTP, the real path) ----
+  const rep = await call('GET', '/admin/matches/cbz-770004', null, agentToken);
+  assert.equal(rep.status, 200);
+  assert.equal('adminProfit' in rep.data, false, 'agent must never see adminProfit');
+  assert.equal('adminLoss' in rep.data, false, 'agent must never see adminLoss');
+  assert.equal('adminNet' in rep.data, false, 'agent must never see adminNet');
+  // Only the agent's own player is listed; no house-bot row.
+  assert.equal(rep.data.bettorCount, 1);
+  assert.ok(!rep.data.users.some((u) => u.isBot), 'no house-bot user row for agents');
+  assert.equal(rep.data.users[0].email, 'report-ap1@example.com');
+  // ap1's own P/L is intact: +1000 (player pair) − 500 (bot pair) = +500.
+  assert.equal(rep.data.winners.length, 1);
+  assert.equal(rep.data.winners[0].email, 'report-ap1@example.com');
+  assert.equal(rep.data.winners[0].net, 500);
+  assert.equal(rep.data.losers.length, 0, 'p2 is outside the downline');
+  // Totals exclude bot stakes: ap1 staked 1000 (pair) + 500 (bot-pair
+  // liability) = 1500; matched volume counts only pairs touching the
+  // downline (1000 + 500), not the p2-vs-bot pair (700).
+  assert.equal(rep.data.totalStaked, 1500);
+  assert.equal(rep.data.totalMatched, 1500);
+  // No pair row with a house-bot counterparty; the player pair stays.
+  assert.ok(!rep.data.bets.some((b) => b.kind === 'pair'
+    && (/bot-market-/.test(String(b.backerEmail || '')) || /bot-market-/.test(String(b.layerEmail || '')))),
+  'no bot-counterparty pair row for agents');
+  assert.ok(rep.data.bets.some((b) => b.kind === 'pair' && b.backerEmail === 'report-ap1@example.com'),
+    'the player-vs-player pair must still show');
+  assert.ok(rep.data.bets.some((b) => b.kind === 'offer' && b.userEmail === 'report-ap1@example.com'),
+    'the player offer row must still show');
+
+  const list = await call('GET', '/admin/matches', null, agentToken);
+  assert.equal(list.status, 200);
+  const mine = list.data.find((m) => m.eventId === 'cbz-770004');
+  assert.ok(mine, 'agent must still see the match summary');
+  assert.equal('adminProfit' in mine, false, 'summary must not leak adminProfit to agents');
+  assert.equal('adminLoss' in mine, false);
+  assert.equal('adminNet' in mine, false);
+  assert.equal(mine.bettorCount, 1);
+  // Matches with no downline activity stay hidden from the agent.
+  assert.ok(!list.data.some((m) => m.eventId === 'cbz-770001'), 'p1/p2-only match must not list for the agent');
+
+  // ---- Master view is unchanged (house figures + bot rows intact) ----
+  const master = await call('GET', '/admin/matches/cbz-770004', null, adminToken);
+  assert.equal(master.status, 200);
+  assert.equal(master.data.adminProfit, 1200, 'bots net +500 +700 on this match');
+  assert.equal(master.data.adminLoss, 0);
+  assert.equal(master.data.adminNet, 1200);
+  assert.ok(master.data.users.some((u) => u.email === 'report-ap1@example.com'), 'master sees the agent player');
+  assert.ok(master.data.users.some((u) => u.email === 'report-p2@example.com'), 'master sees the out-of-downline player');
+  assert.equal(master.data.totalMatched, 2200, 'all three pairs for the master');
+  assert.equal(master.data.totalStaked, 4400, 'ap1 1500 + p2 1700 + bots 1200');
+  assert.ok(master.data.bets.some((b) => b.kind === 'pair' && /bot-market-/.test(String(b.backerEmail || ''))),
+    'master still sees bot-counterparty pairs');
+});

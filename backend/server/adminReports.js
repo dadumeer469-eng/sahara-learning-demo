@@ -101,6 +101,13 @@ function listBetsForEvent(db, liveStore, eventId, scopeIds) {
   const users = new Map();
   for (const u of db.prepare('SELECT id, email FROM users').all()) users.set(u.id, u.email);
   const emailOf = (id) => users.get(id) || null;
+  // House liquidity bots (is_bot = 1). Agent callers must never see a
+  // house-bot row — neither as a user aggregate (perUserForEvent) nor
+  // as the counterparty of a matched pair (owner 1 Dec 2026: agents
+  // see only their own downline P/L, never house rows).
+  const bots = new Set(
+    db.prepare('SELECT id FROM users WHERE COALESCE(is_bot, 0) = 1').all().map((r) => r.id),
+  );
   const rows = [];
 
   for (const b of db.prepare(
@@ -132,6 +139,11 @@ function listBetsForEvent(db, liveStore, eventId, scopeIds) {
     'SELECT * FROM exchange_pairs WHERE event_id = ? ORDER BY created_at DESC',
   ).all(eventId)) {
     if (!inScope(scopeIds, p.backer_id) && !inScope(scopeIds, p.layer_id)) continue;
+    // Agents never see a pair whose counterparty is a house bot — the
+    // pair is house liquidity, not a downline bet. The player's own
+    // P/L from such a pair still shows in perUserForEvent (it is their
+    // own money), but the bot's identity never reaches the agent.
+    if (scopeIds && (bots.has(p.backer_id) || bots.has(p.layer_id))) continue;
     rows.push({
       kind: 'pair', id: p.id,
       backerId: p.backer_id, backerEmail: emailOf(p.backer_id),
@@ -170,7 +182,12 @@ function perUserForEvent(db, eventId, scopeIds) {
     }
     return acc.get(userId);
   };
-  const consider = (userId) => inScope(scopeIds, userId) || bots.has(userId);
+  // A user counts only if they are in the caller's scope. Bots are
+  // NOT force-included any more: for the master (scopeIds === null)
+  // inScope() is true for everyone, so master behaviour is unchanged;
+  // for an agent, bots are outside the downline and their rows (email
+  // 'house-bot') never appear. Owner decision 1 Dec 2026.
+  const consider = (userId) => inScope(scopeIds, userId);
 
   for (const b of db.prepare('SELECT * FROM bets WHERE event_id = ?').all(eventId)) {
     if (!consider(b.user_id)) continue;
@@ -233,10 +250,18 @@ function matchReport(db, liveStore, eventId, scopeIds) {
     .sort((a, b) => a.net - b.net);
   const totalStaked = humans.reduce((s, u) => s + u.staked, 0)
     + users.filter((u) => u.isBot).reduce((s, u) => s + u.staked, 0);
+  // Matched volume: for the master this is the whole event; for an
+  // agent only pairs touching their downline count — bot stakes and
+  // other branches' volume are house/other-branch data, not the
+  // agent's. (inScope(null, ·) is always true, so the master total
+  // is exactly the old global SUM.)
   const totalMatched = db.prepare(
-    'SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs WHERE event_id = ?',
-  ).get(eventId).s;
-  return {
+    'SELECT backer_id, layer_id, stake FROM exchange_pairs WHERE event_id = ?',
+  ).all(eventId).reduce(
+    (s, p) => (inScope(scopeIds, p.backer_id) || inScope(scopeIds, p.layer_id)) ? s + p.stake : s,
+    0,
+  );
+  const out = {
     ...info,
     adminProfit: Math.max(adminNet, 0),
     adminLoss: Math.max(-adminNet, 0),
@@ -250,6 +275,14 @@ function matchReport(db, liveStore, eventId, scopeIds) {
     bets,
     currency: 'DEMO', virtual: true,
   };
+  // Agents never see house figures (owner 1 Dec 2026) — strip the
+  // keys entirely so they cannot leak through any consumer.
+  if (scopeIds !== null) {
+    delete out.adminProfit;
+    delete out.adminLoss;
+    delete out.adminNet;
+  }
+  return out;
 }
 
 // One summary row per event that has any bet activity (newest first).
@@ -264,15 +297,22 @@ function matchSummaries(db, liveStore, scopeIds) {
     // An agent whose downline has no bets on this match sees nothing.
     if (scopeIds && r.bettorCount === 0 && r.bets.length === 0) continue;
     const latest = r.bets.length ? r.bets[0].createdAt : null;
-    out.push({
+    const row = {
       eventId: r.eventId, label: r.label, league: r.league, status: r.status,
-      adminProfit: r.adminProfit, adminLoss: r.adminLoss, adminNet: r.adminNet,
       totalStaked: r.totalStaked, totalMatched: r.totalMatched,
       bettorCount: r.bettorCount,
       winnersCount: r.winners.length, losersCount: r.losers.length,
       betsCount: r.bets.length,
       latestBetAt: latest,
-    });
+    };
+    // House figures are master-only (owner 1 Dec 2026) — matchReport
+    // already strips them for agent callers; mirror that here.
+    if (scopeIds === null) {
+      row.adminProfit = r.adminProfit;
+      row.adminLoss = r.adminLoss;
+      row.adminNet = r.adminNet;
+    }
+    out.push(row);
   }
   out.sort((a, b) => String(b.latestBetAt || '').localeCompare(String(a.latestBetAt || '')));
   return out;
