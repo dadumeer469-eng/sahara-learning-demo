@@ -92,27 +92,48 @@ function eventLabel(liveStore, db, eventId) {
 // admin sees everything; an array restricts to that downline.
 const inScope = (scopeIds, userId) => !scopeIds || scopeIds.includes(userId);
 
+// SPEED FIX (1 Dec 2026): bulk report data — ONE load, 4 queries total.
+// The old code issued ~10 sequential Turso round-trips PER EVENT
+// (users list + bots list + bets + offers + pairs, twice over in
+// perUserForEvent AND listBetsForEvent), so /admin/matches and
+// /admin/bets blocked the whole event loop for seconds. Every report
+// function below accepts an optional preloaded `data` bundle; the
+// public entry points (matchSummaries, matchReport, listBetsForEvent,
+// perUserForEvent) load it once per call when not supplied, and the
+// /admin/bets route loads it once for the whole response. Rows are
+// capped so an unbounded table can never blow up memory; the cap is
+// far above today's data (a handful of rows) and matches the 500-row
+// response cap of /admin/bets.
+const REPORT_ROW_LIMIT = 5000;
+function loadReportData(db) {
+  const users = new Map();
+  for (const u of db.prepare('SELECT id, email, COALESCE(is_bot, 0) AS is_bot FROM users').all()) {
+    users.set(u.id, { email: u.email, isBot: u.is_bot === 1 });
+  }
+  const bets = db.prepare('SELECT * FROM bets ORDER BY created_at DESC LIMIT ?').all(REPORT_ROW_LIMIT);
+  const offers = db.prepare('SELECT * FROM exchange_offers ORDER BY created_at DESC LIMIT ?').all(REPORT_ROW_LIMIT);
+  const pairs = db.prepare('SELECT * FROM exchange_pairs ORDER BY created_at DESC LIMIT ?').all(REPORT_ROW_LIMIT);
+  return { users, bets, offers, pairs };
+}
+
 // Unified bet history for ONE event (date-wise, newest first):
 // legacy bets + exchange offers + exchange pairs, each with the user,
 // the RATE (odds), the stake, status/winner and TIME + DATE.
 // Fancy rows carry market 'Fancy' and the fancy row name as selection
 // — the same full record as a match bet (owner 1 Dec 2026).
-function listBetsForEvent(db, liveStore, eventId, scopeIds) {
-  const users = new Map();
-  for (const u of db.prepare('SELECT id, email FROM users').all()) users.set(u.id, u.email);
-  const emailOf = (id) => users.get(id) || null;
+function listBetsForEvent(db, liveStore, eventId, scopeIds, data) {
+  const d = data || loadReportData(db);
+  const users = d.users;
+  const emailOf = (id) => (users.get(id) || {}).email || null;
   // House liquidity bots (is_bot = 1). Agent callers must never see a
   // house-bot row — neither as a user aggregate (perUserForEvent) nor
   // as the counterparty of a matched pair (owner 1 Dec 2026: agents
   // see only their own downline P/L, never house rows).
-  const bots = new Set(
-    db.prepare('SELECT id FROM users WHERE COALESCE(is_bot, 0) = 1').all().map((r) => r.id),
-  );
+  const bots = new Set([...users.entries()].filter(([, u]) => u.isBot).map(([id]) => id));
   const rows = [];
 
-  for (const b of db.prepare(
-    'SELECT * FROM bets WHERE event_id = ? ORDER BY created_at DESC',
-  ).all(eventId)) {
+  for (const b of d.bets) {
+    if (b.event_id !== eventId) continue;
     if (!inScope(scopeIds, b.user_id)) continue;
     rows.push({
       kind: 'bet', id: b.id, userId: b.user_id, userEmail: emailOf(b.user_id),
@@ -123,9 +144,8 @@ function listBetsForEvent(db, liveStore, eventId, scopeIds) {
       createdAt: b.created_at, settledAt: b.settled_at,
     });
   }
-  for (const o of db.prepare(
-    'SELECT * FROM exchange_offers WHERE event_id = ? ORDER BY created_at DESC',
-  ).all(eventId)) {
+  for (const o of d.offers) {
+    if (o.event_id !== eventId) continue;
     if (!inScope(scopeIds, o.user_id)) continue;
     rows.push({
       kind: 'offer', id: o.id, userId: o.user_id, userEmail: emailOf(o.user_id),
@@ -135,9 +155,8 @@ function listBetsForEvent(db, liveStore, eventId, scopeIds) {
       createdAt: o.created_at, settledAt: o.updated_at || null,
     });
   }
-  for (const p of db.prepare(
-    'SELECT * FROM exchange_pairs WHERE event_id = ? ORDER BY created_at DESC',
-  ).all(eventId)) {
+  for (const p of d.pairs) {
+    if (p.event_id !== eventId) continue;
     if (!inScope(scopeIds, p.backer_id) && !inScope(scopeIds, p.layer_id)) continue;
     // Agents never see a pair whose counterparty is a house bot — the
     // pair is house liquidity, not a downline bet. The player's own
@@ -163,14 +182,13 @@ function listBetsForEvent(db, liveStore, eventId, scopeIds) {
 
 // Per-user aggregates for ONE event: staked (locked), won (pots /
 // payouts received), net (realised, settled only), open stake.
-function perUserForEvent(db, eventId, scopeIds) {
+function perUserForEvent(db, eventId, scopeIds, data) {
+  const d = data || loadReportData(db);
   const users = new Map();
-  for (const u of db.prepare('SELECT id, email FROM users WHERE COALESCE(is_bot, 0) = 0').all()) {
-    users.set(u.id, u.email);
+  for (const [id, u] of d.users) {
+    if (!u.isBot) users.set(id, u.email);
   }
-  const bots = new Set(
-    db.prepare('SELECT id FROM users WHERE COALESCE(is_bot, 0) = 1').all().map((r) => r.id),
-  );
+  const bots = new Set([...d.users.entries()].filter(([, u]) => u.isBot).map(([id]) => id));
   const acc = new Map(); // userId -> { userId, email, staked, wonAmount, net, openStake, bets }
   const get = (userId) => {
     if (!acc.has(userId)) {
@@ -189,7 +207,8 @@ function perUserForEvent(db, eventId, scopeIds) {
   // 'house-bot') never appear. Owner decision 1 Dec 2026.
   const consider = (userId) => inScope(scopeIds, userId);
 
-  for (const b of db.prepare('SELECT * FROM bets WHERE event_id = ?').all(eventId)) {
+  for (const b of d.bets) {
+    if (b.event_id !== eventId) continue;
     if (!consider(b.user_id)) continue;
     const a = get(b.user_id);
     a.bets += 1;
@@ -200,13 +219,15 @@ function perUserForEvent(db, eventId, scopeIds) {
       if (b.status === 'won') a.wonAmount += Math.round(b.potential_return);
     }
   }
-  for (const o of db.prepare('SELECT * FROM exchange_offers WHERE event_id = ?').all(eventId)) {
+  for (const o of d.offers) {
+    if (o.event_id !== eventId) continue;
     if (!consider(o.user_id)) continue;
     const a = get(o.user_id);
     a.bets += 1;
     if (o.status === 'open' || o.status === 'partially_matched') a.openStake += o.escrow_held;
   }
-  for (const p of db.prepare('SELECT * FROM exchange_pairs WHERE event_id = ?').all(eventId)) {
+  for (const p of d.pairs) {
+    if (p.event_id !== eventId) continue;
     for (const userId of [p.backer_id, p.layer_id]) {
       if (!consider(userId)) continue;
       const a = get(userId);
@@ -226,10 +247,11 @@ function perUserForEvent(db, eventId, scopeIds) {
 // Full per-match report (owner's spec, 1 Dec 2026): admin profit/loss
 // on the match, which users bet, who won / lost, and every bet with
 // user, rate, time + date (fancy included).
-function matchReport(db, liveStore, eventId, scopeIds) {
+function matchReport(db, liveStore, eventId, scopeIds, data) {
+  const d = data || loadReportData(db);
   const info = eventLabel(liveStore, db, eventId);
-  const users = perUserForEvent(db, eventId, scopeIds);
-  const bets = listBetsForEvent(db, liveStore, eventId, scopeIds);
+  const users = perUserForEvent(db, eventId, scopeIds, d);
+  const bets = listBetsForEvent(db, liveStore, eventId, scopeIds, d);
 
   // Admin (house) net: bots' realised on settled pairs + legacy
   // house net on settled legacy bets (lost stakes − won payouts).
@@ -237,9 +259,8 @@ function matchReport(db, liveStore, eventId, scopeIds) {
   for (const u of users) {
     if (u.isBot) adminNet += u.net;
   }
-  for (const b of db.prepare(
-    "SELECT * FROM bets WHERE event_id = ? AND status IN ('won', 'lost')",
-  ).all(eventId)) {
+  for (const b of d.bets) {
+    if (b.event_id !== eventId || (b.status !== 'won' && b.status !== 'lost')) continue;
     if (!inScope(scopeIds, b.user_id)) continue;
     adminNet += b.status === 'lost' ? b.stake : -(Math.round(b.potential_return) - b.stake);
   }
@@ -255,10 +276,9 @@ function matchReport(db, liveStore, eventId, scopeIds) {
   // other branches' volume are house/other-branch data, not the
   // agent's. (inScope(null, ·) is always true, so the master total
   // is exactly the old global SUM.)
-  const totalMatched = db.prepare(
-    'SELECT backer_id, layer_id, stake FROM exchange_pairs WHERE event_id = ?',
-  ).all(eventId).reduce(
-    (s, p) => (inScope(scopeIds, p.backer_id) || inScope(scopeIds, p.layer_id)) ? s + p.stake : s,
+  const totalMatched = d.pairs.reduce(
+    (s, p) => (p.event_id === eventId
+      && (inScope(scopeIds, p.backer_id) || inScope(scopeIds, p.layer_id)) ? s + p.stake : s),
     0,
   );
   const out = {
@@ -286,14 +306,15 @@ function matchReport(db, liveStore, eventId, scopeIds) {
 }
 
 // One summary row per event that has any bet activity (newest first).
-function matchSummaries(db, liveStore, scopeIds) {
+function matchSummaries(db, liveStore, scopeIds, data) {
+  const d = data || loadReportData(db);
   const ids = new Set();
-  for (const t of ['bets', 'exchange_offers', 'exchange_pairs']) {
-    for (const r of db.prepare(`SELECT DISTINCT event_id FROM ${t}`).all()) ids.add(r.event_id);
-  }
+  for (const b of d.bets) ids.add(b.event_id);
+  for (const o of d.offers) ids.add(o.event_id);
+  for (const p of d.pairs) ids.add(p.event_id);
   const out = [];
   for (const eventId of ids) {
-    const r = matchReport(db, liveStore, eventId, scopeIds);
+    const r = matchReport(db, liveStore, eventId, scopeIds, d);
     // An agent whose downline has no bets on this match sees nothing.
     if (scopeIds && r.bettorCount === 0 && r.bets.length === 0) continue;
     const latest = r.bets.length ? r.bets[0].createdAt : null;
@@ -320,22 +341,17 @@ function matchSummaries(db, liveStore, scopeIds) {
 
 // Per-match P/L for ONE user (user-detail view): every match the user
 // bet on, with staked / won / net + open stake, date-wise.
-function userMatchPL(db, liveStore, userId) {
+function userMatchPL(db, liveStore, userId, data) {
+  const d = data || loadReportData(db);
   const eventIds = new Set();
-  for (const t of ['bets', 'exchange_offers', 'exchange_pairs']) {
-    const col = t === 'exchange_pairs' ? 'backer_id' : 'user_id';
-    for (const r of db.prepare(`SELECT DISTINCT event_id FROM ${t} WHERE ${col} = ?`).all(userId)) {
-      eventIds.add(r.event_id);
-    }
-    if (t === 'exchange_pairs') {
-      for (const r of db.prepare('SELECT DISTINCT event_id FROM exchange_pairs WHERE layer_id = ?').all(userId)) {
-        eventIds.add(r.event_id);
-      }
-    }
+  for (const b of d.bets) if (b.user_id === userId) eventIds.add(b.event_id);
+  for (const o of d.offers) if (o.user_id === userId) eventIds.add(o.event_id);
+  for (const p of d.pairs) {
+    if (p.backer_id === userId || p.layer_id === userId) eventIds.add(p.event_id);
   }
   const rows = [];
   for (const eventId of eventIds) {
-    const users = perUserForEvent(db, eventId, null);
+    const users = perUserForEvent(db, eventId, null, d);
     const me = users.find((u) => u.userId === userId);
     if (!me) continue;
     const info = eventLabel(liveStore, db, eventId);
@@ -347,13 +363,15 @@ function userMatchPL(db, liveStore, userId) {
   }
   // Newest activity first (by latest bet on that match for this user).
   const latestByEvent = {};
-  for (const t of ['bets', 'exchange_offers']) {
-    for (const r of db.prepare(`SELECT event_id, MAX(created_at) m FROM ${t} WHERE user_id = ? GROUP BY event_id`).all(userId)) {
-      latestByEvent[r.event_id] = r.m;
+  const touch = (eventId, createdAt) => {
+    if (!latestByEvent[eventId] || String(createdAt) > String(latestByEvent[eventId])) {
+      latestByEvent[eventId] = createdAt;
     }
-  }
-  for (const r of db.prepare('SELECT event_id, MAX(created_at) m FROM exchange_pairs WHERE backer_id = ? OR layer_id = ? GROUP BY event_id').all(userId, userId)) {
-    latestByEvent[r.event_id] = r.m;
+  };
+  for (const b of d.bets) if (b.user_id === userId) touch(b.event_id, b.created_at);
+  for (const o of d.offers) if (o.user_id === userId) touch(o.event_id, o.created_at);
+  for (const p of d.pairs) {
+    if (p.backer_id === userId || p.layer_id === userId) touch(p.event_id, p.created_at);
   }
   rows.sort((a, b) => String(latestByEvent[b.eventId] || '').localeCompare(String(latestByEvent[a.eventId] || '')));
   const totals = rows.reduce((t, r) => ({
@@ -369,7 +387,13 @@ function userMatchPL(db, liveStore, userId) {
 // view. `liveStore` supplies event labels when available.
 function unifiedHistoryForUser(db, liveStore, userId, limit = 200) {
   const rows = [];
-  const label = (eventId) => eventLabel(liveStore, db, eventId).label;
+  // Cache labels per event: the old code queried the events table once
+  // per ROW for matches that left the live mirror (N+1 on this view).
+  const labelCache = new Map();
+  const label = (eventId) => {
+    if (!labelCache.has(eventId)) labelCache.set(eventId, eventLabel(liveStore, db, eventId).label);
+    return labelCache.get(eventId);
+  };
   for (const b of db.prepare('SELECT * FROM bets WHERE user_id = ? ORDER BY created_at DESC').all(userId)) {
     rows.push({
       kind: 'bet', id: b.id, eventId: b.event_id, eventLabel: label(b.event_id),
@@ -408,6 +432,6 @@ function unifiedHistoryForUser(db, liveStore, userId, limit = 200) {
 
 module.exports = {
   pairRealisedFor, pairLockedFor, pairWonAmount, betRealised,
-  eventLabel, listBetsForEvent, perUserForEvent,
+  eventLabel, loadReportData, listBetsForEvent, perUserForEvent,
   matchReport, matchSummaries, userMatchPL, unifiedHistoryForUser,
 };

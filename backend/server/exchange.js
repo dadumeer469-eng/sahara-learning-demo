@@ -145,15 +145,14 @@ const freshUser = (db, userId) => db.prepare('SELECT * FROM users WHERE id = ?')
 // (matchWinnerMarket moved to server/verifyService.js — imported at
 // the top; see the scraped-rate reads note above.)
 
-// Admin settings read straight from the admin_settings table (same
-// defaults as server/db.js seeds). The exchange module has no access to
-// the HTTP layer's helpers, so this small reader lives here.
+// Admin settings read through the shared cache (server/settings.js) —
+// one bulk SELECT per 30s instead of a Turso round-trip per offer.
+// Same defaults as before when a key is missing/non-numeric.
+const { getSetting: cachedGetSetting } = require('./settings');
 function adminSetting(db, key, def) {
   try {
-    const row = db.prepare('SELECT value FROM admin_settings WHERE key = ?').get(key);
-    if (!row) return def;
-    const n = Number(row.value);
-    return Number.isFinite(n) ? n : def;
+    const v = cachedGetSetting(db, key);
+    return (typeof v === 'number' && Number.isFinite(v)) || typeof v === 'string' ? v : def;
   } catch { return def; }
 }
 
@@ -958,11 +957,44 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
   const bots = db.prepare('SELECT * FROM users WHERE is_bot = 1 ORDER BY email').all();
   if (bots.length < 2) return { refreshed: 0, posted: 0 };
   const [layerBot, backerBot] = bots;
-  // 1) Cancel every resting bot offer on still-open events. (The old
-  // code joined exchange_offers to the events TABLE for this; events
-  // no longer live in the DB, so the open/closed check reads the
-  // in-memory mirror instead. An offer whose event has left the mirror
-  // is cancelled too — the match is over or unlisted.)
+  // Fresh scraped price for one Match Winner selection/side, or null
+  // when there is no fresh snapshot, no such selection, or the
+  // selection is suspended / ball-running (no bot price then, ever).
+  // In-memory only — no DB call, so the refresh never pays a
+  // Turso round-trip just to decide a price.
+  const freshPriceFor = (ev, selectionName, side) => {
+    const mw = matchWinnerMarket(ev);
+    if (!mw) return null;
+    const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
+    if (!isFreshSnapshot(snap)) return null;
+    const sels = snap.data && snap.data.matchOdds && Array.isArray(snap.data.matchOdds.selections)
+      ? snap.data.matchOdds.selections : null;
+    if (!sels) return null;
+    const scraped = sels.find((s) => s && typeof s.team === 'string'
+      && normaliseTeamName(s.team) === normaliseTeamName(selectionName));
+    if (!scraped || scraped.suspended || scraped.ballRunning) return null;
+    const price = side === 'lay' ? (scraped.lay && scraped.lay.price) : (scraped.back && scraped.back.price);
+    return (typeof price === 'number' && Number.isFinite(price)) ? price : null;
+  };
+  const pricesEqual = (a, b) => Math.abs(a - b) < 1e-9;
+  // SPEED FIX (1 Dec 2026): the old code cancelled EVERY resting bot
+  // offer and re-posted EVERYTHING every 30s — each cancel/create is
+  // ~10 sequential Turso round-trips, so a refresh with 9 events x 3
+  // selections x 2 bots blocked the whole event loop for many seconds,
+  // freezing /sports/events, WS broadcasts and the admin panel. Now an
+  // offer resting AT the current fresh price is left alone, and a
+  // selection that already has one is not re-posted. End state is
+  // identical (same offers at the same prices); only the churn is gone.
+  // keptByKey: `${eventId}|${selection}|${side}` -> odds of a kept offer.
+  const keptByKey = new Map();
+  // 1) Cancel resting bot offers whose price no longer matches the
+  // fresh scraped price (or whose event is gone / has no fresh
+  // snapshot). An offer at the current price stays — it IS the
+  // liquidity the refresh would have re-posted. (The old code joined
+  // exchange_offers to the events TABLE for this; events no longer
+  // live in the DB, so the open/closed check reads the in-memory
+  // mirror instead. An offer whose event has left the mirror is
+  // cancelled too — the match is over or unlisted.)
   let cancelled = 0;
   for (const bot of bots) {
     const resting = db.prepare(`
@@ -972,6 +1004,14 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
     for (const o of resting) {
       const ev = liveStore.getEvent(o.event_id);
       if (ev && ev.status !== 'upcoming' && ev.status !== 'live') continue;
+      // Keep a Match Winner offer that already rests at the fresh price.
+      if (ev && (o.market === 'Match Winner' || !o.market)) {
+        const price = freshPriceFor(ev, o.selection, o.side);
+        if (price !== null && pricesEqual(price, o.odds)) {
+          keptByKey.set(`${o.event_id}|${o.selection}|${o.side}`, o.odds);
+          continue;
+        }
+      }
       try { cancelOffer(db, changeBalance, freshUser(db, bot.id), o.id); cancelled += 1; } catch { /* already moved on */ }
     }
   }
@@ -1003,6 +1043,10 @@ function refreshBotLiquidity(db, liveStore, changeBalance) {
         tries.push({ bot: backerBot, side: 'back', odds: backPrice });
       }
       for (const t of tries) {
+        // Skip: a bot offer already rests at this exact fresh price
+        // (kept in step 1) — re-posting it would be pure churn.
+        const kept = keptByKey.get(`${ev.id}|${sel.name}|${t.side}`);
+        if (kept !== undefined && Math.abs(kept - t.odds) < 1e-9) continue;
         try {
           createOffer(db, liveStore, changeBalance, freshUser(db, t.bot.id), {
             eventId: ev.id, selection: sel.name, side: t.side, odds: t.odds, stake: botStake(),

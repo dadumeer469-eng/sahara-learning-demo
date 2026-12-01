@@ -126,35 +126,13 @@ function changeBalance(user, amount, type, note) {
 // ---- admin settings + audit log (see server/db.js) ----------------------
 // commission_pct is a stored setting only — the exchange stays
 // commission-free as documented; the frontend displays it.
-const SETTING_DEFAULTS = {
-  commission_pct: 0, min_stake: 10, max_stake: 100000,
-  site_max_stake: 100000, maintenance_mode: 0, announcement: '',
-  commission_ceiling: 50, liability_ceiling: 500000, site_max_win: 500000,
-  verify_paused: 0, // CBVS Slice 1: 1 = verification paused (all offers 409 VERIFICATION_PAUSED)
-};
-function getSetting(key) {
-  try {
-    const row = db.prepare('SELECT value FROM admin_settings WHERE key = ?').get(key);
-    if (!row) return SETTING_DEFAULTS[key];
-    if (key === 'announcement') return row.value;
-    const n = Number(row.value);
-    return Number.isFinite(n) ? n : SETTING_DEFAULTS[key];
-  } catch { return SETTING_DEFAULTS[key]; }
-}
-function getSettings() {
-  return {
-    commissionPct: getSetting('commission_pct'),
-    minStake: getSetting('min_stake'),
-    maxStake: getSetting('max_stake'),
-    siteMaxStake: getSetting('site_max_stake'),
-    maintenanceMode: getSetting('maintenance_mode') === 1,
-    announcement: getSetting('announcement') || '',
-    commissionCeiling: getSetting('commission_ceiling'),
-    liabilityCeiling: getSetting('liability_ceiling'),
-    siteMaxWin: getSetting('site_max_win'),
-    verifyPaused: getSetting('verify_paused') === 1,
-  };
-}
+// SPEED FIX (1 Dec 2026): settings reads go through the shared cache
+// (server/settings.js) — one bulk SELECT per 30s instead of 10
+// sequential Turso round-trips per getSettings() call. See that file
+// for why verifyPaused() deliberately stays uncached.
+const { getSetting: cachedGetSetting, getSettings: cachedGetSettings, invalidateSettingsCache } = require('./settings');
+function getSetting(key) { return cachedGetSetting(db, key); }
+function getSettings() { return cachedGetSettings(db); }
 // Audit log: best-effort, never throws — a logging failure must never
 // break the admin action it records.
 function logAdmin(admin, action, detail) {
@@ -363,13 +341,19 @@ route('GET', '/admin/stats', (req, res) => {
   const ids = agents.visibleIds(db, staff);
   const inScope = ids ? `AND id IN (${ids.map(() => '?').join(',')})` : '';
   const inScopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const args = ids || [];
-  const users = db.prepare(`SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}`).get(...args).c;
-  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE status = 'open' ${inScopeBets}`).get(...args).c;
-  const settledBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE status IN ('won', 'lost') ${inScopeBets}`).get(...args).c;
-  const totalStaked = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE 1 = 1 ${inScopeBets}`).get(...args).s;
-  const totalTopup = db.prepare(`SELECT COALESCE(SUM(amount), 0) s FROM transactions WHERE type = 'topup' ${inScopeBets.replace(/user_id/g, 'user_id')}`).get(...args).s;
-  const totalBalance = db.prepare(`SELECT COALESCE(SUM(balance), 0) s FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}`).get(...args).s;
+  // SPEED FIX (1 Dec 2026): the old code ran 6 separate aggregate
+  // queries — 6 sequential Turso round-trips, each blocking the event
+  // loop. One SELECT with scalar subqueries returns the same numbers
+  // in a single round-trip (args repeat per subquery, in order).
+  const args = ids ? [...ids, ...ids, ...ids, ...ids, ...ids, ...ids] : [];
+  const row = db.prepare(`SELECT
+      (SELECT COUNT(*) FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}) AS users,
+      (SELECT COUNT(*) FROM bets WHERE status = 'open' ${inScopeBets}) AS openBets,
+      (SELECT COUNT(*) FROM bets WHERE status IN ('won', 'lost') ${inScopeBets}) AS settledBets,
+      (SELECT COALESCE(SUM(stake), 0) FROM bets WHERE 1 = 1 ${inScopeBets}) AS totalStaked,
+      (SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE type = 'topup' ${inScopeBets}) AS totalTopup,
+      (SELECT COALESCE(SUM(balance), 0) FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}) AS totalBalance`).get(...args);
+  const { users, openBets, settledBets, totalStaked, totalTopup, totalBalance } = row;
   const eventCounts = { live: 0, upcoming: 0, finished: 0 };
   for (const ev of liveStore.allEvents()) {
     if (ev.status in eventCounts) eventCounts[ev.status] += 1;
@@ -410,8 +394,12 @@ route('GET', '/admin/bets', (req, res) => {
   // read only the `bets` table, so a user with real matched exchange
   // bets showed "No bets yet". Date-wise, newest first, max 500.
   const rows = [];
-  for (const s of adminReports.matchSummaries(db, liveStore, ids)) {
-    for (const b of adminReports.listBetsForEvent(db, liveStore, s.eventId, ids)) {
+  // SPEED FIX (1 Dec 2026): load the report bundle ONCE for the whole
+  // response — the old code re-ran the per-event queries inside
+  // matchSummaries AND listBetsForEvent for every event.
+  const data = adminReports.loadReportData(db);
+  for (const s of adminReports.matchSummaries(db, liveStore, ids, data)) {
+    for (const b of adminReports.listBetsForEvent(db, liveStore, s.eventId, ids, data)) {
       rows.push({ ...b, eventId: s.eventId, eventLabel: s.label, league: s.league || null });
     }
   }
@@ -1277,6 +1265,7 @@ route('POST', '/admin/settings', async (req, res) => {
   db.prepare(`INSERT INTO admin_settings (key, value) VALUES (?, ?)
               ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
     .run(key, String(stored));
+  invalidateSettingsCache(); // settings cache (server/settings.js) must see the write at once
   logAdmin(admin, 'settings.update', `${key}=${stored}`);
   return send(res, 200, { settings: getSettings() });
 });
@@ -2210,6 +2199,7 @@ route('POST', '/admin/verify/suspend', async (req, res) => {
   const admin = requireAdmin(req, res); if (!admin) return;
   await readBody(req).catch(() => null);
   db.prepare("UPDATE admin_settings SET value = '1' WHERE key = 'verify_paused'").run();
+  invalidateSettingsCache(); // cached getSettings() must see the pause at once
   logAdmin(admin, 'verify.suspend', 'Verification paused — all offers 409 VERIFICATION_PAUSED');
   return send(res, 200, { ok: true, verifyPaused: true });
 });
@@ -2218,6 +2208,7 @@ route('POST', '/admin/verify/resume', async (req, res) => {
   const admin = requireAdmin(req, res); if (!admin) return;
   await readBody(req).catch(() => null);
   db.prepare("UPDATE admin_settings SET value = '0' WHERE key = 'verify_paused'").run();
+  invalidateSettingsCache(); // cached getSettings() must see the resume at once
   logAdmin(admin, 'verify.resume', 'Verification resumed');
   return send(res, 200, { ok: true, verifyPaused: false });
 });

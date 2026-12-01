@@ -290,6 +290,37 @@ test('liquidity bots price from the scraped snapshot and never match each other'
   }
 });
 
+// SPEED FIX (1 Dec 2026): a refresh at UNCHANGED prices must do no
+// work at all — no cancels, no re-posts — instead of cancelling and
+// re-posting every bot offer every 30s (each cancel/create is ~10
+// sequential Turso round-trips that froze the whole server). A price
+// move must still re-price the affected selections.
+test('bot refresh at unchanged prices posts/cancels nothing; a price move re-prices', async () => {
+  ingest(fakeRealPayload({ matchId: 990006, state: 'Preview', status: 'Match starts soon' }));
+  const ev6 = 'cbz-990006';
+  await seedScraped(2.0, 2.0, 2.0, 2.0);
+  const first = refreshBotLiquidity(db, liveStore, changeBalance);
+  assert.ok(first.posted >= 4, `expected >= 4 bot offers, got ${first.posted}`);
+  const resting = () => db.prepare(
+    "SELECT COUNT(*) AS n FROM exchange_offers WHERE event_id = ? AND status IN ('open','partially_matched')",
+  ).get(ev6).n;
+  const balances = () => db.prepare('SELECT COALESCE(SUM(balance), 0) s FROM users WHERE is_bot = 1').get().s;
+  const restingBefore = resting();
+  const balancesBefore = balances();
+  const second = refreshBotLiquidity(db, liveStore, changeBalance);
+  assert.equal(second.posted, 0, 'unchanged prices: no re-posts');
+  assert.equal(second.refreshed, 0, 'unchanged prices: no cancels');
+  assert.equal(resting(), restingBefore, 'resting offers untouched');
+  assert.equal(balances(), balancesBefore, 'no escrow moved');
+  // The scraped price moves: the bots must re-price to the new price.
+  await seedScraped(2.5, 2.5, 2.5, 2.5);
+  const third = refreshBotLiquidity(db, liveStore, changeBalance);
+  assert.ok(third.posted >= 4, `expected re-posts after a price move, got ${third.posted}`);
+  const book = await call('GET', `/exchange/book/${ev6}`);
+  assert.equal(book.data.book['Real Alpha'].availableToBack[0].odds, 2.5);
+  assert.equal(book.data.book['Real Alpha'].availableToLay[0].odds, 2.5);
+});
+
 test('bots post nothing without a fresh snapshot (no scraped rate = no show)', async () => {
   ingest(fakeRealPayload({ matchId: 990005, state: 'Preview', status: 'Match starts soon' }));
   liveStore.clearSnapshots();

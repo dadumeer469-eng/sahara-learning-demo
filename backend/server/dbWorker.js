@@ -8,6 +8,22 @@
 const { workerData } = require('node:worker_threads');
 const { createClient } = require('@libsql/client');
 
+// SPEED FIX (1 Dec 2026): a hung remote query must fail fast. The old
+// code awaited client.execute() with NO timeout — a stalled Turso
+// round-trip blocked the main thread's Atomics.wait loop for the full
+// 30s facade timeout, freezing every endpoint (the 1 Dec 30s spikes on
+// /sports/events). 5s is far above a healthy round-trip (local file:
+// <1ms; Turso Mumbai: ~50-300ms) and far below the freeze window.
+const EXECUTE_TIMEOUT_MS = Number(process.env.SAHARA_DB_EXECUTE_TIMEOUT_MS || 5000);
+function withTimeout(promise, op) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`db execute timeout after ${EXECUTE_TIMEOUT_MS}ms (op=${op})`)), EXECUTE_TIMEOUT_MS);
+    if (timer.unref) timer.unref();
+  });
+  return Promise.race([promise, timeout]).finally(() => { if (timer) clearTimeout(timer); });
+}
+
 const port = workerData.port;
 let client = null;
 let tx = null;
@@ -60,7 +76,7 @@ async function handle(msg) {
       return { id, ok: true, value: null };
     }
     if (op === 'run' || op === 'get' || op === 'all') {
-      const res = await target().execute({ sql, args: args || [] });
+      const res = await withTimeout(target().execute({ sql, args: args || [] }), op);
       const n = normResult(res);
       if (op === 'run') return { id, ok: true, value: { changes: n.changes, lastInsertRowid: n.lastInsertRowid } };
       if (op === 'get') return { id, ok: true, value: n.rows[0] === undefined ? undefined : n.rows[0] };

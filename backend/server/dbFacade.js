@@ -8,7 +8,13 @@
 const { Worker, MessageChannel, receiveMessageOnPort } = require('node:worker_threads');
 const path = require('node:path');
 
-const CALL_TIMEOUT_MS = Number(process.env.SAHARA_DB_TIMEOUT_MS || 30000);
+// SPEED FIX (1 Dec 2026): 30s -> 8s. The facade timeout is the WORST
+// case a hung query freezes the whole server (the event loop blocks
+// in Atomics.wait while waiting for the worker). With the 5s execute
+// timeout in dbWorker.js a healthy query never comes near this; 8s is
+// the last-resort cap so one stalled Turso round-trip can no longer
+// turn /sports/events or a WS broadcast into a 30s hang.
+const CALL_TIMEOUT_MS = Number(process.env.SAHARA_DB_TIMEOUT_MS || 8000);
 
 function createSyncDb({ url, authToken }) {
   const { port1, port2 } = new MessageChannel();
