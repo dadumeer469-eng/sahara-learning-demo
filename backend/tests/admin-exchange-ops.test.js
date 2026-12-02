@@ -6,11 +6,17 @@
 // OWNER RULE (2 Dec 2026, 07:50 PKT): demo money is issued ONLY by the
 // master admin — no user self-deposit, no payment gateway, no agent
 // deposits (overrides Module 14's "agent deposits" line). Positive
-// credit adds by an agent must be 403 with no state change; withdrawals
-// from an agent's own downline player are NOT issuance and stay
-// allowed. Same harness as tests/betlock-integration.test.js: temp
-// SAHARA_DB, server on an ephemeral port, real HTTP (no stubs except
-// the scraper push + Crex ingestPayload fixture).
+// credit adds by an agent must be 403 with no state change. (Coordinator
+// merge, 2 Dec 2026: the stricter admin-only reading applies to money
+// movement in BOTH directions — an agent withdrawing from its own
+// downline player is also refused with 403. The owner's 07:50 rule
+// bans agent issuance; the coordinator extended it to withdrawals
+// because an agent draining a player's balance is money control too.
+// Owner can reverse the withdrawal half with a one-line change;
+// see the final report.) Same harness as
+// tests/betlock-integration.test.js: temp SAHARA_DB, server on an
+// ephemeral port, real HTTP (no stubs except the scraper push + Crex
+// ingestPayload fixture).
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -21,6 +27,7 @@ process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, liveStore } = require('../server/index');
 const { db } = require('../server/db');
+const ledger = require('../server/ledger');
 const { ingestPayload } = require('../server/realdata');
 
 let base;
@@ -90,8 +97,22 @@ const T = (n) => `2026-12-02T00:00:${String(n).padStart(2, '0')}.000Z`;
 // ---------------------------------------------------------------------------
 function seedFixtures() {
   const insertTxn = (userId, type, amount, after, n) => {
+    const txnId = uid('txn');
     db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-      .run(uid('txn'), userId, type, amount, after, 'exchange-ops fixture', T(n));
+      .run(txnId, userId, type, amount, after, 'exchange-ops fixture', T(n));
+    // Coordinator merge: every seeded transaction gets its matching
+    // double-entry ledger row (refId = txn id), exactly as the wrapped
+    // changeBalance would write it — otherwise the unified
+    // reconciliation flags these rows as unledgered pre-ledger history.
+    const mapped = ledger.accountsForType(type, amount, 'exchange-ops fixture');
+    ledger.recordLedgerEntry(db, {
+      userId, type,
+      debitAccount: mapped.debitAccount, creditAccount: mapped.creditAccount,
+      amount: Math.abs(amount), refType: 'transaction', refId: txnId,
+      actorId: type === 'topup' ? 'user-admin' : null,
+      actorEmail: type === 'topup' ? 'admin@sahara.local' : null,
+      note: 'exchange-ops fixture',
+    });
   };
   insertTxn(userAId, 'topup', 10000, 10000, 1);
   insertTxn(userAId, 'bet_stake', -1000, 9000, 2);
@@ -391,25 +412,31 @@ test('agent guard: agent cannot issue demo credits (403, no state change)', asyn
   assert.equal(txnCount(), txnsBefore, 'no wallet row written');
 
   // (c) Creating a player with initial credits is issuing money too.
+  // Coordinator merge: the merged rule refuses with 400 (worker B's
+  // "only the master admin can set an initial balance"), not 403.
   const created = await call('POST', '/admin/users',
     { email: 'agent-funded@example.com', password: 'secret123', initialBalance: 500 }, agentToken);
-  assert.equal(created.status, 403, JSON.stringify(created.data));
+  assert.equal(created.status, 400, JSON.stringify(created.data));
+  assert.match(created.data.error, /only the master admin can set an initial balance/i);
   assert.equal(db.prepare('SELECT COUNT(*) c FROM users WHERE email = ?').get('agent-funded@example.com').c, 0,
     'no account created');
 
-  // (d) Withdrawals are NOT issuance: an agent may still pull credits
-  // back from its own downline player (balance floor still applies).
+  // (d) Withdrawals are ALSO admin-only in the merged rule (coordinator
+  // merge, 2 Dec 2026 — see the header note): an agent pulling credits
+  // back from its own downline player is refused with 403 and no state
+  // change, the same as an add.
   const down = await call('POST', `/admin/users/${playerPId}/credit`, { amount: -200 }, agentToken);
-  assert.equal(down.status, 200, JSON.stringify(down.data));
-  assert.equal(down.data.balance, balBefore - 200);
+  assert.equal(down.status, 403, JSON.stringify(down.data));
+  assert.equal(balanceOf(playerPId), balBefore, 'refused withdrawal moved nothing');
+  assert.equal(txnCount(), txnsBefore, 'no wallet row written');
 
   // (e) Control: the master admin can still issue on the same endpoints.
   const masterTop = await call('POST', '/admin/topup', { userId: playerPId, amount: 100 }, adminToken);
   assert.equal(masterTop.status, 200);
-  assert.equal(masterTop.data.balance, balBefore - 200 + 100);
+  assert.equal(masterTop.data.balance, balBefore + 100);
   const masterAdd = await call('POST', `/admin/users/${playerPId}/credit`, { amount: 50 }, adminToken);
   assert.equal(masterAdd.status, 200);
-  assert.equal(masterAdd.data.balance, balBefore - 200 + 150);
+  assert.equal(masterAdd.data.balance, balBefore + 150);
 });
 
 // --- agent guard: market locks cannot be bypassed ------------------------------

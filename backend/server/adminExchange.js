@@ -121,13 +121,14 @@ function reconcileLedger(db) {
     entryCheck = { ok: false, error: String((e && e.message) || e) };
   }
   const balanced = entryCheck.ok === true && chain.balanceMismatch === 0;
+  // Response shape is exactly D's original five fields — the full
+  // double-entry detail lives at GET /admin/ledger/reconcile (worker B).
   return {
     ledgerBalanced: balanced,
     debitTotal: chain.debitTotal,
     creditTotal: chain.creditTotal,
     balanceMismatch: chain.balanceMismatch,
     transactionCount: chain.transactionCount,
-    ledgerCheck: entryCheck,
   };
 }
 
