@@ -182,6 +182,24 @@ CREATE TABLE IF NOT EXISTS verification_log (
   created_at TEXT NOT NULL,
   UNIQUE (user_id, idempotency_key)
 );
+-- ------------------------------------------------------------ bet-lock audit
+-- Market lock history (BE-B, 2 Dec 2026): one durable row per
+-- lock/unlock transition (admin suspend/resume, source-stale and
+-- source-reconnect auto-locks, snapshot-flag locks, reactivations).
+-- AUDIT / HISTORY ONLY — live lock state stays in memory
+-- (server/liveStore.js) and the bet path never reads this table, so
+-- a slow DB can never block a lock transition or a bet. Writes are
+-- best-effort (see recordLockHistory in server/index.js).
+CREATE TABLE IF NOT EXISTS market_lock_history (
+  id TEXT PRIMARY KEY,
+  match_key TEXT NOT NULL,
+  event_id TEXT,
+  market TEXT NOT NULL,                      -- 'Match Winner' | fancy row name
+  action TEXT NOT NULL,                      -- lock | unlock
+  reason TEXT,                               -- SOURCE_STALE | SOURCE_RECONNECT | BALL_RUNNING | MARKET_SUSPENDED | MARKET_CLOSED | FANCY_SETTLED | ADMIN_SUSPEND | ...
+  source TEXT,                               -- admin | source-loss | manual
+  created_at TEXT NOT NULL
+);
 -- ------------------------------------------------------------ admin panel
 -- Admin settings (key/value), audit log, top-up requests and
 -- promotions. All virtual play credits only — no real money anywhere.

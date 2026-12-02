@@ -22,6 +22,7 @@ const { createLiveStore } = require('./liveStore');
 const adminReports = require('./adminReports');
 const exchange = require('./exchange');
 const verifyService = require('./verifyService');
+const sourceHealth = require('./sourceHealth');
 const { attachLivePush } = require('./livePush');
 
 const PORT = process.env.PORT || 4000;
@@ -141,6 +142,42 @@ function logAdmin(admin, action, detail) {
       .run(id('audit'), admin ? admin.id : null, admin ? admin.email : null, action,
         typeof detail === 'string' ? detail : JSON.stringify(detail ?? ''), nowIso());
   } catch { /* audit logging must never break the action */ }
+}
+
+// ---- bet-lock (BE-B, 2 Dec 2026): lock transitions -------------------
+// A transition is { matchKey, eventId, market, locked, reason,
+// source, at }. Every real transition is (a) written to the
+// market_lock_history audit table (best-effort, never throws into the
+// bet/ingest path) and (b) broadcast to WebSocket clients as
+// { type: 'market-lock', ... } — broadcastMarketLock is implemented by
+// BE-A in server/livePush.js; the call is guarded so ingest/admin
+// paths never crash when it is absent (this tree predates it).
+function recordLockHistory(t) {
+  try {
+    db.prepare('INSERT INTO market_lock_history (id, match_key, event_id, market, action, reason, source, created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(id('lock'), t.matchKey, t.eventId || null, t.market,
+        t.locked ? 'lock' : 'unlock', t.reason || null, t.source || null,
+        t.at || nowIso());
+  } catch { /* history must never break the bet path */ }
+}
+function emitLockTransition(t) {
+  recordLockHistory(t);
+  try {
+    if (livePush && typeof livePush.broadcastMarketLock === 'function') {
+      livePush.broadcastMarketLock({
+        type: 'market-lock', matchKey: t.matchKey, eventId: t.eventId || null,
+        market: t.market, locked: t.locked, reason: t.reason || null, at: t.at || nowIso(),
+      });
+    }
+  } catch { /* WS broadcast must never break ingest/admin paths */ }
+}
+// Run the staleness sweep and emit every transition it produces.
+// Returns the transitions (usually []).
+function sweepAndEmitLocks() {
+  let transitions = [];
+  try { transitions = liveStore.sweepStaleLocks() || []; } catch { transitions = []; }
+  for (const t of transitions) emitLockTransition(t);
+  return transitions;
 }
 
 const adminUserRow = (u) => ({
@@ -1104,6 +1141,37 @@ const marketToggle = (toStatus) => async (req, res, params) => {
   const updated = liveStore.setMarketStatus(ev.id, params.marketName, toStatus);
   if (!updated) return send(res, 404, { error: 'market not found for this event' });
   logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${params.marketName}`);
+  // Bet-lock (BE-B): the admin override also locks/unlocks the lock
+  // FLAG for this market (source 'admin'), so the bet path (BE-A) and
+  // the WS feed see the same state. The lock is keyed by matchKey:
+  // the snapshot row for this event's teams when one exists, else the
+  // slug derived from the team names (a lock pre-dating the first
+  // push still applies once the snapshot arrives). An admin override
+  // only flips the flag — it never changes odds or verification, and
+  // an admin resume never lifts a source-loss lock (same-source clear
+  // rule in liveStore.clearMarketLock).
+  try {
+    const row = liveStore.findRowForEvent(ev.home, ev.away);
+    const matchKey = row ? row.match_key : verifyService.matchKeyFor(ev.home, ev.away);
+    if (toStatus === 'suspended') {
+      const r = liveStore.setMarketLock(matchKey, params.marketName,
+        { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
+      if (r.changed && r.lock) {
+        emitLockTransition({
+          matchKey, eventId: ev.id, market: params.marketName,
+          locked: true, reason: 'ADMIN_SUSPEND', source: 'admin', at: r.lock.lockedAt,
+        });
+      }
+    } else {
+      const r = liveStore.clearMarketLock(matchKey, params.marketName, { source: 'admin' });
+      if (r.changed && r.lock) {
+        emitLockTransition({
+          matchKey, eventId: ev.id, market: params.marketName,
+          locked: false, reason: r.lock.reason, source: 'admin', at: nowIso(),
+        });
+      }
+    }
+  } catch { /* lock-flag failure must never break the admin toggle */ }
   return send(res, 200, { eventId: ev.id, market: updated.market, status: updated.status });
 };
 route('POST', '/admin/events/:id/markets/:marketName/suspend', marketToggle('suspended'));
@@ -2292,6 +2360,32 @@ route('GET', '/admin/verify/scraper', (req, res) => {
   });
 });
 
+// ---- bet-lock admin endpoints (BE-B, master admin only) -------------
+// GET /admin/verify/source-health — scraper source health (live /
+// degraded / down / blocked) from the in-memory store; see
+// server/sourceHealth.js for the status rules. The staleness sweep
+// runs first so a feed that died since the last tick reports its
+// locks immediately instead of waiting for the 10s interval.
+// GET /admin/verify/market-locks — current locked markets (with
+// reason/source/lockedAt) + newest-first lock/unlock history (100).
+// Both are master-only (requireAdmin); agents get 403.
+route('GET', '/admin/verify/source-health', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  sweepAndEmitLocks();
+  return send(res, 200, { ok: true, ...sourceHealth.getSourceHealth(liveStore) });
+});
+
+route('GET', '/admin/verify/market-locks', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  sweepAndEmitLocks();
+  return send(res, 200, {
+    ok: true,
+    locks: liveStore.getCurrentLocks(),
+    markets: sourceHealth.getMarketStatus(liveStore),
+    history: liveStore.getLockHistory(100),
+  });
+});
+
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
 
 // Snapshot rows from the live store already have the public shape
@@ -2334,6 +2428,160 @@ const liveAllRow = (snap) => {
     data,
   };
 };
+
+// ---- bet-lock (BE-B, §4): source sync / fail-closed -----------------
+// Global last-seen scraper instanceId (this process). A different
+// instanceId on any push / flags heartbeat means the scraper restarted
+// (or a second process is interleaving): snapshots still served from
+// the dead instance are unverified until the new instance pushes a
+// fresh verified snapshot for that match. A server restart wipes the
+// in-memory store with it, so there is nothing stale to lock then.
+let lastSeenScraperInstanceId = null;
+
+// Snapshot-flag locks, per-market granularity (§4): market-level
+// suspended / ball-running / marketClosed locks 'Match Winner'; a
+// fancy row with ballRunning locks only that row; a settled row
+// (result !== null) locks only that row. Returns [{ market, reason }].
+// Per-selection suspended/ballRunning is NOT locked here — CBVS
+// verification already refuses those selections individually, and
+// locking the whole market for one dead selection would over-block.
+// (All selections dead => the market itself is dead => locked.)
+function flagLocksFromSnapshot(body) {
+  const out = [];
+  if (!body || typeof body !== 'object') return out;
+  if (body.marketClosed === true) {
+    out.push({ market: 'Match Winner', reason: 'MARKET_CLOSED' });
+  } else if (body.suspended === true) {
+    out.push({ market: 'Match Winner', reason: 'MARKET_SUSPENDED' });
+  } else if (body.ballRunning === true) {
+    out.push({ market: 'Match Winner', reason: 'BALL_RUNNING' });
+  } else if (body.matchOdds && Array.isArray(body.matchOdds.selections)
+    && body.matchOdds.selections.length > 0
+    && body.matchOdds.selections.every((s) => s && (s.suspended === true || s.ballRunning === true))) {
+    const allSuspended = body.matchOdds.selections.every((s) => s && s.suspended === true);
+    out.push({ market: 'Match Winner', reason: allSuspended ? 'MARKET_SUSPENDED' : 'BALL_RUNNING' });
+  }
+  const fancy = Array.isArray(body.fancy) ? body.fancy : [];
+  for (const row of fancy) {
+    if (!row || typeof row.name !== 'string' || !row.name) continue;
+    if (row.result !== null && row.result !== undefined) {
+      out.push({ market: row.name, reason: 'FANCY_SETTLED' });
+    } else if (row.ballRunning === true) {
+      out.push({ market: row.name, reason: 'BALL_RUNNING' });
+    }
+  }
+  return out;
+}
+
+// Markets whose flags are CLEAR in this snapshot — candidates for
+// reactivation. A fancy row ABSENT from the snapshot is NOT clearable:
+// the scraper drops suspended fancy rows entirely, so absence means
+// "still suspect", never "open".
+function clearableMarketsFromSnapshot(body) {
+  const out = [];
+  if (!body || typeof body !== 'object') return out;
+  if (body.marketClosed !== true && body.suspended !== true && body.ballRunning !== true) {
+    out.push('Match Winner');
+  }
+  const fancy = Array.isArray(body.fancy) ? body.fancy : [];
+  for (const row of fancy) {
+    if (!row || typeof row.name !== 'string' || !row.name) continue;
+    if (row.ballRunning !== true && (row.result === null || row.result === undefined)) {
+      out.push(row.name);
+    }
+  }
+  return out;
+}
+
+// Reactivation gate (§4): a fresh snapshot clears a source-loss lock
+// ONLY when (a) the snapshot carries the market/selection IDs —
+// matchOdds selections include one of the match's own teams, (b) the
+// market status is OPEN at market level, and (c) the snapshot is
+// fresh (it arrived just now; a stale updatedAt means a replayed or
+// queued push, which never reactivates). NEVER on browser connection
+// alone — this runs only on a real snapshot push, in the ingest path.
+function verifySnapshotForReactivation(body) {
+  if (!body || typeof body !== 'object') return false;
+  const sels = body.matchOdds && Array.isArray(body.matchOdds.selections)
+    ? body.matchOdds.selections : [];
+  if (sels.length === 0) return false;
+  const teamsPresent = sels.some((s) => s && typeof s.team === 'string'
+    && (verifyService.teamsEqual(s.team, body.home) || verifyService.teamsEqual(s.team, body.away)));
+  if (!teamsPresent) return false;
+  if (body.marketClosed === true || body.suspended === true || body.ballRunning === true) return false;
+  if (typeof body.updatedAt === 'string') {
+    const at = new Date(body.updatedAt).getTime();
+    // 120s tolerance for PC clock skew (the scraper warns past 60s);
+    // a push whose own timestamp is older than that is a replay.
+    if (Number.isFinite(at) && Date.now() - at > 120000) return false;
+  }
+  return true;
+}
+
+// Reconnect handling (§4): a new scraper instanceId appeared. Record
+// it, then lock every match still served by the dead instance's
+// snapshots — EXCEPT excludeMatchKey, whose fresh push just arrived
+// (its own reactivation runs in handleScrapedPushLocks below). Only
+// the affected matches are suspended, never the whole feed. Returns
+// the transitions that actually changed.
+function handleScraperReconnect(oldInstanceId, newInstanceId, excludeMatchKey) {
+  const transitions = [];
+  if (!oldInstanceId || !newInstanceId || oldInstanceId === newInstanceId) return transitions;
+  sourceHealth.recordScraperReconnect(newInstanceId);
+  for (const snap of liveStore.latestSnapshots()) {
+    if (excludeMatchKey && snap.matchKey === excludeMatchKey) continue;
+    if (snap.instanceId && snap.instanceId === oldInstanceId) {
+      transitions.push(...liveStore.lockAllMarkets(snap.matchKey, {
+        reason: 'SOURCE_RECONNECT', source: 'source-loss',
+      }));
+    }
+  }
+  return transitions;
+}
+
+// Full per-push lock handling for POST /api/scraped-rates. Runs AFTER
+// the snapshot is stored + broadcast. Order matters:
+//   1. reconnect — new instanceId locks matches still on the old one;
+//   2. snapshot flags — lock markets the snapshot itself reports
+//      suspended / ball-running / settled (per-market granularity);
+//   3. reactivation — a fresh VERIFIED snapshot clears source-loss
+//      locks for markets whose flags are now clear (never on a
+//      reconnect alone, never when the market is not OPEN).
+// Returns the transitions that actually changed (caller emits them).
+// Pure store work + history/broadcast by the caller — never throws
+// into the ingest path (the caller wraps in try/catch as well).
+function handleScrapedPushLocks(matchKey, body) {
+  const transitions = [];
+  const newInstanceId = typeof body.instanceId === 'string' && body.instanceId
+    ? body.instanceId : null;
+  if (newInstanceId && lastSeenScraperInstanceId
+    && newInstanceId !== lastSeenScraperInstanceId) {
+    transitions.push(...handleScraperReconnect(
+      lastSeenScraperInstanceId, newInstanceId, matchKey));
+  }
+  if (newInstanceId) lastSeenScraperInstanceId = newInstanceId;
+  for (const { market, reason } of flagLocksFromSnapshot(body)) {
+    const r = liveStore.setMarketLock(matchKey, market, { reason, source: 'source-loss' });
+    if (r.changed && r.lock) {
+      transitions.push({
+        matchKey, eventId: r.lock.eventId, market,
+        locked: true, reason, source: 'source-loss', at: r.lock.lockedAt,
+      });
+    }
+  }
+  if (verifySnapshotForReactivation(body)) {
+    for (const market of clearableMarketsFromSnapshot(body)) {
+      const r = liveStore.clearMarketLock(matchKey, market, { source: 'source-loss' });
+      if (r.changed && r.lock) {
+        transitions.push({
+          matchKey, eventId: r.lock.eventId, market,
+          locked: false, reason: r.lock.reason, source: 'source-loss', at: nowIso(),
+        });
+      }
+    }
+  }
+  return transitions;
+}
 
 route('POST', '/api/scraped-rates', async (req, res) => {
   if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
@@ -2418,6 +2666,18 @@ route('POST', '/api/scraped-rates', async (req, res) => {
   // A slow or dead Turso can never make this push abort or time out.
   const stored = liveStore.ingestSnapshot(b);
   if (livePush) livePush.broadcast(stored);
+  // Bet-lock (BE-B, §4): source-loss lock handling for this push —
+  // reconnect detection, snapshot-flag locks, reactivation after
+  // verification — plus the staleness sweep for every other match
+  // (a dead feed locks matches even when no push arrives at all).
+  // Best-effort: a failure here must never fail the push or the
+  // broadcast above.
+  try {
+    for (const t of handleScrapedPushLocks(matchKey, b)) emitLockTransition(t);
+    sweepAndEmitLocks();
+  } catch (err) {
+    console.error('[betlock] ingest lock handling failed:', err.message);
+  }
   // Fancy settle sweep (B-5): a fresh snapshot that marks a fancy row
   // settled (result !== null) closes the open fancy bets on that row.
   // ASYNC on purpose — a sweep failure (or a slow Turso write) must
@@ -2482,6 +2742,35 @@ route('POST', '/api/scraped-flags', async (req, res) => {
     return send(res, 400, { error: 'version must be a string' });
   }
   const stored = liveStore.ingestFlags(b);
+  // Bet-lock (BE-B, §4): a flags heartbeat from a new scraper
+  // instance is also a reconnect announcement — matches still served
+  // by the dead instance lock until the new instance pushes a fresh
+  // verified snapshot for them. (No reactivation here: a heartbeat
+  // carries no snapshot, so it can never verify a market.)
+  try {
+    const newInstanceId = typeof b.instanceId === 'string' && b.instanceId ? b.instanceId : null;
+    if (newInstanceId && lastSeenScraperInstanceId && newInstanceId !== lastSeenScraperInstanceId) {
+      for (const t of handleScraperReconnect(lastSeenScraperInstanceId, newInstanceId, null)) {
+        emitLockTransition(t);
+      }
+      // Flags-only match (no snapshot yet): its Match Winner locks
+      // too — its data is from the dead instance or absent.
+      if (!liveStore.getSnapshot(matchKey)) {
+        const r = liveStore.setMarketLock(matchKey, 'Match Winner',
+          { reason: 'SOURCE_RECONNECT', source: 'source-loss' });
+        if (r.changed && r.lock) {
+          emitLockTransition({
+            matchKey, eventId: r.lock.eventId, market: 'Match Winner',
+            locked: true, reason: 'SOURCE_RECONNECT', source: 'source-loss',
+            at: r.lock.lockedAt,
+          });
+        }
+      }
+    }
+    if (newInstanceId) lastSeenScraperInstanceId = newInstanceId;
+  } catch (err) {
+    console.error('[betlock] flags lock handling failed:', err.message);
+  }
   return send(res, 200, { ok: true, matchKey, receivedAt: stored.receivedAt });
 });
 
@@ -2627,6 +2916,15 @@ if (require.main === module) {
       console.log('Real cricket data poller started (Crex live-status feed, 10s poll).');
       console.log(`[exchange] bot refresh ${process.env.SAHARA_BOT_REFRESH === '1' ? 'ENABLED (SAHARA_BOT_REFRESH=1)' : 'DISABLED (set SAHARA_BOT_REFRESH=1 to re-enable)'} — see onPoll in server/index.js.`);
     }
+    // Bet-lock (BE-B, §4): staleness sweep — a dead scraper feed
+    // locks the affected matches even when no push arrives to trigger
+    // it. 10s, unref'd (the HTTP server keeps the process alive).
+    const lockSweep = setInterval(() => {
+      try { sweepAndEmitLocks(); } catch (err) {
+        console.error('[betlock] stale sweep failed:', err.message);
+      }
+    }, 10000);
+    lockSweep.unref();
   });
 }
 
