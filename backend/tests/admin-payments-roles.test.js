@@ -1,7 +1,8 @@
 'use strict';
 // Admin-only payments + role promotion tests (virtual credits only).
-// Covers POST /admin/users/:id/credit (add/withdraw, master + agent
-// scoping, below-zero guard, audit + wallet rows) and POST
+// Covers POST /admin/users/:id/credit (add/withdraw, master-only —
+// agents cannot issue demo money, owner rule 2 Dec 2026; below-zero
+// guard, audit + wallet rows + ledger issuance audit) and POST
 // /admin/users/:id/role (promote player->agent, promote to master_admin,
 // demote guards, audit). Same harness style as tests/admin.test.js:
 // temp SAHARA_DB, server on an ephemeral port.
@@ -94,24 +95,35 @@ test('admin credit: validation + admin/bot/missing targets refused', async () =>
   assert.equal((await call('POST', '/admin/users/user-bot-1/credit', { amount: 100 }, adminToken)).status, 400);
 });
 
-test('admin credit: non-admin is 403; agent scoped to its own downline + remaining credit', async () => {
+test('admin credit: non-admin is 403 — agents cannot issue demo money (admin-only issuance)', async () => {
+  // Owner rule (2 Dec 2026 07:50 PKT): demo money is issued ONLY by
+  // the master admin. Agents cannot add to or withdraw from ANY
+  // player — not even their own downline — and the old remaining-
+  // credit allowance is gone.
   const playerToken = await loginAs('plainplayer@example.com', 'secret123');
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/credit`, { amount: 100 }, playerToken)).status, 403);
-  // Agent adds to its own player (within remaining credit: 50000 - 500 used).
-  const up = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 500 }, agentToken);
-  assert.equal(up.status, 200);
-  assert.equal(up.data.balance, 1000);
-  // Agent withdrawing from its own player is allowed (balance floor still applies).
-  const down = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: -200 }, agentToken);
-  assert.equal(down.status, 200);
-  assert.equal(down.data.balance, 800);
-  // Agent cannot touch a player outside its downline.
+  // Agent adds to its own player: refused (was 200 before the rule).
+  assert.equal((await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 500 }, agentToken)).status, 403);
+  // Agent withdrawing from its own player: refused.
+  assert.equal((await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: -200 }, agentToken)).status, 403);
+  // Agent cannot touch a player outside its downline either.
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/credit`, { amount: 100 }, agentToken)).status, 403);
-  // Agent cannot add more than its remaining credit (49500 - 800 used... 800 balance).
-  assert.equal((await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 99999 }, agentToken)).status, 400);
   // Agent cannot adjust another agent, and cannot use the role endpoint.
   assert.equal((await call('POST', `/admin/users/${agentId}/credit`, { amount: 100 }, agentToken)).status, 403);
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/role`, { role: 'agent' }, agentToken)).status, 403);
+  // Balances are untouched by the refused attempts.
+  const users = await call('GET', '/admin/users', null, adminToken);
+  assert.equal(users.data.find((u) => u.id === agentPlayerId).balance, 500);
+  // The master admin can still credit the agent's player.
+  const up = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 500, reason: 'admin-only top-up' }, adminToken);
+  assert.equal(up.status, 200);
+  assert.equal(up.data.balance, 1000);
+  // ...and the issuance is audited in the ledger with the admin.
+  const issuance = await call('GET', '/admin/ledger/issuance?limit=50', null, adminToken);
+  assert.equal(issuance.status, 200);
+  const entry = issuance.data.find((e) => e.user_id === agentPlayerId && e.amount === 500);
+  assert.ok(entry, 'issuance ledger entry expected');
+  assert.equal(entry.actor_email, 'admin@sahara.local');
 });
 
 test('admin credit: topping up an agent respects the agent credit limit', async () => {

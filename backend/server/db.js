@@ -16,6 +16,7 @@
 const path = require('node:path');
 const { hashPassword } = require('./auth');
 const { createSyncDb } = require('./dbFacade');
+const ledger = require('./ledger'); // seed floats get ledger entries too (no cycle: ledger needs only node:crypto)
 
 const TURSO_URL = process.env.TURSO_DATABASE_URL || '';
 const TURSO_TOKEN = process.env.TURSO_AUTH_TOKEN || '';
@@ -276,6 +277,78 @@ CREATE TABLE IF NOT EXISTS settlements (
   created_at TEXT NOT NULL,
   UNIQUE (agent_id, period)
 );
+-- ------------------------------------------------------------ double-entry ledger (Exchange Engine Module 11)
+-- One balanced row per balance movement: debit one account, credit
+-- another, same amount — sum(debits) == sum(credits) by construction.
+-- ref_id is the transactions row id (ref_type 'transaction') the entry
+-- records, so every transaction reconciles to exactly one ledger row.
+-- actor_id/actor_email record the ISSUING ADMIN for admin-issued demo
+-- credit (topup/bonus/agent_credit) — which admin, to whom, how much.
+-- Accounts: deposit | available | reserved-stake | reserved-liability |
+-- open-position-value | unrealised | settled | commission |
+-- withdrawable | pending-withdrawals (see server/ledger.js).
+CREATE TABLE IF NOT EXISTS ledger_entries (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL,
+  type TEXT NOT NULL,
+  debit_account TEXT NOT NULL,
+  credit_account TEXT NOT NULL,
+  amount INTEGER NOT NULL,
+  ref_type TEXT,
+  ref_id TEXT,
+  market TEXT,
+  event_id TEXT,
+  actor_id TEXT,
+  actor_email TEXT,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+-- ------------------------------------------------------------ exchange commission (Module 12)
+-- commission_charges: one row per settlement that was charged, keyed
+-- by settlement id (UNIQUE) — a re-settle of the same settlement can
+-- never charge twice. status 'charged' | 'reversed' (a corrected
+-- result reverses the charge; history is never deleted).
+-- commission_overrides: master-admin market/user rate overrides
+-- (scope_type 'market' | 'user'), taking precedence over the
+-- exchange_commission_pct base rate in admin_settings.
+CREATE TABLE IF NOT EXISTS commission_charges (
+  id TEXT PRIMARY KEY,
+  settlement_id TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL,
+  event_id TEXT,
+  market TEXT,
+  row_name TEXT NOT NULL DEFAULT '',
+  gross INTEGER NOT NULL,
+  rate REAL NOT NULL,
+  amount INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'charged',
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS commission_overrides (
+  id TEXT PRIMARY KEY,
+  scope_type TEXT NOT NULL,
+  scope_id TEXT NOT NULL,
+  rate REAL NOT NULL,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  UNIQUE (scope_type, scope_id)
+);
+-- ------------------------------------------------------------ settlement records (idempotency)
+-- One row per settled market: (event_id, market, row_name) is unique.
+-- row_name '' = the Match Winner settlement; otherwise the fancy row
+-- name. result is the winner ('void' for void). result_type:
+-- 'settled' | 'corrected' — a corrected result updates the row, never
+-- silently overwrites the money (the reversal is on the ledger).
+CREATE TABLE IF NOT EXISTS settlement_records (
+  id TEXT PRIMARY KEY,
+  event_id TEXT NOT NULL,
+  market TEXT NOT NULL,
+  row_name TEXT NOT NULL DEFAULT '',
+  result TEXT NOT NULL,
+  result_type TEXT NOT NULL DEFAULT 'settled',
+  created_at TEXT NOT NULL,
+  UNIQUE (event_id, market, row_name)
+);
 `);
 
 // Versioned migrations (Turso migration, 2026-12-01).
@@ -329,6 +402,10 @@ for (const [k, v] of [
   ['commission_ceiling', '50'], ['liability_ceiling', '500000'], ['site_max_win', '500000'],
   // CBVS Slice 1: 1 = verification paused (all offers 409 VERIFICATION_PAUSED).
   ['verify_paused', '0'],
+  // Exchange Engine Module 12: base exchange commission % on net
+  // positive market winnings. Default 0 — the exchange stays
+  // commission-free unless a master admin sets a rate.
+  ['exchange_commission_pct', '0'],
 ]) {
   db.prepare('INSERT OR IGNORE INTO admin_settings (key, value) VALUES (?, ?)').run(k, v);
 }
@@ -383,6 +460,18 @@ for (const n of [1, 2]) {
                 VALUES (?,?,?,?,?,?,?)`)
       .run(`txn-seed-bot-${n}`, `user-bot-${n}`, 'bonus', BOT_BALANCE, BOT_BALANCE,
         'Exchange liquidity bot float (play credits)', new Date().toISOString());
+    // Ledger: the seed float is system-issued demo credit, recorded
+    // like every other issuance so reconciliation covers the bots.
+    try {
+      ledger.recordLedgerEntry(db, {
+        id: `led-seed-bot-${n}`,
+        userId: `user-bot-${n}`, type: 'bonus', debitAccount: 'deposit',
+        creditAccount: 'available', amount: BOT_BALANCE,
+        refType: 'transaction', refId: `txn-seed-bot-${n}`,
+        actorId: 'system', actorEmail: 'system-seed',
+        note: 'Exchange liquidity bot float (play credits)',
+      });
+    } catch { /* a seed ledger failure must never fail boot */ }
   }
 }
 
@@ -405,6 +494,17 @@ if (!db.prepare('SELECT id FROM users WHERE email = ?').get('house@sahara.local'
               VALUES (?,?,?,?,?,?,?)`)
     .run('txn-seed-house', 'user-house', 'bonus', HOUSE_BALANCE, HOUSE_BALANCE,
       'House instant-fill float (play credits)', new Date().toISOString());
+  // Ledger: the seed float is system-issued demo credit (see bot seeds).
+  try {
+    ledger.recordLedgerEntry(db, {
+      id: 'led-seed-house',
+      userId: 'user-house', type: 'bonus', debitAccount: 'deposit',
+      creditAccount: 'available', amount: HOUSE_BALANCE,
+      refType: 'transaction', refId: 'txn-seed-house',
+      actorId: 'system', actorEmail: 'system-seed',
+      note: 'House instant-fill float (play credits)',
+    });
+  } catch { /* a seed ledger failure must never fail boot */ }
 }
 
 // ONE-TIME REMOVAL (2026-12-01, owner's order — demo logins retired):

@@ -86,6 +86,14 @@ const crypto = require('node:crypto');
 // working unchanged. verifyService has no local requires, so there is
 // no import cycle.
 const verifyService = require('./verifyService');
+// Exchange Engine Modules 11–13 (ledger / commission / settlement
+// hardening): settlement functions below charge commission, record
+// settlements for idempotency/correction, and resolve fancy outcomes
+// through the per-market contracts. createOffer / runMatching /
+// positionsForUser are NOT touched here (worker A owns them).
+const commission = require('./commission');
+const settlementRecords = require('./settlementRecords');
+const fancyContracts = require('./fancyContracts');
 
 const id = (p) => `${p}-${crypto.randomUUID().slice(0, 8)}`;
 const nowIso = () => new Date().toISOString();
@@ -781,20 +789,90 @@ function settleExchange(db, changeBalance, ev, winner) {
   // Match Winner pairs only — fancy pairs settle from the scraped
   // fancy row's result (settleFancyFromSnapshot), never from the
   // match winner, so they are excluded here.
+  // COMMISSION (Module 12): the winner pays the configured % on NET
+  // POSITIVE winnings only — gross = pot minus the winner's own
+  // escrow (backer: liability; layer: stake). The winner is credited
+  // (pot - commission), the house is credited the commission, and
+  // gross / commission / net stay separate (commission_charges +
+  // ledger). Default rate 0 preserves the old behaviour exactly.
   const pairs = db.prepare("SELECT * FROM exchange_pairs WHERE event_id = ? AND market = 'Match Winner' AND status = 'open'").all(ev.id);
   for (const pair of pairs) {
     const pot = pair.stake + pair.liability;
     const winnerId = pair.selection === winner ? pair.backer_id : pair.layer_id;
     const winnerSide = pair.selection === winner ? 'backer' : 'layer';
+    const winnerEscrow = winnerSide === 'backer' ? pair.stake : pair.liability;
+    const gross = pot - winnerEscrow;
     const owner = freshUser(db, winnerId);
     if (owner) {
-      changeBalance(owner, pot, 'exchange_win',
-        `Exchange pair ${pair.id} won: ${pair.selection} @ ${pair.odds} on ${ev.home} vs ${ev.away} (pot ${pot})`);
+      const charge = commission.chargeCommission(db, changeBalance, {
+        settlementId: `pair:${pair.id}`, userId: owner.id,
+        eventId: ev.id, market: 'Match Winner', rowName: '', grossProfit: gross,
+        refType: 'commission',
+      });
+      const net = pot - charge.commission;
+      if (net > 0) {
+        changeBalance(owner, net, 'exchange_win',
+          `Exchange pair ${pair.id} won: ${pair.selection} @ ${pair.odds} on ${ev.home} vs ${ev.away} (pot ${pot})`
+          + (charge.commission > 0 ? ` — gross ${gross}, commission ${charge.commission} (${charge.rate}%), net ${net}` : ''),
+          { market: 'Match Winner', eventId: ev.id });
+      }
     }
     db.prepare("UPDATE exchange_pairs SET status = 'settled', winner = ?, settled_at = ? WHERE id = ?")
       .run(winnerSide, nowIso(), pair.id);
   }
   closeOutOffers(db, changeBalance, ev);
+  return pairs.length;
+}
+
+// Reverse settled exchange pairs for one event+market (corrected
+// result): each settled pair's winner gives back exactly what they
+// received (pot MINUS the commission they were charged — the house
+// returns the commission separately via reverseCommissionForEvent),
+// and the pair reopens for the re-settle. The two sides' escrow is
+// NOT refunded here: it is still locked inside the reopened pair
+// (the stake/liability left the users' available balances at
+// placement and is only paid out — or refunded on void — by the
+// settlement itself). Refunding it as well would pay the stake twice
+// (once as a refund, once inside the re-settled pot).
+// Pre-checks every debit FIRST: if any winner already spent the
+// payout, the correction is refused with an Error before anything is
+// mutated (a balance can never go below zero).
+// rowName: '' for Match Winner, the fancy row name for Fancy.
+function reverseExchangeSettlement(db, changeBalance, ev, market, rowName) {
+  const pairs = market === 'Fancy'
+    ? db.prepare("SELECT * FROM exchange_pairs WHERE event_id = ? AND market = 'Fancy' AND selection = ? AND status = 'settled'").all(ev.id, rowName)
+    : db.prepare("SELECT * FROM exchange_pairs WHERE event_id = ? AND market = 'Match Winner' AND status = 'settled'").all(ev.id);
+  for (const pair of pairs) {
+    const pot = pair.stake + pair.liability;
+    const winnerId = pair.winner === 'backer' ? pair.backer_id : pair.layer_id;
+    const winner = freshUser(db, winnerId);
+    if (!winner) continue;
+    const charge = db.prepare('SELECT * FROM commission_charges WHERE settlement_id = ?')
+      .get(`pair:${pair.id}`);
+    const received = pot - (charge ? charge.amount : 0);
+    if (received > winner.balance) {
+      throw new Error(
+        `correction blocked: ${winner.email || winner.id} already spent the winnings of pair ${pair.id} `
+        + `(needs ${received}, has ${winner.balance}) — deduct them first`);
+    }
+  }
+  for (const pair of pairs) {
+    const pot = pair.stake + pair.liability;
+    const winnerId = pair.winner === 'backer' ? pair.backer_id : pair.layer_id;
+    const winner = freshUser(db, winnerId);
+    if (winner) {
+      const charge = db.prepare('SELECT * FROM commission_charges WHERE settlement_id = ?')
+        .get(`pair:${pair.id}`);
+      const received = pot - (charge ? charge.amount : 0);
+      if (received > 0) {
+        changeBalance(winner, -received, 'settlement_reversal',
+          `Exchange pair ${pair.id} payout reversed — corrected result (${ev.home} vs ${ev.away})`,
+          { market, eventId: ev.id });
+      }
+    }
+    db.prepare("UPDATE exchange_pairs SET status = 'open', winner = NULL, settled_at = NULL WHERE id = ?")
+      .run(pair.id);
+  }
   return pairs.length;
 }
 
@@ -828,10 +906,11 @@ function settleExchangeVoid(db, changeBalance, ev) {
 //     line the actual reached wins: Yes wins when actual >= pair odds,
 //     No wins when actual < pair odds (the pair's odds ARE the agreed
 //     runs line — see runMatching).
-// Anything else is unparseable and the bets are LEFT OPEN (never
-// guessed) with a loud warning — same discipline as the unparseable
-// match winner in realdata.js. A row whose result is null is not
-// settled at all and is skipped here.
+// Anything else is unparseable: parseFancyResult returns null and
+// settleFancyFromSnapshot now VOIDS the row (full refund, ledger
+// entries) instead of leaving the bets open and stranding the money
+// (the pre-existing hole, fixed in the Exchange Engine hardening).
+// A row whose result is null is not settled at all and is skipped here.
 function parseFancyResult(result) {
   if (result === null || result === undefined) return null;
   const s = String(result).trim();
@@ -847,40 +926,103 @@ function parseFancyResult(result) {
 // Settle one settled fancy row on one event: every open fancy pair on
 // that row pays its 2*stake pot to the winning side ('yes' = the
 // backer, 'no' = the layer), then unmatched fancy offers on the row
-// are refunded and closed (the market is over). Idempotent: a second
-// sweep over the same snapshot finds no open pairs/offers.
+// are refunded and closed (the market is over).
+//   * CONTRACT (Module 5): the winner is resolved through
+//     server/fancyContracts.js — YES/NOT are opposite outcomes per
+//     the row's ACTUAL market contract (Runs / Overs / Wickets / Team
+//     Performance / Player Runs / Over/Under), never assumed
+//     identical. Payout stays 1:1 (pot = 2 * stake) — NEVER
+//     stake*(line-1).
+//   * IDEMPOTENCY + CORRECTION (Module 13): the row's settlement is
+//     recorded; the same result twice is a no-op, a different result
+//     reverses the old settlement (reversal ledger entries, escrow
+//     refunded, commission reversed) and re-settles.
+//   * COMMISSION (Module 12): the winner pays the configured % on the
+//     net positive winnings (gross = stake on a 1:1 pair); the winner
+//     is credited (pot - commission).
+// Idempotent: a second sweep over the same snapshot finds no open
+// pairs/offers AND the record proves the duplicate.
 function settleFancyRow(db, changeBalance, ev, rowName, outcome) {
-  let settled = 0;
-  const pairs = db.prepare(`
+  const resultKey = outcome.type === 'numeric' ? `numeric:${outcome.value}` : outcome.type;
+  const openPairs = () => db.prepare(`
     SELECT * FROM exchange_pairs
     WHERE event_id = ? AND market = 'Fancy' AND selection = ? AND status = 'open'
   `).all(ev.id, rowName);
+  const decision = settlementRecords.settlementDecision(db,
+    { eventId: ev.id, market: 'Fancy', rowName, result: resultKey });
+  if (decision.action === 'duplicate' && openPairs().length === 0) return 0;
+  // 'duplicate' WITH open pairs: the pairs were placed AFTER the row
+  // was already settled once (the snapshot flapped back to null and
+  // re-settled) — they are new money and settle under the same
+  // outcome. No reversal, no record change; the pairs' own 'open'
+  // status is what prevents a double credit.
+  if (decision.action === 'correct') {
+    reverseExchangeSettlement(db, changeBalance, ev, 'Fancy', rowName);
+    commission.reverseCommissionForEvent(db, changeBalance, ev.id, 'Fancy', rowName);
+  }
+  // Re-read AFTER a reversal: reversed pairs are 'open' again and
+  // must be re-settled under the new result.
+  const pairs = openPairs();
+  let settled = 0;
   for (const pair of pairs) {
     if (outcome.type === 'void') {
       const backer = freshUser(db, pair.backer_id);
       if (backer) {
         changeBalance(backer, pair.stake, 'exchange_refund',
-          `Fancy pair ${pair.id} refunded — row "${rowName}" void (${ev.home} vs ${ev.away})`);
+          `Fancy pair ${pair.id} refunded — row "${rowName}" void (${ev.home} vs ${ev.away})`,
+          { market: 'Fancy', eventId: ev.id });
       }
       const layer = freshUser(db, pair.layer_id);
       if (layer) {
         changeBalance(layer, pair.liability, 'exchange_refund',
-          `Fancy pair ${pair.id} liability refunded — row "${rowName}" void (${ev.home} vs ${ev.away})`);
+          `Fancy pair ${pair.id} liability refunded — row "${rowName}" void (${ev.home} vs ${ev.away})`,
+          { market: 'Fancy', eventId: ev.id });
       }
       db.prepare("UPDATE exchange_pairs SET status = 'refunded', winner = 'void', settled_at = ? WHERE id = ?")
         .run(nowIso(), pair.id);
       settled += 1;
       continue;
     }
-    const yesWins = outcome.type === 'yes'
-      || (outcome.type === 'numeric' && outcome.value >= pair.odds);
+    const resolved = fancyContracts.resolveFancyOutcome(rowName, outcome, pair);
+    if (resolved.winner === 'void') {
+      // The contract voids this outcome (e.g. an Over/Under push, or
+      // a rule no side satisfies): refund both sides, never guess.
+      const backer = freshUser(db, pair.backer_id);
+      if (backer) {
+        changeBalance(backer, pair.stake, 'exchange_refund',
+          `Fancy pair ${pair.id} refunded — row "${rowName}" void per contract (${resolved.reason})`,
+          { market: 'Fancy', eventId: ev.id });
+      }
+      const layer = freshUser(db, pair.layer_id);
+      if (layer) {
+        changeBalance(layer, pair.liability, 'exchange_refund',
+          `Fancy pair ${pair.id} liability refunded — row "${rowName}" void per contract (${resolved.reason})`,
+          { market: 'Fancy', eventId: ev.id });
+      }
+      db.prepare("UPDATE exchange_pairs SET status = 'refunded', winner = 'void', settled_at = ? WHERE id = ?")
+        .run(nowIso(), pair.id);
+      settled += 1;
+      continue;
+    }
+    const yesWins = resolved.winner === 'backer';
     const winnerId = yesWins ? pair.backer_id : pair.layer_id;
     const winnerSide = yesWins ? 'backer' : 'layer';
     const pot = pair.stake + pair.liability; // 1:1 fancy pot = 2 * stake
+    const gross = pot - pair.stake; // winner's own escrow is the stake on both sides
     const owner = freshUser(db, winnerId);
     if (owner) {
-      changeBalance(owner, pot, 'exchange_win',
-        `Fancy pair ${pair.id} won: "${rowName}" ${yesWins ? 'Yes' : 'No'} @ ${pair.odds} on ${ev.home} vs ${ev.away} (pot ${pot})`);
+      const charge = commission.chargeCommission(db, changeBalance, {
+        settlementId: `pair:${pair.id}`, userId: owner.id,
+        eventId: ev.id, market: 'Fancy', rowName, grossProfit: gross,
+        refType: 'commission',
+      });
+      const net = pot - charge.commission;
+      if (net > 0) {
+        changeBalance(owner, net, 'exchange_win',
+          `Fancy pair ${pair.id} won: "${rowName}" ${yesWins ? 'Yes' : 'No'} @ ${pair.odds} on ${ev.home} vs ${ev.away} (pot ${pot})`
+          + (charge.commission > 0 ? ` — gross ${gross}, commission ${charge.commission} (${charge.rate}%), net ${net}` : ''),
+          { market: 'Fancy', eventId: ev.id });
+      }
     }
     db.prepare("UPDATE exchange_pairs SET status = 'settled', winner = ?, settled_at = ? WHERE id = ?")
       .run(winnerSide, nowIso(), pair.id);
@@ -896,12 +1038,26 @@ function settleFancyRow(db, changeBalance, ev, rowName, outcome) {
       const owner = freshUser(db, o.user_id);
       if (owner) {
         changeBalance(owner, o.escrow_held, 'exchange_refund',
-          `Fancy offer ${o.id} — unmatched escrow refunded, row "${rowName}" settled (${ev.home} vs ${ev.away})`);
+          `Fancy offer ${o.id} — unmatched escrow refunded, row "${rowName}" settled (${ev.home} vs ${ev.away})`,
+          { market: 'Fancy', eventId: ev.id });
       }
     }
     db.prepare("UPDATE exchange_offers SET escrow_held = 0, status = 'settled', updated_at = ? WHERE id = ?")
       .run(nowIso(), o.id);
   }
+  if (decision.action === 'correct') {
+    // The result changed: the record must follow even if zero pairs
+    // re-settled (the reversal already happened above).
+    settlementRecords.updateSettlement(db,
+      { eventId: ev.id, market: 'Fancy', rowName, result: resultKey, resultType: 'corrected' });
+  } else if (decision.action === 'settle' && settled > 0) {
+    // Record only when something actually settled — an empty sweep
+    // (no open pairs) must not poison a later first settlement of
+    // this row.
+    settlementRecords.recordSettlement(db,
+      { eventId: ev.id, market: 'Fancy', rowName, result: resultKey, resultType: 'settled' });
+  }
+  // 'duplicate' with open pairs: the record already says this result.
   return settled;
 }
 
@@ -932,8 +1088,14 @@ function settleFancyFromSnapshot(db, liveStore, changeBalance, snapshot) {
       if (!row || typeof row.name !== 'string' || row.result === null || row.result === undefined) continue;
       const outcome = parseFancyResult(row.result);
       if (!outcome) {
+        // UNPARSEABLE RESULT — the old code left the bets open and the
+        // money stranded (known pre-existing hole). Fail closed to
+        // VOID instead: both sides are refunded in full, with ledger
+        // entries, and the row is recorded as void. Never guess.
         console.warn(`[exchange] fancy row "${row.name}" on ${ev.id} settled with unparseable result `
-          + `"${row.result}" — open fancy bets left unsettled.`);
+          + `"${row.result}" — voiding and refunding both sides instead of stranding the money.`);
+        settled += settleFancyRow(db, changeBalance, ev, row.name, { type: 'void' });
+        rows += 1;
         continue;
       }
       settled += settleFancyRow(db, changeBalance, ev, row.name, outcome);
@@ -1376,7 +1538,7 @@ module.exports = {
   HttpError, liabilityFor, escrowFor, offerRow, matchWinnerMarket,
   validateOfferInput, createOffer, cancelOffer, listMyOffers, bookForEvent,
   runMatching, // exported for the CBVS TOCTOU tests (Slice 1)
-  settleExchange, settleExchangeVoid, refreshBotLiquidity, refreshBotLiquidityChunked,
+  settleExchange, settleExchangeVoid, reverseExchangeSettlement, refreshBotLiquidity, refreshBotLiquidityChunked,
   // Scraped-rate helpers (shared with the HTTP route layer) — owned by
   // server/verifyService.js (CBVS Slice 1), re-exported here so
   // existing callers keep working unchanged.
