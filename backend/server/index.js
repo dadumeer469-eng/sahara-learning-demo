@@ -2194,12 +2194,16 @@ route('POST', '/exchange/offer', async (req, res) => {
     // the in-memory store above); the only Turso writes left are the
     // durable bet records themselves (offer + escrow + pairs), which is
     // what SAVE-ONLY-ON-BET requires. No slow poll, no snapshot read.
-    const { offer, pairs, verification } = exchange.createOffer(db, liveStore, changeBalance, user, b, {
-      skipAudit: true, idempotencyKey: idemKey || null, requestFingerprint: fingerprint,
+    // INSTANT BET PLACEMENT (owner 2 Dec 2026, 07:22): route-placed
+    // offers are filled instantly by the house when the book cannot
+    // fill them, so they never rest unmatched. Liquidity bots call
+    // createOffer directly WITHOUT instantFill — unchanged.
+    const { offer, pairs, verification, instantMatched } = exchange.createOffer(db, liveStore, changeBalance, user, b, {
+      skipAudit: true, instantFill: true, idempotencyKey: idemKey || null, requestFingerprint: fingerprint,
     });
     const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
     const body = {
-      offer, matchedPairs: pairs.length, pairs,
+      offer, matchedPairs: pairs.length, pairs, instantMatched: !!instantMatched,
       balance: fresh.balance, currency: 'DEMO', virtual: true,
       verification: {
         state: 'VERIFIED',

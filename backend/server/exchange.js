@@ -396,6 +396,58 @@ function validateOfferInput(db, liveStore, user, input) {
   return { eventId, selection, side, odds, stake, ev, escrow, market };
 }
 
+// ------------------------------------------------------------ house (instant fill)
+// INSTANT BET PLACEMENT (owner 2 Dec 2026, 07:22): a route-placed
+// offer must place instantly and never rest unmatched. The PLATFORM
+// (house account, seeded in db.js) takes the opposite side of any
+// remainder the book cannot fill, so the user's offer ends fully
+// 'matched'. The house posts through the SAME createOffer path as any
+// other offer — validateOfferInput + verifyOffer + runMatching — so
+// it is verified against the CURRENT snapshot by the same CBVS, and
+// a moved snapshot fails the placement closed (see createOffer).
+//
+// HOUSE PRICE — the one deliberate deviation from the task brief's
+// wording ("house posts at the SAME odds"): that is impossible under
+// CBVS exact verification. A user's BACK @ the scraped back price
+// (e.g. 3.75) has a scraped LAY price one tick away (e.g. 3.85); a
+// house LAY @ 3.75 would be refused 409 RATE_MISMATCH, because
+// verifyOffer checks a lay against the scraped LAY price, and the
+// same holds for Fancy (No 156 / Yes 157 — the sides are quoted one
+// apart by design). So the house posts the opposite side at THAT
+// side's scraped price (houseOppositePrice below). The USER still
+// gets exactly the price they asked: runMatching matches at the
+// RESTING offer's odds, so the pair settles at the user's odds and
+// the house absorbs the one-tick spread (its liability is computed
+// at the pair odds, with the over-reserved difference refunded as
+// price improvement — the existing mechanism).
+function getHouseUser(db) {
+  const house = db.prepare('SELECT * FROM users WHERE email = ?').get('house@sahara.local');
+  if (!house) {
+    console.error('[exchange] INSTANT FILL FAILED: house account (house@sahara.local) is missing — refusing the bet rather than leaving it unmatched');
+    throw new HttpError(500, 'Instant fill unavailable — house account is missing');
+  }
+  return house;
+}
+
+// Opposite side + its scraped price for a house fill of `side` on
+// `selection`. Throws RATE_UNAVAILABLE (409) when there is no fresh
+// scraped price for the opposite side — the caller fails closed.
+function houseOppositePrice(liveStore, ev, market, selection, side) {
+  const isFancy = market === 'Fancy';
+  const oppositeSide = isFancy
+    ? (side === 'yes' ? 'no' : 'yes')
+    : (side === 'back' ? 'lay' : 'back');
+  let price = null;
+  if (isFancy) {
+    const found = scrapedFancyRow(liveStore, ev, selection, oppositeSide);
+    if (found && !found.settled && !found.ballRunning) price = found.price;
+  } else {
+    price = scrapedMatchOddsPrice(liveStore, ev, selection, oppositeSide);
+  }
+  if (price === null) throw verifyService.rateUnavailable();
+  return { side: oppositeSide, odds: price };
+}
+
 // CBVS (Slice 1): every offer is verified by the Central Bet
 // Verification Service immediately before escrow moves — this covers
 // the route callers AND the direct callers (liquidity bots via
@@ -405,8 +457,18 @@ function validateOfferInput(db, liveStore, user, input) {
 //     owns the audit row + the idempotency claim); direct callers
 //     leave it false so createOffer logs the attempt itself.
 //   - idempotencyKey / requestFingerprint: carried onto the audit row.
-// Returns { offer, pairs, verification } where `verification` is the
-// CBVS receipt (verifiedAt + snapshot identity) stamped on the offer.
+//   - instantFill: when true, any remainder left after runMatching is
+//     filled immediately by the house (opposite side, at that side's
+//     scraped price — see houseOppositePrice). A house-fill failure
+//     is FAIL-CLOSED: the user's still-held escrow is refunded in
+//     full, the offer is cancelled, and the error is rethrown — a
+//     remainder NEVER rests after a failed instant fill. Route-placed
+//     offers pass this; the liquidity bots do NOT (their offers keep
+//     resting exactly as today).
+// Returns { offer, pairs, verification, instantMatched } where
+// `verification` is the CBVS receipt (verifiedAt + snapshot identity)
+// stamped on the offer, and `instantMatched` is true when the house
+// filled any remainder.
 function createOffer(db, liveStore, changeBalance, user, input, opts = {}) {
   const started = process.hrtime.bigint();
   const latencyMs = () => Number(process.hrtime.bigint() - started) / 1e6;
@@ -495,9 +557,68 @@ function createOffer(db, liveStore, changeBalance, user, input, opts = {}) {
     }
     throw err;
   }
+  // INSTANT FILL (opts.instantFill — route-placed offers only): any
+  // remainder the book could not fill is taken by the house at once,
+  // so the user's offer ends fully 'matched' and never rests in My
+  // Offers waiting. The house posts the OPPOSITE side at that side's
+  // scraped price (houseOppositePrice — NOT the user's odds, which
+  // CBVS would refuse; see the note above getHouseUser) via a
+  // recursive createOffer with instantFill OFF, so the house offer is
+  // verified against the CURRENT snapshot by the same CBVS and, as
+  // taker against the user's resting remainder, matches at the user's
+  // (resting) odds. Fancy is 1:1 both sides (existing convention);
+  // lay/user-back maths reuse escrowFor/liabilityFor.
+  let instantMatched = false;
+  if (opts.instantFill) {
+    const current = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(offer.id);
+    const remainder = current.stake - current.matched_stake;
+    if (remainder > 0) {
+      try {
+        const house = getHouseUser(db);
+        const { side: houseSide, odds: houseOdds } = houseOppositePrice(
+          liveStore, ev, market, selection, side);
+        const houseResult = createOffer(db, liveStore, changeBalance, house, {
+          eventId: ev.id, selection, side: houseSide, odds: houseOdds,
+          stake: remainder, market,
+        }, { skipAudit: true });
+        // Only pairs against THIS user's offer count as the fill; the
+        // house may also have matched another resting offer first
+        // (e.g. a bot at the same price, ordered older first) — those
+        // pairs are the house's, not this user's.
+        const userPairs = houseResult.pairs.filter((p) =>
+          p.backer_offer_id === offer.id || p.layer_offer_id === offer.id);
+        pairs.push(...userPairs);
+        const after = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(offer.id);
+        if (after.stake - after.matched_stake > 0) {
+          // House filled something else (or only part of the
+          // remainder) and is now fully matched: the user must NOT be
+          // left resting — fail closed below, like any fill failure.
+          throw new HttpError(500, 'Instant fill failed — house could not fill the remaining stake');
+        }
+        instantMatched = userPairs.length > 0;
+      } catch (err) {
+        // FAIL-CLOSED, whether or not pairs already exist from a
+        // partial book match: refund ONLY the still-held remainder
+        // (matched pairs stay settled normally), cancel the offer,
+        // audit REJECTED with the error code, and rethrow. A remainder
+        // NEVER rests after a failed instant fill.
+        const held = db.prepare('SELECT escrow_held FROM exchange_offers WHERE id = ?').get(offer.id);
+        if (held && held.escrow_held > 0) {
+          changeBalance(freshUser(db, user.id), held.escrow_held, 'exchange_refund',
+            `Exchange offer ${offer.id} instant fill failed (${(err && err.code) || (err && err.message)}) — unmatched escrow refunded`);
+        }
+        db.prepare("UPDATE exchange_offers SET escrow_held = 0, status = 'cancelled', updated_at = ? WHERE id = ?")
+          .run(nowIso(), offer.id);
+        audit('REJECTED',
+          (err instanceof HttpError && verifyService.isVerificationCode(err.code)) ? err.code : null,
+          receipt);
+        throw err;
+      }
+    }
+  }
   const fresh = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(offer.id);
   audit('VERIFIED', null, receipt);
-  return { offer: offerRow(fresh), pairs, verification: receipt };
+  return { offer: offerRow(fresh), pairs, verification: receipt, instantMatched };
 }
 
 function cancelOffer(db, changeBalance, user, offerId) {
@@ -1187,4 +1308,6 @@ module.exports = {
   scrapedMatchOddsPrice, scrapedFancyRow, restingPriceIsFresh,
   // Fancy settlement + positions (B-5 / B-8).
   parseFancyResult, settleFancyRow, settleFancyFromSnapshot, positionsForUser,
+  // Instant bet placement (house counterparty).
+  getHouseUser, houseOppositePrice,
 };

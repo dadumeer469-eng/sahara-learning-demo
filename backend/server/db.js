@@ -386,6 +386,27 @@ for (const n of [1, 2]) {
   }
 }
 
+// INSTANT BET PLACEMENT (owner 2 Dec 2026, 07:22): the HOUSE account
+// takes the opposite side of any route-placed offer that the book
+// cannot fill, so the bet places instantly and never rests unmatched.
+// Same pattern as the liquidity bots: a large virtual float, a random
+// unrecorded password (it can never log in), is_bot = 1 so it is
+// excluded from rankings and user lists. Idempotent: only inserted
+// when the email is absent. See server/exchange.js getHouseUser /
+// createOffer (opts.instantFill).
+const HOUSE_BALANCE = 10000000; // virtual play credits
+if (!db.prepare('SELECT id FROM users WHERE email = ?').get('house@sahara.local')) {
+  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, is_bot, created_at)
+              VALUES (?,?,?,?,?,?,?,?,?,?,?)`)
+    .run('user-house', 'house@sahara.local', 'house', 'House', 'Sahara', 'PK', 'DEMO',
+      hashPassword(crypto.randomBytes(32).toString('hex')), HOUSE_BALANCE, 1,
+      new Date().toISOString());
+  db.prepare(`INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at)
+              VALUES (?,?,?,?,?,?,?)`)
+    .run('txn-seed-house', 'user-house', 'bonus', HOUSE_BALANCE, HOUSE_BALANCE,
+      'House instant-fill float (play credits)', new Date().toISOString());
+}
+
 // ONE-TIME REMOVAL (2026-12-01, owner's order — demo logins retired):
 // removing the seed code above only stops NEW databases getting the
 // demo accounts. A live database created earlier still holds the rows,
