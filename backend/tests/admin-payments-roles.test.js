@@ -4,8 +4,11 @@
 // agents cannot issue demo money, owner rule 2 Dec 2026; below-zero
 // guard, audit + wallet rows + ledger issuance audit) and POST
 // /admin/users/:id/role (promote player->agent, promote to master_admin,
-// demote guards, audit). Same harness style as tests/admin.test.js:
-// temp SAHARA_DB, server on an ephemeral port.
+// demote guards, audit). OWNER RULE (2 Dec 2026, 07:50 PKT): demo money
+// is issued ONLY by the master admin — agent credit ADDS are 403 (the
+// old "within remaining credit" add is gone); agent withdrawals from
+// their own downline stay allowed. Same harness style as
+// tests/admin.test.js: temp SAHARA_DB, server on an ephemeral port.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');

@@ -20,6 +20,7 @@ const agents = require('./agents');
 const { createRealDataPoller, isTodayPkt } = require('./realdata');
 const { createLiveStore } = require('./liveStore');
 const adminReports = require('./adminReports');
+const adminExchange = require('./adminExchange');
 const exchange = require('./exchange');
 const cashout = require('./cashout');
 const verifyService = require('./verifyService');
@@ -2599,6 +2600,37 @@ route('GET', '/admin/verify/market-locks', (req, res) => {
     markets: sourceHealth.getMarketStatus(liveStore),
     history: liveStore.getLockHistory(100),
   });
+});
+
+// ---- Exchange Ops dashboard (worker D, master admin only) -------------
+// GET /admin/exchange/overview | /admin/exchange/exposure?by=market|user
+// | /admin/exchange/settlements?status=pending|settled|void — see
+// server/adminExchange.js for the figure definitions. All three are
+// master-only (requireAdmin — agents get 403, unauthenticated 401) and
+// every read is audit-logged to admin_audit_log. Read-only: no money
+// moves, no lock changes, no odds are touched here.
+route('GET', '/admin/exchange/overview', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  logAdmin(admin, 'exchange.overview', 'Exchange Ops overview read');
+  return send(res, 200, { ok: true, ...adminExchange.exchangeOverview(db, liveStore) });
+});
+
+route('GET', '/admin/exchange/exposure', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const by = (new URL(req.url, 'http://localhost').searchParams.get('by') || 'market').trim();
+  const out = adminExchange.exchangeExposure(db, liveStore, by);
+  if (out.error) return send(res, 400, { error: out.error });
+  logAdmin(admin, 'exchange.exposure', `Exposure read by=${by}`);
+  return send(res, 200, { ok: true, ...out });
+});
+
+route('GET', '/admin/exchange/settlements', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const status = (new URL(req.url, 'http://localhost').searchParams.get('status') || 'pending').trim();
+  const out = adminExchange.exchangeSettlements(db, liveStore, status);
+  if (out.error) return send(res, 400, { error: out.error });
+  logAdmin(admin, 'exchange.settlements', `Settlements read status=${status}`);
+  return send(res, 200, { ok: true, ...out });
 });
 
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
