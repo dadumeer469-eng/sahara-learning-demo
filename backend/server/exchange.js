@@ -68,6 +68,13 @@
 // whose price is stale, suspended, ball-running or out of tolerance
 // is skipped, never filled at the old price.
 //
+// Bet-lock (BE-A): the same three points also enforce the per-market
+// lock (409 MARKET_LOCKED) — and runMatching checks the lock for EACH
+// resting candidate individually before filling it. A market that
+// locks after a resting offer was placed leaves that offer OPEN (its
+// escrow untouched, logged here) — it simply cannot fill until the
+// market unlocks and its price is fresh again.
+//
 // Rounding: stakes and escrow are integer credits. Liabilities and pots
 // use Math.round() at the moment they are computed; the small rounding
 // residue stays inside the pot (winner takes the rounded pot).
@@ -237,6 +244,19 @@ function runMatching(db, liveStore, changeBalance, taker) {
     // and the resting side is re-validated exactly below; the pair
     // settles at the resting price (the line both sides agreed).
     if (isFancy && Math.abs(rest.odds - taker.odds) > scrapedPriceTolerance(rest.odds)) continue;
+    // Bet-lock (BE-A): the RESTING side's market must be unlocked at
+    // match time, not just at placement. A lock that landed after the
+    // resting offer was placed (or between the taker's verification
+    // and this candidate) leaves the offer OPEN — no fill, no escrow
+    // movement — and is logged so a stuck book is visible in the
+    // server log. restingPriceIsFresh applies the same lock as
+    // defence-in-depth; this explicit check is the one that logs.
+    const restLock = verifyService.marketLockFor(liveStore, ev, rest.market || 'Match Winner');
+    if (restLock) {
+      console.warn(`[exchange] runMatching: market locked (${restLock.matchKey} / ${rest.market || 'Match Winner'}`
+        + `${restLock.reason ? ` — ${restLock.reason}` : ''}) — resting offer ${rest.id} NOT matched, left open.`);
+      continue;
+    }
     // Fail-closed: the RESTING price must still match the live scraped
     // rate, or this candidate is skipped (never filled at a stale price).
     if (!restingPriceIsFresh(liveStore, ev, rest)) continue;
@@ -402,7 +422,18 @@ function createOffer(db, liveStore, changeBalance, user, input, opts = {}) {
       ...auditBase,
       snapshotMatchKey: receipt ? receipt.snapshotMatchKey : null,
       snapshotReceivedAt: receipt ? receipt.snapshotReceivedAt : null,
-      result, reasonCode, latencyMs: latencyMs(), responseStatus, responseJson,
+      result, reasonCode, latencyMs: latencyMs(), responseStatus,
+      // verification_log has no columns for snapshot seq / instanceId /
+      // version (db.js is outside this workstream), so the extended
+      // receipt — {verifiedAt, snapshotMatchKey, snapshotReceivedAt,
+      // snapshotSeq, snapshotInstanceId, snapshotVersion, price} — is
+      // stored as JSON in response_json on VERIFIED rows. That is the
+      // durable record of WHICH snapshot authorised the bet. The route
+      // path stores the same receipt in response_json via finishAudit
+      // (index.js) once it surfaces the new receipt fields in the 201
+      // body; until then the route rows carry the 3 legacy fields.
+      responseJson: responseJson != null ? responseJson
+        : (result === 'VERIFIED' && receipt ? JSON.stringify(receipt) : null),
     });
     verifyService.noteOutcome(result, latencyMs(), result === 'VERIFIED'
       ? { eventId: ev.id, market, selection, side, odds }

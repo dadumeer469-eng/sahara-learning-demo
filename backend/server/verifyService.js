@@ -13,6 +13,11 @@
 // What CBVS guarantees (owner 1 Dec 2026 — loss protection):
 //   * a bet is accepted ONLY when the reference site is accepting bets
 //     (mirror market open AND snapshot flags clear);
+//   * a bet is accepted ONLY while its market is unlocked — a
+//     per-market lock (liveStore.isMarketLocked, owned by the bet-lock
+//     engine) is a 409 MARKET_LOCKED, checked at the route, in
+//     createOffer before escrow, AND again for both sides at match
+//     time, so a lock landing between quote and submit still refuses;
 //   * the offered price matches the fresh scraped rate EXACTLY
 //     (float noise 1e-9 only — the old one-tick tolerance is gone);
 //   * a stale, missing, suspended, ball-running or market-closed
@@ -277,6 +282,15 @@ const verificationPausedError = () => new HttpError(409,
   'Bet verification is paused for maintenance — no offers are being accepted',
   'VERIFICATION_PAUSED');
 
+// Bet-lock engine (BE-B): a per-market lock is a 409 of its own, so the
+// frontend can tell "suspended by the lock" apart from a stale rate or
+// a moved price, and the market-lock WS event can disable the button.
+const marketLockedError = (lock) => new HttpError(409,
+  lock && lock.reason
+    ? `This market is locked — betting is suspended for this market (${lock.reason})`
+    : 'This market is locked — betting is suspended for this market',
+  'MARKET_LOCKED');
+
 // Exact price equality (float-noise only): a one-tick difference is a
 // different price and must be refused, not tolerated (owner 1 Dec 2026,
 // 05:45 — loss protection).
@@ -295,7 +309,58 @@ function verifyPaused(db) {
 
 function isVerificationCode(code) {
   return code === 'RATE_UNAVAILABLE' || code === 'RATE_MISMATCH'
-    || code === 'FANCY_SETTLED' || code === 'VERIFICATION_PAUSED';
+    || code === 'FANCY_SETTLED' || code === 'VERIFICATION_PAUSED'
+    || code === 'MARKET_LOCKED';
+}
+
+// ------------------------------------------------------- per-market lock
+// Bet-lock engine contract (BE-B implements it in liveStore.js):
+//   liveStore.isMarketLocked(matchKey, market) -> boolean
+//   liveStore.getMarketLock(matchKey, market)  -> {locked, reason, source, lockedAt} | null
+// This tree does NOT have that implementation yet, so this helper is
+// DEFENSIVE: when isMarketLocked is absent the market is treated as
+// not locked and verification proceeds exactly as before — it never
+// throws, never blocks a bet, never crashes on a partial store. Once
+// BE-B lands, the same call starts enforcing the lock with no change
+// here.
+//
+// `snap` is the already-fetched snapshot for the event (pass it in so
+// the lock check costs no extra store read). The lock is keyed by
+// matchKey; the derived slug (matchKeyFor) is tried first, then the
+// snapshot row's own match_key, which can differ when the reference
+// site and Crex spell the teams differently (canonical aliases —
+// "Warriors" vs "Warriorz" etc.). Returns the lock record or null.
+function marketLockFor(liveStore, ev, market, snap) {
+  if (!liveStore || !ev) return null;
+  if (typeof liveStore.isMarketLocked !== 'function') return null;
+  const keys = [];
+  try {
+    const derived = matchKeyFor(ev.home, ev.away);
+    if (derived) keys.push(derived);
+  } catch { /* malformed team names — no derived key */ }
+  const rowKey = snap && snap.row && typeof snap.row.match_key === 'string'
+    ? snap.row.match_key : null;
+  if (rowKey && !keys.includes(rowKey)) keys.push(rowKey);
+  for (const key of keys) {
+    let locked = false;
+    try { locked = liveStore.isMarketLocked(key, market) === true; }
+    catch { locked = false; }
+    if (!locked) continue;
+    let record = null;
+    try {
+      if (typeof liveStore.getMarketLock === 'function') {
+        record = liveStore.getMarketLock(key, market) || null;
+      }
+    } catch { record = null; }
+    return {
+      locked: true,
+      matchKey: key,
+      reason: (record && typeof record.reason === 'string') ? record.reason : null,
+      source: (record && typeof record.source === 'string') ? record.source : null,
+      lockedAt: (record && typeof record.lockedAt === 'string') ? record.lockedAt : null,
+    };
+  }
+  return null;
 }
 
 // THE verification entry point. Throws HttpError 409 (VERIFICATION_PAUSED /
@@ -311,12 +376,26 @@ function isVerificationCode(code) {
 //   2. event is live/upcoming and, for Match Winner, the mirror market
 //      is exactly 'open' (admin suspend blocks offers by itself —
 //      finding #11 of the audit);
+//   2b. per-market lock (bet-lock engine): a locked market is a 409
+//      MARKET_LOCKED. Checked for BOTH markets — Fancy has no mirror
+//      market entry, so the lock is its only mirror-side gate, and a
+//      Fancy offer on an event whose Match Winner is suspended is
+//      still refused when the Fancy market itself is locked. The lock
+//      is re-checked at every enforcement point (route, createOffer,
+//      runMatching taker + resting), so a lock landing between quote
+//      and submit still refuses the bet.
 //   3. snapshot market flags clear (suspended / ballRunning /
 //      marketClosed — rain/dimmed overlay on the reference site);
 //   4. a FRESH snapshot exists and the selection/row exists with a
 //      non-null price for the requested side;
 //   5. fancy: row not settled, row not ball-running;
 //   6. exact price equality.
+//
+// A bet must never be accepted on an OLD verification result: this
+// function re-reads the snapshot from the live store on EVERY call
+// (the snapshot is fetched fresh below, and the price helpers re-read
+// it again) — there is no cached receipt, no passed-in snapshot, and
+// no way to verify against anything but the current snapshot.
 //
 // Synchronous and memory-only: no DB read except the paused flag (one
 // indexed settings lookup, same as the maintenance_mode check the bet
@@ -328,7 +407,14 @@ function verifyOffer(db, liveStore, ev, market, selection, side, odds) {
   if (ev.status !== 'upcoming' && ev.status !== 'live') throw rateUnavailable();
   const isFancy = market === 'Fancy';
   if (!isFancy && !matchWinnerMarket(ev)) throw rateUnavailable();
+  // The snapshot is read ONCE here (lock check + flags check share it);
+  // the price helpers below re-read it again at price-check time, so a
+  // snapshot that moves mid-call is still caught by the exact-price
+  // comparison — the receipt below is built from THIS read only after
+  // the price has matched.
   const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
+  const lock = marketLockFor(liveStore, ev, market, snap);
+  if (lock) throw marketLockedError(lock);
   if (snap && snap.data && (snap.data.suspended === true || snap.data.ballRunning === true
     || snap.data.marketClosed === true)) throw rateUnavailable();
   let price;
@@ -351,10 +437,27 @@ function verifyOffer(db, liveStore, ev, market, selection, side, odds) {
   }
   const receivedAt = snap && snap.row ? snap.row.received_at : null;
   const matchKey = snap && snap.row ? snap.row.match_key : null;
+  // Snapshot identity for the receipt: seq + instanceId + version come
+  // from the stored row (Slice 2 push identity), falling back to the
+  // snapshot body for pre-Slice-2 pushes that carry them inside `data`
+  // (and to the flags heartbeat's version/instanceId via the row merge
+  // in liveStore.toPublic — the stored row already carries those).
+  // A receipt is only built AFTER the price matched, so it always
+  // describes the snapshot that authorised THIS bet, never an older one.
+  const seq = snap && snap.row && typeof snap.row.seq === 'number' ? snap.row.seq
+    : (snap && snap.data && typeof snap.data.seq === 'number' ? snap.data.seq : null);
+  const instanceId = snap && snap.row && typeof snap.row.instanceId === 'string' ? snap.row.instanceId
+    : (snap && snap.data && typeof snap.data.instanceId === 'string' ? snap.data.instanceId : null);
+  const version = snap && snap.row && typeof snap.row.version === 'string' ? snap.row.version
+    : (snap && snap.data && typeof snap.data.version === 'string' ? snap.data.version
+      : (snap && snap.data && typeof snap.data.parserVersion === 'string' ? snap.data.parserVersion : null));
   return {
     verifiedAt: nowIso(),
     snapshotMatchKey: matchKey,
     snapshotReceivedAt: receivedAt,
+    snapshotSeq: seq,
+    snapshotInstanceId: instanceId,
+    snapshotVersion: version,
     price,
   };
 }
@@ -363,9 +466,25 @@ function verifyOffer(db, liveStore, ev, market, selection, side, odds) {
 // resting offer fills only while its price still matches the fresh
 // scraped rate EXACTLY. A stale, suspended, ball-running, settled or
 // missing price is skipped, never filled at the old price.
+//
+// Bet-lock (BE-A): two extra fail-closed gates live here, so a resting
+// offer can never fill after its market stops accepting bets:
+//   * per-market lock — marketLockFor (same helper verifyOffer uses);
+//     a locked market makes the resting offer unfillable.
+//   * market-level snapshot flags — the price helpers only check
+//     PER-SELECTION suspended/ballRunning, so a whole-market suspend
+//     (data.suspended / ballRunning / marketClosed with the selections
+//     still priced) would otherwise let a resting offer fill. The
+//     taker path already checks these flags in verifyOffer; this is
+//     the same check for the resting side.
 function restingPriceIsFresh(liveStore, ev, offer) {
   if (!ev) return false;
-  if ((offer.market || 'Match Winner') === 'Fancy') {
+  const market = offer.market || 'Match Winner';
+  const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
+  if (marketLockFor(liveStore, ev, market, snap)) return false;
+  if (snap && snap.data && (snap.data.suspended === true || snap.data.ballRunning === true
+    || snap.data.marketClosed === true)) return false;
+  if (market === 'Fancy') {
     const found = scrapedFancyRow(liveStore, ev, offer.selection, offer.side);
     if (!found || found.settled || found.ballRunning) return false;
     if (found.price === null) return false;
@@ -601,10 +720,10 @@ module.exports = {
   normaliseTeamName, slugTeam, matchKeyFor, canonicalTeamName, teamsEqual,
   findScrapedRowForEvent, scrapedSnapshotForEvent, isFreshSnapshot,
   scrapedMatchOddsPrice, scrapedFancyRow, matchWinnerMarket,
-  pricesEqual, rateUnavailable, rateMismatch, verificationPausedError,
+  pricesEqual, rateUnavailable, rateMismatch, verificationPausedError, marketLockedError,
   isPhantomFancyName, isOverlayFancyName, filterPhantomFancyRows,
   normaliseMarketFlags, marketFlagsError, fbpQualified,
-  isVerificationCode, verifyPaused,
+  isVerificationCode, verifyPaused, marketLockFor,
   verifyOffer, restingPriceIsFresh,
   noteOutcome, notePhantomRowsDropped, getMetrics,
   recordVerification, updateVerificationOutcome,
