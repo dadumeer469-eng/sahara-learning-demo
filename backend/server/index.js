@@ -21,6 +21,7 @@ const { createRealDataPoller, isTodayPkt } = require('./realdata');
 const { createLiveStore } = require('./liveStore');
 const adminReports = require('./adminReports');
 const exchange = require('./exchange');
+const cashout = require('./cashout');
 const verifyService = require('./verifyService');
 const sourceHealth = require('./sourceHealth');
 const { attachLivePush } = require('./livePush');
@@ -2247,6 +2248,48 @@ route('GET', '/exchange/positions', (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   const eventId = queryParams(req).get('eventId') || undefined;
   return send(res, 200, exchange.positionsForUser(db, user.id, eventId, liveStore));
+});
+
+// Cash out (exchange-A, server/cashout.js): close (part of) an open
+// matched pair leg by placing the opposite-side offer through the
+// normal createOffer path (instantFill). Demo money only — the
+// opposite offer's escrow comes out of the user's already
+// admin-issued balance; there is NO deposit/top-up path here.
+route('POST', '/exchange/cashout/quote', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  try {
+    return send(res, 200, cashout.quoteCashout(db, liveStore, user, b));
+  } catch (err) {
+    if (err instanceof exchange.HttpError) {
+      return send(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+    }
+    throw err;
+  }
+});
+
+route('POST', '/exchange/cashout', async (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  // Idempotency-Key is REQUIRED for cash-out: without it a retried
+  // request could place the opposite offer twice.
+  const idemKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim() : '';
+  if (!idemKey) {
+    return send(res, 400, { error: 'Idempotency-Key is required for cash out' });
+  }
+  if (idemKey.length < 8 || idemKey.length > 128) {
+    return send(res, 400, { error: 'Idempotency-Key must be 8-128 characters' });
+  }
+  try {
+    const response = cashout.executeCashout(db, liveStore, changeBalance, user, b, idemKey);
+    return send(res, 200, response);
+  } catch (err) {
+    if (err instanceof exchange.HttpError) {
+      return send(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+    }
+    throw err;
+  }
 });
 
 route('GET', '/exchange/book/:eventId', (req, res, params) => {

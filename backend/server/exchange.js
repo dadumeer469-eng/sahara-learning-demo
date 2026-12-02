@@ -1016,6 +1016,11 @@ function positionsForUser(db, userId, eventIdFilter, liveStore) {
         eventStatus: ev ? ev.status : null, market,
         ...(market === 'Fancy' ? { selection } : {}),
         ifWins: {}, names, unmatchedEscrow: 0, openBets: 0, openPairs: 0, openOffers: 0,
+        // Multi-position tracking (exchange-A): every matched pair leg
+        // is kept as its own row (never netted away) so the frontend
+        // can show each entry separately while the group still carries
+        // the combined net exposure. Totals are sums over the legs.
+        legs: [], totalBackStake: 0, totalLayStake: 0, totalLiability: 0,
       });
     }
     return groups.get(key);
@@ -1041,6 +1046,21 @@ function positionsForUser(db, userId, eventIdFilter, liveStore) {
     g.openPairs += 1;
     const isBacker = pair.backer_id === userId;
     const isFancy = market === 'Fancy';
+    // Multi-position leg (exchange-A): one row per matched pair leg —
+    // the user keeps each entry separate (its own odds/stake/time)
+    // while the group below carries the combined net exposure.
+    // `side` is the user's side on the leg: 'back'/'lay' for Match
+    // Winner, 'yes'/'no' for Fancy ('yes' is the backer, 'no' the
+    // layer — same 1:1 maths as the pair itself).
+    const legSide = isFancy ? (isBacker ? 'yes' : 'no') : (isBacker ? 'back' : 'lay');
+    g.legs.push({
+      pairId: pair.id, eventId: pair.event_id, market,
+      selection: pair.selection, side: legSide,
+      stake: pair.stake, entryOdds: pair.odds, liability: pair.liability,
+      matchedAt: pair.created_at, isBacker,
+    });
+    if (isBacker) g.totalBackStake += pair.stake;
+    else { g.totalLayStake += pair.stake; g.totalLiability += pair.liability; }
     if (isFancy) {
       // 'yes' is the backer, 'no' the layer; liability = stake (1:1).
       addTo(g, 'Yes', isBacker ? pair.liability : -pair.liability);
@@ -1061,14 +1081,41 @@ function positionsForUser(db, userId, eventIdFilter, liveStore) {
   }
   const positions = [...groups.values()]
     .filter((g) => g.openBets > 0 || g.openPairs > 0 || g.openOffers > 0)
-    .map((g) => ({
-      eventId: g.eventId, eventHome: g.eventHome, eventAway: g.eventAway,
-      eventStatus: g.eventStatus, market: g.market,
-      ...(g.market === 'Fancy' ? { selection: g.selection } : {}),
-      selections: g.names.map((name) => ({ name, ifWins: round2(g.ifWins[name] || 0) })),
-      unmatchedEscrow: g.unmatchedEscrow,
-      openBets: g.openBets, openPairs: g.openPairs, openOffers: g.openOffers,
-    }))
+    .map((g) => {
+      // Stake-weighted average entry price over the group's legs
+      // (for Fancy the "price" is the runs line — same weighting).
+      // Null when the group has no matched legs (bets/offers only).
+      const legStake = g.legs.reduce((s, l) => s + l.stake, 0);
+      const averageEntryPrice = g.legs.length
+        ? round2(g.legs.reduce((s, l) => s + l.entryOdds * l.stake, 0) / legStake)
+        : null;
+      // Combined net exposure per outcome: ifWins is the profit if
+      // that outcome wins; ifLoses is the WORST profit if it does not
+      // win (the minimum ifWins across the other outcomes — exact for
+      // a 2-outcome market, the worst case for 3-way). The per-leg
+      // rows above stay separate; this is the combined view.
+      const combined = {};
+      for (const name of g.names) {
+        const ifW = round2(g.ifWins[name] || 0);
+        const others = g.names.filter((n) => n !== name)
+          .map((n) => round2(g.ifWins[n] || 0));
+        combined[name] = { ifWins: ifW, ifLoses: others.length ? Math.min(...others) : 0 };
+      }
+      return {
+        eventId: g.eventId, eventHome: g.eventHome, eventAway: g.eventAway,
+        eventStatus: g.eventStatus, market: g.market,
+        ...(g.market === 'Fancy' ? { selection: g.selection } : {}),
+        selections: g.names.map((name) => ({ name, ifWins: round2(g.ifWins[name] || 0) })),
+        unmatchedEscrow: g.unmatchedEscrow,
+        openBets: g.openBets, openPairs: g.openPairs, openOffers: g.openOffers,
+        legs: g.legs,
+        averageEntryPrice,
+        totalBackStake: g.totalBackStake,
+        totalLayStake: g.totalLayStake,
+        totalLiability: g.totalLiability,
+        combined,
+      };
+    })
     .sort((a, b) => `${a.eventId}${a.market}`.localeCompare(`${b.eventId}${b.market}`));
   // Settled history (most recent first): exact realised P/L per row.
   const settledBets = db.prepare(
