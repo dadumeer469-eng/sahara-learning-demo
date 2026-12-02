@@ -24,6 +24,9 @@ const TABLE_ORDER = [
   'exchange_offers', 'exchange_pairs', 'admin_settings', 'admin_audit_log',
   'topup_requests', 'promotions', 'promo_grants', 'commission_entries',
   'settlements', '_migrations',
+  'verification_log', 'market_lock_history',
+  'ledger_entries', 'commission_charges', 'commission_overrides',
+  'settlement_records',
 ];
 
 async function main() {

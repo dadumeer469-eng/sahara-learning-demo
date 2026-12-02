@@ -31,7 +31,7 @@ const SETTING_DEFAULTS = {
   commission_pct: 0, min_stake: 10, max_stake: 100000,
   site_max_stake: 100000, maintenance_mode: 0, announcement: '',
   commission_ceiling: 50, liability_ceiling: 500000, site_max_win: 500000,
-  verify_paused: 0,
+  verify_paused: 0, exchange_commission_pct: 0,
 };
 
 const TTL_MS = 5000;

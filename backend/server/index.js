@@ -112,17 +112,27 @@ function requireAdmin(req, res) {
   return user;
 }
 
-function recordTxn(userId, type, amount, balanceAfter, note) {
+function recordTxn(userId, type, amount, balanceAfter, note, txnId) {
   db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(id('txn'), userId, type, amount, balanceAfter, note, nowIso());
+    .run(txnId || id('txn'), userId, type, amount, balanceAfter, note, nowIso());
 }
 
-function changeBalance(user, amount, type, note) {
+// Production changeBalance — EVERY balance move in the server goes
+// through here (offers, matching, settlement, top-ups, deductions,
+// promos, admin adjustments, agent credit). It is wrapped by the
+// double-entry ledger (server/ledger.js): no balance moves without a
+// balanced ledger entry, a negative balance is impossible, and
+// admin-issued demo credit carries the issuing admin (opts.actorId /
+// actorEmail). Callers may pass opts { refType, refId, market,
+// eventId, actorId, actorEmail, debitAccount, creditAccount }.
+const ledger = require('./ledger');
+function rawChangeBalance(user, amount, type, note, txnId) {
   const balanceAfter = user.balance + amount;
   db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  recordTxn(user.id, type, amount, balanceAfter, note);
+  recordTxn(user.id, type, amount, balanceAfter, note, txnId);
   return balanceAfter;
 }
+const changeBalance = ledger.wrapChangeBalance(db, rawChangeBalance);
 
 // ---- admin settings + audit log (see server/db.js) ----------------------
 // commission_pct is a stored setting only — the exchange stays
@@ -506,27 +516,22 @@ route('GET', '/admin/transactions', (req, res) => {
 });
 
 route('POST', '/admin/topup', async (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  // ADMIN-ONLY ISSUANCE (owner rule, 2 Dec 2026 07:50 PKT): demo money
+  // is issued ONLY by the master admin. Agents cannot top up anyone —
+  // the old agent branch (own downline, remaining-credit cap) is
+  // REMOVED, not just narrowed. No user self-deposit exists anywhere.
+  const admin = requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts' });
-  // Agents top up only their own players, and only up to their
-  // remaining credit (child credit can never exceed the parent's).
-  if (!agents.isMaster(staff)) {
-    if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
-      return send(res, 403, { error: 'you can only top up players in your own downline' });
-    }
-  }
   const amount = Math.floor(Number(b.amount));
   if (!amount || amount <= 0 || amount > 100000) {
     return send(res, 400, { error: 'amount must be 1..100000 credits' });
   }
-  if (!agents.isMaster(staff) && amount > agents.remainingCredit(db, staff)) {
-    return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
-  }
-  const balance = changeBalance(target, amount, 'topup', 'Admin top-up of play credits (no real payment)');
-  logAdmin(staff, 'topup', `${target.email} +${amount}`);
+  const balance = changeBalance(target, amount, 'topup', 'Admin top-up of play credits (no real payment)',
+    { actorId: admin.id, actorEmail: admin.email });
+  logAdmin(admin, 'topup', `${target.email} +${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -590,6 +595,13 @@ async function createAccountRoute(req, res, caller, preBody) {
   if (!Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
     return send(res, 400, { error: 'initialBalance must be an integer 0..100000 credits' });
   }
+  // ADMIN-ONLY ISSUANCE (owner rule, 2 Dec 2026 07:50 PKT): only the
+  // master admin may fund an initial balance. An agent creating a
+  // player passes 0 (a positive value is refused, not silently
+  // dropped, so the caller knows the rule).
+  if (!agents.isMaster(caller) && initialBalance > 0) {
+    return send(res, 400, { error: 'only the master admin can set an initial balance' });
+  }
   // Resolve the parent: agent -> itself; master creating an agent ->
   // master; master creating a player -> the named agent, else master.
   let parent = null;
@@ -624,13 +636,6 @@ async function createAccountRoute(req, res, caller, preBody) {
   if (role === 'agent' && !agents.isMaster(caller)) {
     return send(res, 403, { error: 'agents cannot create agents' });
   }
-  // A player's initial balance is credit from the parent — it must fit
-  // the parent's remaining credit (master admin is uncapped).
-  if (role === 'user' && initialBalance > 0 && !agents.isMaster(parent)) {
-    if (initialBalance > agents.remainingCredit(db, parent)) {
-      return send(res, 400, { error: 'initial balance exceeds the parent agent remaining credit' });
-    }
-  }
   const user = {
     id: id('user'), email, username: name || String(email).split('@')[0],
     firstname: name, lastname: '', country: '', currency: 'DEMO',
@@ -640,8 +645,23 @@ async function createAccountRoute(req, res, caller, preBody) {
               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
     .run(user.id, user.email, user.username, user.firstname, user.lastname, user.country, user.currency,
       hashPassword(password), user.balance, role, parent.id, creditLimit, commissionPct, user.created_at);
+  // A player's initial balance is credit from the master admin only
+  // (admin-only issuance — the agent branch that checked the parent's
+  // remaining credit is gone with agent issuance).
   if (initialBalance > 0) {
-    recordTxn(user.id, 'bonus', initialBalance, initialBalance, 'Initial play credits set by admin');
+    const txnId = id('txn');
+    recordTxn(user.id, 'bonus', initialBalance, initialBalance,
+      `Initial play credits issued by ${caller.email || 'admin'}`, txnId);
+    // Ledger: the issuance is audited with the issuing admin.
+    try {
+      ledger.recordLedgerEntry(db, {
+        userId: user.id, type: 'bonus', debitAccount: 'deposit',
+        creditAccount: 'available', amount: initialBalance,
+        refType: 'transaction', refId: txnId,
+        actorId: caller.id || null, actorEmail: caller.email || null,
+        note: `Initial play credits issued by ${caller.email || 'admin'}`,
+      });
+    } catch { /* ledger failure must not break account creation */ }
   }
   logAdmin(caller, role === 'agent' ? 'agent.create' : 'user.create',
     `${email} (role ${role}, parent ${parent.email}, initial ${initialBalance})`);
@@ -684,8 +704,11 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
 
 // POST /admin/deduct — subtract credits from a user. Refuses
 // invalid amounts, missing users, admin/bot targets, and overdrafts.
+// ADMIN-ONLY (owner rule, 2 Dec 2026 07:50 PKT): the old agent branch
+// (deduct from own downline) is REMOVED — only the master admin moves
+// demo money in either direction.
 route('POST', '/admin/deduct', async (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const admin = requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const amount = b.amount;
   if (!Number.isInteger(amount) || amount <= 0) {
@@ -696,30 +719,29 @@ route('POST', '/admin/deduct', async (req, res) => {
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts' });
   }
-  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
-    return send(res, 403, { error: 'you can only deduct from players in your own downline' });
-  }
   if (amount > target.balance) {
     return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
   }
-  const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits');
-  logAdmin(staff, 'deduct', `${target.email} -${amount}`);
+  const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits',
+    { actorId: admin.id, actorEmail: admin.email });
+  logAdmin(admin, 'deduct', `${target.email} -${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
 // POST /admin/users/:id/credit — the admin panel's single add/withdraw
 // endpoint (2026-12-01: user self top-up is gone, money moves ONLY
 // through the admin panel). Body {amount, reason?}: a positive amount
-// ADDS funds, a negative amount WITHDRAWS them. Master admin: any
-// player or agent. An agent: only players in its own downline, and an
-// add must fit its remaining credit (child credit can never exceed the
-// parent's — research §1). Guards: a withdrawal can never take a
-// balance below 0; topping up an agent can never exceed that agent's
-// credit limit; the admin account and internal bots are never targets.
-// Every call writes a wallet transaction row (via changeBalance) and an
-// audit-log entry with before/after balances.
+// ADDS funds, a negative amount WITHDRAWS them.
+// ADMIN-ONLY (owner rule, 2 Dec 2026 07:50 PKT): the old agent branch
+// (adjust own downline players within remaining credit) is REMOVED —
+// only the master admin issues or withdraws demo money. Guards: a
+// withdrawal can never take a balance below 0; topping up an agent
+// can never exceed that agent's credit limit; the admin account and
+// internal bots are never targets. Every call writes a wallet
+// transaction row (via changeBalance), a balanced ledger entry with
+// the issuing admin, and an audit-log entry with before/after balances.
 route('POST', '/admin/users/:id/credit', async (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const admin = requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
@@ -731,14 +753,7 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
     return send(res, 400, { error: 'amount must be a non-zero integer -1000000..1000000 credits' });
   }
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
-  if (!agents.isMaster(staff)) {
-    if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
-      return send(res, 403, { error: 'you can only adjust players in your own downline' });
-    }
-    if (amount > 0 && amount > agents.remainingCredit(db, staff)) {
-      return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
-    }
-  } else if (target.role === 'agent' && amount > 0) {
+  if (target.role === 'agent' && amount > 0) {
     // Master topping up an agent: balance can never exceed the agent's
     // credit limit (same cap as POST /admin/agents/:id/credit).
     if (target.balance + amount > (target.credit_limit || 0)) {
@@ -750,8 +765,9 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
   }
   const before = target.balance;
   const balance = changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
-    `Admin credit adjustment by ${staff.email}${reason ? `: ${reason}` : ''}`);
-  logAdmin(staff, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
+    `Admin credit adjustment by ${admin.email}${reason ? `: ${reason}` : ''}`,
+    { actorId: admin.id, actorEmail: admin.email });
+  logAdmin(admin, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
     `${target.email} ${amount > 0 ? '+' : ''}${amount} (balance ${before} -> ${balance})${reason ? ` — ${reason}` : ''}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
@@ -1235,6 +1251,38 @@ route('POST', '/admin/events/:id/settle', async (req, res, params) => {
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled });
 });
 
+// POST /admin/events/:id/correct — CORRECTED result (Exchange Engine
+// settlement hardening). The event must already be finished. The
+// settlement layer reverses the previous settlement (reversal ledger
+// entries, escrow refunded, commission reversed) and re-settles with
+// the new winner — history is never silently overwritten. Body:
+// { winner } or { void: true, reason }. A correction to the SAME
+// result is a no-op (settledBets 0, corrected false). Master only.
+route('POST', '/admin/events/:id/correct', async (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const ev = liveStore.getEvent(String(params.id || ''));
+  if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
+  if (ev.status !== 'finished') return send(res, 400, { error: 'only a finished event can be corrected' });
+  try {
+    if (b.void === true) {
+      const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
+      const settled = settleEventVoid(db, changeBalance, ev, { reason });
+      liveStore.markFinished(ev.id, { winner: null, void: true, reason });
+      logAdmin(admin, 'event.correct.void', `${ev.id} — ${reason || 'no result'}`);
+      return send(res, 200, { eventId: ev.id, corrected: settled > 0, settledBets: settled });
+    }
+    const winner = typeof b.winner === 'string' ? b.winner.trim() : '';
+    if (!winner) return send(res, 400, { error: 'winner is required (or void: true)' });
+    const settled = settleEvent(db, changeBalance, ev, winner, { winner });
+    liveStore.markFinished(ev.id, { winner });
+    logAdmin(admin, 'event.correct', `${ev.id} corrected winner=${winner}`);
+    return send(res, 200, { eventId: ev.id, winner, corrected: settled > 0, settledBets: settled });
+  } catch (err) {
+    return send(res, 400, { error: err.message || 'correction failed' });
+  }
+});
+
 route('GET', '/admin/exposure', (req, res) => {
   const staff = requireStaff(req, res); if (!staff) return;
   const ids = agents.visibleIds(db, staff);
@@ -1345,7 +1393,8 @@ route('POST', '/admin/promotions/:id/grant', async (req, res, params) => {
   const already = db.prepare('SELECT 1 FROM promo_grants WHERE promotion_id = ? AND user_id = ?')
     .get(promo.id, target.id);
   if (already) return send(res, 400, { error: 'this promotion was already granted to this user' });
-  const balance = changeBalance(target, promo.bonus_amount, 'bonus', `Promo: ${promo.title}`);
+  const balance = changeBalance(target, promo.bonus_amount, 'bonus', `Promo: ${promo.title}`,
+    { actorId: admin.id, actorEmail: admin.email });
   db.prepare('INSERT INTO promo_grants (promotion_id, user_id, created_at) VALUES (?,?,?)')
     .run(promo.id, target.id, nowIso());
   logAdmin(admin, 'promo.grant', `${promo.title} -> ${target.email} +${promo.bonus_amount}`);
@@ -1403,6 +1452,9 @@ const SETTING_VALIDATORS = {
   maintenance_mode: (v) => v === 0 || v === 1 || typeof v === 'boolean',
   announcement: (v) => typeof v === 'string' && v.length <= 200,
   commission_ceiling: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 90,
+  // Exchange Engine Module 12: base exchange commission % on net
+  // positive market winnings (0 = commission-free, the default).
+  exchange_commission_pct: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 50,
   liability_ceiling: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
   site_max_win: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
   verify_paused: (v) => v === 0 || v === 1 || typeof v === 'boolean',
@@ -1435,6 +1487,56 @@ route('POST', '/admin/settings', async (req, res) => {
   invalidateSettingsCache(); // settings cache (server/settings.js) must see the write at once
   logAdmin(admin, 'settings.update', `${key}=${stored}`);
   return send(res, 200, { settings: getSettings() });
+});
+
+// ---- double-entry ledger + exchange commission (Exchange Engine
+// Modules 11-12, master admin only) -------------------------------
+// GET /admin/ledger/reconcile — the reconciliation helper the admin
+// dashboard worker calls: proves sum(debits) == sum(credits), every
+// transaction has a ledger entry, and no balance is negative.
+// GET /admin/ledger/issuance — admin-issued demo credit audit: which
+// admin, to whom, how much (newest first).
+// GET/POST/DELETE /admin/commission/overrides — master-admin market
+// and user commission-rate overrides (user > market > base rate).
+const commission = require('./commission');
+route('GET', '/admin/ledger/reconcile', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  return send(res, 200, ledger.reconcileLedger(db));
+});
+route('GET', '/admin/ledger/issuance', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const limit = Number(queryParams(req).get('limit'));
+  return send(res, 200, ledger.issuanceAudit(db, Number.isFinite(limit) ? limit : 100));
+});
+route('GET', '/admin/commission/overrides', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  return send(res, 200, commission.listOverrides(db));
+});
+route('POST', '/admin/commission/overrides', async (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const scopeType = String(b.scopeType || '');
+  const scopeId = String(b.scopeId || '');
+  if (scopeType === 'user' && !db.prepare('SELECT id FROM users WHERE id = ?').get(scopeId)) {
+    return send(res, 404, { error: 'user not found' });
+  }
+  if (scopeType === 'market' && !['Match Winner', 'Fancy'].includes(scopeId)) {
+    return send(res, 400, { error: "market override scopeId must be 'Match Winner' or 'Fancy'" });
+  }
+  try {
+    const row = commission.setOverride(db, scopeType, scopeId, Number(b.rate), admin.id);
+    logAdmin(admin, 'commission.override.set', `${scopeType}:${scopeId} = ${row.rate}%`);
+    return send(res, 200, row);
+  } catch (err) {
+    return send(res, 400, { error: err.message });
+  }
+});
+route('DELETE', '/admin/commission/overrides/:scopeType/:scopeId', (req, res, params) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const removed = commission.clearOverride(db, String(params.scopeType || ''), String(params.scopeId || ''));
+  if (!removed) return send(res, 404, { error: 'override not found' });
+  logAdmin(admin, 'commission.override.clear', `${params.scopeType}:${params.scopeId}`);
+  return send(res, 200, { removed: true });
 });
 
 route('GET', '/admin/audit-log', (req, res) => {
@@ -1582,14 +1684,16 @@ route('POST', '/admin/agents/:id/credit', async (req, res, params) => {
     if (target.balance + amount > (target.credit_limit || 0)) {
       return send(res, 400, { error: 'top-up would exceed the agent credit limit' });
     }
-    const balance = changeBalance(target, amount, 'agent_credit', `Agent credit top-up by master${reason ? `: ${reason}` : ''}`);
+    const balance = changeBalance(target, amount, 'agent_credit', `Agent credit top-up by master${reason ? `: ${reason}` : ''}`,
+      { actorId: admin.id, actorEmail: admin.email });
     logAdmin(admin, 'agent.credit.topup', `${target.email} +${amount}${reason ? ` — ${reason}` : ''}`);
     return send(res, 200, { agentId: target.id, email: target.email, balance });
   }
   if (amount > target.balance) {
     return send(res, 400, { error: 'top-down exceeds the agent balance' });
   }
-  const balance = changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by master${reason ? `: ${reason}` : ''}`);
+  const balance = changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by master${reason ? `: ${reason}` : ''}`,
+    { actorId: admin.id, actorEmail: admin.email });
   logAdmin(admin, 'agent.credit.topdown', `${target.email} -${amount}${reason ? ` — ${reason}` : ''}`);
   return send(res, 200, { agentId: target.id, email: target.email, balance });
 });
@@ -1958,6 +2062,12 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
   const newPayout = betPayout(newBet);
   const delta = newPayout - oldPayout;
   const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
+  // Ledger floor (Module 11): a correction can never take a balance
+  // below zero — if the owner already spent the winnings, the admin
+  // must deduct them first (fail-closed, 400, nothing half-applied).
+  if (owner && delta < 0 && -delta > owner.balance) {
+    return send(res, 400, { error: 'correction would take the balance below zero — deduct the spent winnings first' });
+  }
   if (owner && delta !== 0) {
     changeBalance(owner, delta, 'correction', `Bet ${bet.id} corrected ${bet.status} -> ${newStatus} by admin: ${reason}`);
   }

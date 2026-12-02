@@ -172,16 +172,20 @@ test('master creates agents; commission above the ceiling is refused', async () 
   assert.equal(forced.data.user.parentId, agentId);
 });
 
-test('agent creates players under itself; initial balance cannot exceed remaining credit', async () => {
-  // Test agent: limit 100000, used = test player 5000 + the player
-  // created in the previous test (0 balance) -> remaining ~95000.
+test('agent creates players under itself; only the master admin can fund an initial balance', async () => {
+  // ADMIN-ONLY ISSUANCE (owner rule, 2 Dec 2026 07:50 PKT): an agent
+  // creating a player with any initial balance is refused — agents
+  // cannot issue demo money, and the old remaining-credit allowance
+  // is gone. The agent can still create a player with a zero balance.
   const over = await call('POST', '/admin/users',
     { email: 'whale@example.com', password: 'secret123', initialBalance: 99999 }, agentToken);
   assert.equal(over.status, 400);
-  const player = await makePlayer('agentplayer@example.com', 5000, agentToken);
+  assert.match(over.data.error, /only the master admin can set an initial balance/i);
+  const player = await makePlayer('agentplayer@example.com', 0, agentToken);
   assert.equal(player.role, 'user');
   assert.equal(player.parentId, agentId);
-  // Master assigning a player to a named agent.
+  assert.equal(player.balance, 0);
+  // Master assigning a player to a named agent (funded by the master).
   const assigned = await call('POST', '/admin/users',
     { email: 'assigned@example.com', password: 'secret123', parentId: agentId, initialBalance: 1000 }, adminToken);
   assert.equal(assigned.status, 201);
@@ -256,18 +260,23 @@ test('agent credit top-up / top-down respects the credit limit', async () => {
     { direction: 'topup', amount: 100 }, agentToken)).status, 403);
 });
 
-test('agent top-up of own player is capped by remaining credit; other branches are 403', async () => {
+test('agent top-up is admin-only: agents cannot issue demo money to any player', async () => {
   const players = (await call('GET', '/admin/players', null, agentToken)).data;
   const own = players.find((p) => p.email === 'agentplayer@example.com');
   assert.ok(own);
   assert.equal(own.agentEmail, agentEmail);
-  const up = await call('POST', '/admin/topup', { userId: own.id, amount: 500 }, agentToken);
-  assert.equal(up.status, 200);
-  assert.equal(up.data.balance, 5500);
-  assert.equal((await call('POST', '/admin/topup', { userId: own.id, amount: 999999 }, agentToken)).status, 400);
+  // Agent topping up its OWN player is refused (was 200 before the
+  // admin-only issuance rule, 2 Dec 2026 07:50 PKT).
+  assert.equal((await call('POST', '/admin/topup', { userId: own.id, amount: 500 }, agentToken)).status, 403);
   const outsider = (await call('GET', '/admin/users', null, adminToken)).data
     .find((u) => u.email === 'outsider@example.com');
   assert.equal((await call('POST', '/admin/topup', { userId: outsider.id, amount: 100 }, agentToken)).status, 403);
+  // The master admin can still top up the agent's player, and the
+  // amount validation still applies (1..100000).
+  const up = await call('POST', '/admin/topup', { userId: own.id, amount: 500 }, adminToken);
+  assert.equal(up.status, 200);
+  assert.equal(up.data.balance, 500);
+  assert.equal((await call('POST', '/admin/topup', { userId: own.id, amount: 999999 }, adminToken)).status, 400);
   // Master sees every player with the owning agent shown.
   const all = await call('GET', '/admin/players', null, adminToken);
   assert.ok(all.data.some((p) => p.email === 'outsider@example.com' && p.agentEmail === 'admin@sahara.local'));
