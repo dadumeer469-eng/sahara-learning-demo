@@ -14,6 +14,21 @@ const path = require('node:path');
 // timeout in dbWorker.js a healthy query never comes near this; 8s is
 // the last-resort cap so one stalled Turso round-trip can no longer
 // turn /sports/events or a WS broadcast into a 30s hang.
+//
+// POLL QUANTUM FIX (2 Dec 2026 — the live freeze): the wait below used
+// to sleep 25ms per poll of receiveMessageOnPort, so EVERY facade call
+// cost a fixed ~25ms even when the worker had already replied (measured
+// 2 Dec: 200 sequential local-file gets = 4999ms, exactly 25.00ms/call,
+// min/p50/p90/max 25/25/26/26ms). One admin-panel load() cycle fires ~22
+// parallel admin requests totalling ~125 sequential DB calls, i.e.
+// ~3.1s of event-loop block every 5s — and /sports/events (pure memory)
+// queued behind it for seconds; on Railway the cycles overlap and the
+// backlog grows into the observed 8-20s hangs. The 25ms quantum, not
+// the DB backend, was the cost — which is why the Turso->local revert
+// did not fix it. A 1ms quantum wakes the loop the moment the reply
+// lands: local calls drop to ~1-2ms, same protocol, same 8s timeout,
+// same errors. The extra wakeups are one cheap port check per ms while
+// a call is in flight — negligible next to the 25x latency win.
 const CALL_TIMEOUT_MS = Number(process.env.SAHARA_DB_TIMEOUT_MS || 8000);
 
 function createSyncDb({ url, authToken }) {
@@ -53,7 +68,10 @@ function createSyncDb({ url, authToken }) {
       if (Date.now() - started > CALL_TIMEOUT_MS) {
         throw new Error(`db worker timeout after ${CALL_TIMEOUT_MS}ms (op=${msg.op})`);
       }
-      Atomics.wait(flag, 0, 0, 25);
+      // 1ms poll quantum (2 Dec 2026 freeze fix): the reply is checked
+      // after each 1ms sleep, so a call costs ~1ms of loop time instead
+      // of the old fixed 25ms. See the header comment.
+      Atomics.wait(flag, 0, 0, 1);
     }
   }
 
