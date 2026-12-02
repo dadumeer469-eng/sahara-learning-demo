@@ -366,7 +366,11 @@ async function createOffer(_db, liveStore, changeBalance, user, input, opts = {}
         ev,
       });
       // ---- T3: writes (no reads after this point)
-      await txApplyBalanceKnown(tx, freshUserRow, -escrow, 'exchange_lock',
+      // LOW-LOAD: keep the taker's post-debit balance (and any taker
+      // improvement refund) so the route can answer with it instead of
+      // re-reading the user doc it has just written (1 read/offer).
+      let takerBalance = null;
+      takerBalance = await txApplyBalanceKnown(tx, freshUserRow, -escrow, 'exchange_lock',
         `Exchange ${side} offer locked: ${selection} @ ${odds} on ${ev.home} vs ${ev.away} (stake ${stake})`);
       txCreate(tx, 'exchange_offers', offerId, {
         ...initialOffer,
@@ -399,8 +403,9 @@ async function createOffer(_db, liveStore, changeBalance, user, input, opts = {}
           const refundRow = refund.userId === user.id
             ? { ...layerRow, balance: (layerRow.balance || 0) - escrow }
             : layerRow;
-          await txApplyBalanceKnown(tx, refundRow, refund.amount, 'exchange_refund',
+          const afterRefund = await txApplyBalanceKnown(tx, refundRow, refund.amount, 'exchange_refund',
             `Exchange price improvement on offer ${refund.offerId} (matched @ ${refund.matchOdds} below requested ${refund.requestedOdds})`);
+          if (refund.userId === user.id) takerBalance = afterRefund;
         }
       }
       const finalOffer = {
@@ -409,7 +414,7 @@ async function createOffer(_db, liveStore, changeBalance, user, input, opts = {}
         escrow_held: plan.takerFinal.escrow_held,
         status: plan.takerFinal.status,
       };
-      return { offer: finalOffer, pairs: plan.pairs, verification: takerReceipt };
+      return { offer: finalOffer, pairs: plan.pairs, verification: takerReceipt, balance: takerBalance };
     });
   } catch (err) {
     // A verification 409 from the in-transaction re-check aborts with
@@ -420,7 +425,7 @@ async function createOffer(_db, liveStore, changeBalance, user, input, opts = {}
     throw err;
   }
   await audit('VERIFIED', null, out.verification);
-  return { offer: offerRow(out.offer), pairs: out.pairs, verification: out.verification };
+  return { offer: offerRow(out.offer), pairs: out.pairs, verification: out.verification, balance: out.balance };
 }
 
 // Match a freshly placed (already persisted) offer against the resting
@@ -497,7 +502,7 @@ async function runMatching(_db, liveStore, changeBalance, taker) {
   return pairs;
 }
 
-async function cancelOffer(_db, changeBalance, user, offerId) {
+async function cancelOffer(_db, changeBalance, user, offerId, opts = {}) {
   const offer = await getDoc('exchange_offers', offerId || '');
   if (!offer) throw new HttpError(404, 'offer not found');
   if (offer.user_id !== user.id) throw new HttpError(403, 'you can only cancel your own offers');
@@ -522,6 +527,13 @@ async function cancelOffer(_db, changeBalance, user, offerId) {
       escrow_held: 0, status: 'cancelled', updated_at: nowIso(),
     });
   });
+  // skipFinalRead (bot refresh only): the caller ignores the returned
+  // row, so skip the extra read and report the cancelled state from
+  // the values the transaction just wrote. Route callers keep the
+  // default re-read.
+  if (opts.skipFinalRead) {
+    return { offer: offerRow({ ...offer, escrow_held: 0, status: 'cancelled' }), refunded: refund };
+  }
   const final = await getDoc('exchange_offers', offer.id);
   return { offer: offerRow(final), refunded: refund };
 }
@@ -970,6 +982,12 @@ const botStake = () => 200 + Math.floor(Math.random() * 1801); // 200..2000
 
 let botRefreshRunning = false;
 
+// Cap on concurrent drain tasks in refreshBotLiquidityChunked. The
+// eligibility rule (one task per bot / per event+market+selection at a
+// time) is what avoids Firestore transaction retries; this cap bounds
+// total load when many bots/events refresh at once.
+const BOT_REFRESH_MAX_CONCURRENT = 4;
+
 async function planBotRefresh(_db, liveStore) {
   const bots = (await queryRows('users', { filters: [['isBot', '==', true]], orderBy: ['email', 'asc'] }));
   if (bots.length < 2) return { cancels: [], creates: [] };
@@ -1046,15 +1064,24 @@ async function planBotRefresh(_db, liveStore) {
 }
 
 async function executeBotRefreshTask(_db, liveStore, changeBalance, task) {
+  const dbg = process.env.SAHARA_DEBUG_BOT_REFRESH === '1';
+  const t0 = dbg ? Date.now() : 0;
   try {
     if (task.kind === 'cancel') {
-      await cancelOffer(_db, changeBalance, await freshUser(task.bot.id), task.offer.id);
+      // No freshUser re-read: cancelOffer only needs user.id (ownership
+      // check + in-transaction re-read); the planned bot row carries it.
+      // Saves one ~330ms Firestore read per cancel. (Creates keep the
+      // freshUser read: createOffer's validateOfferInput checks
+      // user.balance, which must not come from a possibly stale plan row.)
+      await cancelOffer(_db, changeBalance, task.bot, task.offer.id, { skipFinalRead: true });
+      if (dbg) console.log(`[exchange] bot task cancel ${task.offer.id} ${Date.now() - t0}ms`);
       return 'cancelled';
     }
     await createOffer(_db, liveStore, changeBalance, await freshUser(task.bot.id), {
       eventId: task.event.id, selection: task.selection, side: task.side,
       odds: task.odds, stake: task.stake,
     });
+    if (dbg) console.log(`[exchange] bot task create ${task.event.id} ${task.selection} ${task.side}@${task.odds} ${Date.now() - t0}ms`);
     return 'posted';
   } catch { return null; }
 }
@@ -1072,31 +1099,158 @@ async function refreshBotLiquidity(_db, liveStore, changeBalance) {
   return { refreshed: cancelled, posted };
 }
 
+// Batched cancel for the chunked bot refresh: all planned cancels in
+// ONE transaction instead of one transaction per offer. Same per-offer
+// semantics as cancelOffer (re-read inside the tx, only
+// open/partially_matched, refund the FRESH escrow_held, balance +
+// ledger + status change atomic), so the end state is identical —
+// only the round trips change. Measured 2 Dec 2026 on real Firestore:
+// one cancel transaction costs ~1.5s of round trips, so 4 cancels in
+// 2 waves cost ~4.8s while the batch costs ~2.5s. Per-user balances
+// are CHAINED (same rule as the taker-refund note in createOffer): a
+// second update to the same user doc inside one tx must build on the
+// first update's balanceAfter, or it clobbers it. Offers that fail
+// (missing, wrong owner, wrong status) are skipped individually — one
+// bad offer never blocks the rest, matching executeBotRefreshTask's
+// per-task null-on-error behaviour. The count is assigned from the
+// committed run only: runTx re-runs this function on ABORTED, so
+// counting inside it would double-count on retry.
+async function cancelBotOffersBatch(cancels) {
+  if (!cancels.length) return 0;
+  let cancelledIds = [];
+  await runTx(async (tx) => {
+    // All reads first, in parallel (concurrent reads inside one
+    // transaction are allowed); no reads after the first write.
+    const offerRows = await Promise.all(
+      cancels.map((c) => txGet(tx, 'exchange_offers', c.offer.id).catch(() => null)));
+    const ownerIds = [...new Set(cancels.map((c) => c.bot.id))];
+    const ownerRows = new Map();
+    await Promise.all(ownerIds.map(async (id) => {
+      const r = await txGet(tx, 'users', id).catch(() => null);
+      if (r) ownerRows.set(id, r);
+    }));
+    const done = [];
+    const runningBalance = new Map(); // userId -> balanceAfter so far
+    for (const [i, c] of cancels.entries()) {
+      const fresh = offerRows[i];
+      if (!fresh) continue;
+      if (fresh.user_id !== c.bot.id) continue;
+      if (fresh.status !== 'open' && fresh.status !== 'partially_matched') continue;
+      const refund = fresh.escrow_held || 0;
+      const owner = ownerRows.get(c.bot.id);
+      if (refund > 0 && owner) {
+        const base = runningBalance.has(c.bot.id)
+          ? { ...owner, balance: runningBalance.get(c.bot.id) }
+          : owner;
+        const after = await txApplyBalanceKnown(tx, base, refund, 'exchange_refund',
+          `Exchange offer ${fresh.id} cancelled — unmatched escrow refunded`);
+        runningBalance.set(c.bot.id, after);
+      }
+      txUpdate(tx, 'exchange_offers', fresh.id, {
+        escrow_held: 0, status: 'cancelled', updated_at: nowIso(),
+      });
+      done.push(fresh.id);
+    }
+    cancelledIds = done;
+  });
+  return cancelledIds.length;
+}
+
 async function refreshBotLiquidityChunked(_db, liveStore, changeBalance) {
   if (botRefreshRunning) return { refreshed: 0, posted: 0, skipped: true };
   const plan = await planBotRefresh(_db, liveStore);
   if (!plan.cancels.length && !plan.creates.length) return { refreshed: 0, posted: 0 };
   botRefreshRunning = true;
   const started = Date.now();
-  const tasks = [
-    ...plan.cancels.map((c) => ({ kind: 'cancel', ...c })),
-    ...plan.creates.map((c) => ({ kind: 'create', ...c })),
-  ];
   let cancelled = 0;
   let posted = 0;
-  const step = async () => {
-    const task = tasks.shift();
-    if (!task) {
+  // Drain scheduling (reworked 2 Dec 2026): the drain used to run one
+  // task per setImmediate tick, fully sequential. On real Firestore
+  // (asia-south1, ~320ms per RPC from this VM) each cancel costs
+  // ~1.65s and each create ~2.3s, so 4+4 sequential tasks took 23.5s —
+  // past the 15s window — even though the tasks are independent.
+  // Measured 2 Dec 2026 on real Firestore:
+  //   - 4 cancels in parallel: 3.8s (vs 6.6s sequential), all OK;
+  //   - 2 creates, different bots, non-crossing: 2.4s total (parallel);
+  //   - 2 creates, same bot: 4.4s (Firestore tx retries serialise
+  //     them — same user doc); cross-matching pair: 5.1s (same, via
+  //     the matched offer + refund).
+  // So tasks now run concurrently, but never two at once that touch the
+  // same user doc (same bot) or could match each other (same
+  // event+market+selection) — those cases cost a full transaction
+  // retry each and gain nothing (see taskKeys for the measurements).
+  // Cancels still fully drain before any create starts: a new offer
+  // must never match a stale offer that is about to be cancelled. Each
+  // task stays fully transactional (cancelOffer/createOffer unchanged)
+  // — scheduling only, no money-safety change. The event loop still
+  // never blocks: every task awaits Firestore, and dispatch yields
+  // via setImmediate.
+  const taskKeys = (task) => {
+    // Two keys: the bot AND the event+market+selection. Same-selection
+    // tasks must never run together — the second would match the
+    // first's fresh offer inside its transaction and retry (measured:
+    // cross-matching pair 5.1s vs 2.4s non-crossing). Same-bot tasks
+    // must not run together either: in the live test (unlike the
+    // clean probe) same-bot concurrent transactions retry-cascade —
+    // selection-only keys were tried 2 Dec 2026 and the drain took
+    // 16.6s and FAILED, vs 15.1-15.5s with both keys (a 6.7s single
+    // create task from repeated aborts). The retry cost beats any
+    // parallelism gain on one user doc.
+    if (task.kind === 'cancel') {
+      return [
+        `bot:${task.bot.id}`,
+        `sel:${task.offer.event_id}|${task.offer.market || 'Match Winner'}|${task.offer.selection}`,
+      ];
+    }
+    return [
+      `bot:${task.bot.id}`,
+      `sel:${task.event.id}|Match Winner|${task.selection}`,
+    ];
+  };
+  const runPhase = (phaseTasks) => new Promise((resolve) => {
+    const queue = [...phaseTasks];
+    const held = new Set();
+    let inFlight = 0;
+    const dispatch = () => {
+      for (let i = 0; i < queue.length && inFlight < BOT_REFRESH_MAX_CONCURRENT;) {
+        const task = queue[i];
+        const keys = taskKeys(task);
+        if (keys.some((k) => held.has(k))) { i += 1; continue; }
+        queue.splice(i, 1);
+        for (const k of keys) held.add(k);
+        inFlight += 1;
+        executeBotRefreshTask(_db, liveStore, changeBalance, task).then((outcome) => {
+          if (outcome === 'cancelled') cancelled += 1;
+          else if (outcome === 'posted') posted += 1;
+        }).catch(() => {}).finally(() => {
+          for (const k of keys) held.delete(k);
+          inFlight -= 1;
+          if (queue.length === 0 && inFlight === 0) resolve();
+          else setImmediate(dispatch);
+        });
+      }
+      if (queue.length === 0 && inFlight === 0) resolve();
+    };
+    setImmediate(dispatch);
+  });
+  (async () => {
+    try {
+      // Cancels go as one batch transaction (cancelBotOffersBatch);
+      // on any batch failure fall back to the phased per-offer
+      // cancels — a transaction is atomic, so a failed batch leaves
+      // nothing half-cancelled and the fallback is safe to re-run.
+      try {
+        cancelled = await cancelBotOffersBatch(plan.cancels);
+      } catch (err) {
+        console.log(`[exchange] bot refresh (chunked) batch cancel failed, falling back to per-offer cancels: ${err && err.message}`);
+        await runPhase(plan.cancels.map((c) => ({ kind: 'cancel', ...c })));
+      }
+      await runPhase(plan.creates.map((c) => ({ kind: 'create', ...c })));
+    } finally {
       botRefreshRunning = false;
       console.log(`[exchange] bot refresh (chunked) done: ${cancelled} cancelled, ${posted} posted in ${Date.now() - started}ms`);
-      return;
     }
-    const outcome = await executeBotRefreshTask(_db, liveStore, changeBalance, task);
-    if (outcome === 'cancelled') cancelled += 1;
-    else if (outcome === 'posted') posted += 1;
-    setImmediate(step);
-  };
-  setImmediate(step);
+  })();
   return { refreshed: plan.cancels.length, posted: plan.creates.length, chunked: true };
 }
 
@@ -1105,6 +1259,7 @@ module.exports = {
   validateOfferInput, createOffer, cancelOffer, listMyOffers, bookForEvent,
   runMatching,
   settleExchange, settleExchangeVoid, refreshBotLiquidity, refreshBotLiquidityChunked,
+  cancelBotOffersBatch,
   SCRAPED_FRESH_MAX_AGE_SEC, scrapedPriceTolerance,
   normaliseTeamName, matchKeyFor, findScrapedRowForEvent,
   scrapedSnapshotForEvent, isFreshSnapshot,

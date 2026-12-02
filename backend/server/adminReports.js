@@ -13,7 +13,7 @@
 // only — the legacy events-table fallback is deleted (no events
 // collection exists).
 // ===========================================================================
-const { queryRows } = require('./firestore');
+const { queryRows, getDocsByIds } = require('./firestore');
 
 function pairRealisedFor(pair, userId) {
   const isBacker = pair.backer_id === userId;
@@ -68,6 +68,74 @@ async function loadReportData() {
   const offers = await queryRows('exchange_offers', { orderBy: ['createdAt', 'desc'], limit: REPORT_ROW_LIMIT });
   const pairs = await queryRows('exchange_pairs', { orderBy: ['createdAt', 'desc'], limit: REPORT_ROW_LIMIT });
   return { users, bets, offers, pairs };
+}
+
+// LOAD RULE (low-load, 2 Dec 2026): per-event / per-user scoping where the
+// caller knows the scope. The single-event report and the per-user P/L
+// used to load the whole bundle above (ALL users + newest 500 rows of
+// each kind GLOBALLY) — at any real volume that is ~1,500+ reads for a
+// report about one match. These variants load only the rows that belong
+// to the event / user, plus the user docs actually referenced by those
+// rows. Output is identical to the full bundle at any volume where the
+// global 500-cap does not truncate the event's/user's own rows (the
+// scoped cap is per-event/per-user, so it is strictly more complete
+// when the global cap would have hidden rows).
+//
+// INDEX RULE: the scoped queries use SINGLE-FIELD filters only
+// (eventId ==, userId ==, backerId ==, layerId ==) — served by the
+// automatic single-field indexes, so they need NO new composite index
+// in production (0 of the 46 composite indexes are deployed yet — see
+// Phase 3 report — and a new composite requirement would 500 live).
+// Rows are sorted newest-first in JS (the consumers sort again anyway).
+const byCreatedDesc = (a, b) => String(b.created_at || '').localeCompare(String(a.created_at || ''));
+
+async function usersForRows(bets, offers, pairs) {
+  const ids = [...new Set([
+    ...bets.map((b) => b.user_id),
+    ...offers.map((o) => o.user_id),
+    ...pairs.map((p) => p.backer_id),
+    ...pairs.map((p) => p.layer_id),
+  ].filter(Boolean))];
+  const users = new Map();
+  for (const u of await getDocsByIds('users', ids)) {
+    users.set(u.id, { email: u.email, isBot: u.is_bot === true });
+  }
+  return users;
+}
+
+async function loadReportDataForEvent(eventId) {
+  const bets = (await queryRows('bets', {
+    filters: [['eventId', '==', eventId]], limit: REPORT_ROW_LIMIT,
+  })).sort(byCreatedDesc);
+  const offers = (await queryRows('exchange_offers', {
+    filters: [['eventId', '==', eventId]], limit: REPORT_ROW_LIMIT,
+  })).sort(byCreatedDesc);
+  const pairs = (await queryRows('exchange_pairs', {
+    filters: [['eventId', '==', eventId]], limit: REPORT_ROW_LIMIT,
+  })).sort(byCreatedDesc);
+  return { users: await usersForRows(bets, offers, pairs), bets, offers, pairs };
+}
+
+async function loadReportDataForUser(userId) {
+  const bets = await queryRows('bets', {
+    filters: [['userId', '==', userId]], orderBy: ['createdAt', 'desc'], limit: REPORT_ROW_LIMIT,
+  });
+  const offers = await queryRows('exchange_offers', {
+    filters: [['userId', '==', userId]], orderBy: ['createdAt', 'desc'], limit: REPORT_ROW_LIMIT,
+  });
+  const pairsBacker = await queryRows('exchange_pairs', {
+    filters: [['backerId', '==', userId]], orderBy: ['createdAt', 'desc'], limit: REPORT_ROW_LIMIT,
+  });
+  const pairsLayer = await queryRows('exchange_pairs', {
+    filters: [['layerId', '==', userId]], orderBy: ['createdAt', 'desc'], limit: REPORT_ROW_LIMIT,
+  });
+  const seen = new Set();
+  const pairs = [];
+  for (const p of [...pairsBacker, ...pairsLayer]) {
+    if (!seen.has(p.id)) { seen.add(p.id); pairs.push(p); }
+  }
+  pairs.sort(byCreatedDesc);
+  return { users: await usersForRows(bets, offers, pairs), bets, offers, pairs };
 }
 
 async function listBetsForEvent(liveStore, eventId, scopeIds, data) {
@@ -256,7 +324,7 @@ async function matchSummaries(liveStore, scopeIds, data) {
 }
 
 async function userMatchPL(liveStore, userId, data) {
-  const d = data || await loadReportData();
+  const d = data || await loadReportDataForUser(userId);
   const eventIds = new Set();
   for (const b of d.bets) if (b.user_id === userId) eventIds.add(b.event_id);
   for (const o of d.offers) if (o.user_id === userId) eventIds.add(o.event_id);
@@ -301,7 +369,12 @@ async function unifiedHistoryForUser(liveStore, userId, limit = 200) {
     if (!labelCache.has(eventId)) labelCache.set(eventId, eventLabel(liveStore, eventId).label);
     return labelCache.get(eventId);
   };
-  const bets = await queryRows('bets', { filters: [['userId', '==', userId]], orderBy: ['createdAt', 'desc'] });
+  // LOW-LOAD: each query is capped at `limit` (default 200). The merged
+  // result keeps the newest `limit` rows overall, and the newest `limit`
+  // overall can contain at most `limit` rows of any one kind — so a
+  // per-kind cap of `limit` is EXACT, not a truncation. (Was unbounded:
+  // a heavy user loaded their entire history on every detail view.)
+  const bets = await queryRows('bets', { filters: [['userId', '==', userId]], orderBy: ['createdAt', 'desc'], limit });
   for (const b of bets) {
     rows.push({
       kind: 'bet', id: b.id, eventId: b.event_id, eventLabel: label(b.event_id),
@@ -311,7 +384,7 @@ async function unifiedHistoryForUser(liveStore, userId, limit = 200) {
       createdAt: b.created_at, settledAt: b.settled_at,
     });
   }
-  const offers = await queryRows('exchange_offers', { filters: [['userId', '==', userId]], orderBy: ['createdAt', 'desc'] });
+  const offers = await queryRows('exchange_offers', { filters: [['userId', '==', userId]], orderBy: ['createdAt', 'desc'], limit });
   for (const o of offers) {
     rows.push({
       kind: 'offer', id: o.id, eventId: o.event_id, eventLabel: label(o.event_id),
@@ -321,8 +394,8 @@ async function unifiedHistoryForUser(liveStore, userId, limit = 200) {
       createdAt: o.created_at, settledAt: o.updated_at || null,
     });
   }
-  const pairsBacker = await queryRows('exchange_pairs', { filters: [['backerId', '==', userId]], orderBy: ['createdAt', 'desc'] });
-  const pairsLayer = await queryRows('exchange_pairs', { filters: [['layerId', '==', userId]], orderBy: ['createdAt', 'desc'] });
+  const pairsBacker = await queryRows('exchange_pairs', { filters: [['backerId', '==', userId]], orderBy: ['createdAt', 'desc'], limit });
+  const pairsLayer = await queryRows('exchange_pairs', { filters: [['layerId', '==', userId]], orderBy: ['createdAt', 'desc'], limit });
   const seenPairs = new Set();
   for (const p of [...pairsBacker, ...pairsLayer]) {
     if (seenPairs.has(p.id)) continue;
@@ -344,6 +417,7 @@ async function unifiedHistoryForUser(liveStore, userId, limit = 200) {
 
 module.exports = {
   pairRealisedFor, pairLockedFor, pairWonAmount, betRealised,
-  eventLabel, loadReportData, listBetsForEvent, perUserForEvent,
+  eventLabel, loadReportData, loadReportDataForEvent, loadReportDataForUser,
+  listBetsForEvent, perUserForEvent,
   matchReport, matchSummaries, userMatchPL, unifiedHistoryForUser,
 };

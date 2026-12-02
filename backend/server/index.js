@@ -431,7 +431,8 @@ route('GET', '/admin/matches', async (req, res) => {
 route('GET', '/admin/matches/:eventId', async (req, res, params) => {
   const staff = await requireStaff(req, res); if (!staff) return;
   const ids = await agents.visibleIds(staff);
-  const data = await adminReports.loadReportData();
+  // LOW-LOAD: per-event bundle — only this match's rows + its users.
+  const data = await adminReports.loadReportDataForEvent(String(params.eventId || ''));
   return send(res, 200, await adminReports.matchReport(liveStore, String(params.eventId || ''), ids, data));
 });
 
@@ -1020,7 +1021,9 @@ route('GET', '/admin/users/:id', async (req, res, params) => {
   const escrowHeld = (await queryRows('exchange_offers', {
     filters: [['userId', '==', target.id], ['status', 'in', ['open', 'partially_matched']]],
   })).reduce((s, o) => s + (o.escrow_held || 0), 0);
-  const data = await adminReports.loadReportData();
+  // LOW-LOAD: userMatchPL loads its own per-user bundle now (no full
+  // loadReportData here — this view used to read ALL users + newest 500
+  // bets/offers/pairs for one user's P/L).
   return send(res, 200, {
     user: adminUserRow(targetWithParent),
     bets: bets.map(adminBetRow),
@@ -1029,7 +1032,7 @@ route('GET', '/admin/users/:id', async (req, res, params) => {
     // TIME + DATE (fancy included) — the old `bets` list above reads
     // only the legacy table. Plus per-match P/L for this user.
     betHistory: await adminReports.unifiedHistoryForUser(liveStore, target.id),
-    matchPL: await adminReports.userMatchPL(liveStore, target.id, data),
+    matchPL: await adminReports.userMatchPL(liveStore, target.id),
     transactions: txns.map(txnRow),
     exposure: { openStake: exp.openStake, openBets: exp.openBets, maxPayout: exp.maxPayout, escrowHeld },
   });
@@ -1168,8 +1171,13 @@ route('POST', '/admin/events/:id/settle', async (req, res, params) => {
 route('GET', '/admin/exposure', async (req, res) => {
   const staff = await requireStaff(req, res); if (!staff) return;
   const ids = await agents.visibleIds(staff);
-  const bets = (await allBets()).filter((b) => b.status === 'open' && inScope(ids, b.user_id));
-  const pairs = (await allPairs()).filter((p) => p.status === 'open' && inScope(ids, p.backer_id));
+  // LOW-LOAD: only OPEN rows are ever used below — filter server-side
+  // instead of loading every bet/pair in history and discarding the
+  // settled ones in JS. Single-field equality, no composite index.
+  const bets = (await queryRows('bets', { filters: [['status', '==', 'open']] }))
+    .filter((b) => inScope(ids, b.user_id));
+  const pairs = (await queryRows('exchange_pairs', { filters: [['status', '==', 'open']] }))
+    .filter((p) => inScope(ids, p.backer_id));
   const users = await getDocsByIds('users', [...new Set([
     ...bets.map((b) => b.user_id), ...pairs.map((p) => p.backer_id), ...pairs.map((p) => p.layer_id),
   ].filter(Boolean))]);
@@ -1314,10 +1322,19 @@ route('GET', '/admin/reports', async (req, res) => {
     daily.push({ date: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10), turnover: 0, ggr: 0, bets: 0 });
   }
   const byDate = new Map(daily.map((d) => [d.date, d]));
-  const bets = (await allBets()).filter((b) => (b.created_date || '') >= startDate && inScope(ids, b.user_id));
-  const pairs = (await allPairs()).filter((p) => (p.created_date || '') >= startDate && inScope(ids, p.backer_id));
-  const txns = (await allTxns()).filter((t) => (t.type === 'bet_stake' || t.type === 'bet_win')
-    && (t.created_date || '') >= startDate && inScope(ids, t.user_id));
+  // LOW-LOAD: only rows on/after startDate are ever used below — filter
+  // server-side instead of loading the whole history and discarding the
+  // older rows in JS. Single-field range on createdDate (YYYY-MM-DD
+  // string, same ordering as the old JS comparison); docs without
+  // createdDate were already excluded by that comparison ('' >= date is
+  // false). The type filter stays in JS: range + `in` would need a
+  // composite index.
+  const bets = (await queryRows('bets', { filters: [['createdDate', '>=', startDate]] }))
+    .filter((b) => inScope(ids, b.user_id));
+  const pairs = (await queryRows('exchange_pairs', { filters: [['createdDate', '>=', startDate]] }))
+    .filter((p) => inScope(ids, p.backer_id));
+  const txns = (await queryRows('transactions', { filters: [['createdDate', '>=', startDate]] }))
+    .filter((t) => (t.type === 'bet_stake' || t.type === 'bet_win') && inScope(ids, t.user_id));
   for (const b of bets) {
     const row = byDate.get(b.created_date); if (row) { row.turnover += b.stake || 0; row.bets += 1; }
   }
@@ -1487,7 +1504,10 @@ route('GET', '/admin/agents/:id', async (req, res, params) => {
   const players = downline.filter((u) => (u.role || 'user') === 'user')
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
     .map((u) => adminUserRow({ ...u, parent_email: u.parent_id ? (byId.get(u.parent_id) || {}).email || null : null }));
-  const bets = (await allBets()).filter((b) => ids.includes(b.user_id))
+  // LOW-LOAD: the bets list AND the open-exposure roll-up below used to
+  // each load the whole bets history (2x allBets per call) — load once.
+  const allBetsRows = await allBets();
+  const bets = allBetsRows.filter((b) => ids.includes(b.user_id))
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
     .slice(0, 100)
     .map((b) => {
@@ -1499,7 +1519,7 @@ route('GET', '/admin/agents/:id', async (req, res, params) => {
       };
     });
   const exposureByEvent = new Map();
-  for (const b of (await allBets()).filter((b) => ids.includes(b.user_id) && b.status === 'open')) {
+  for (const b of allBetsRows.filter((b) => ids.includes(b.user_id) && b.status === 'open')) {
     const cur = exposureByEvent.get(b.event_id) || { openBets: 0, staked: 0, exposure: 0 };
     cur.openBets += 1; cur.staked += b.stake || 0;
     cur.exposure += (b.potential_return || 0) - (b.stake || 0);
@@ -1598,7 +1618,9 @@ route('GET', '/admin/players', async (req, res) => {
   const rows = (await allUsers())
     .filter((u) => (u.role || 'user') === 'user' && !u.is_bot && inScope(ids, u.id))
     .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
-  const bets = await allBets();
+  // LOW-LOAD: openByUser only ever counts OPEN bets — filter server-side
+  // instead of loading the whole bets history. Single-field equality.
+  const bets = await queryRows('bets', { filters: [['status', '==', 'open']] });
   const openByUser = new Map();
   for (const b of bets) {
     if (b.status !== 'open') continue;
@@ -1743,7 +1765,10 @@ route('GET', '/admin/risk', async (req, res) => {
   };
   const statusOf = (id) => eventInfo.get(id)?.status || null;
   const finishedIds = [...eventInfo.values()].filter((ev) => ev.status === 'finished').map((ev) => ev.id);
-  const openBets = (await allBets()).filter((b) => b.status === 'open' && inScope(ids, b.user_id));
+  // LOW-LOAD: only OPEN bets are used below — filter server-side (see
+  // /admin/exposure). Single-field equality, no composite index.
+  const openBets = (await queryRows('bets', { filters: [['status', '==', 'open']] }))
+    .filter((b) => inScope(ids, b.user_id));
   const totalExposure = openBets.reduce((s, b) => s + ((b.potential_return || 0) - (b.stake || 0)), 0);
   const perEventMap = new Map();
   for (const b of openBets) {
@@ -1810,8 +1835,20 @@ route('GET', '/admin/dashboard', async (req, res) => {
   const liveIds = idsFor('live');
   const upcomingIds = idsFor('upcoming');
   const finishedIds = idsFor('finished');
-  const bets = (await allBets()).filter((b) => inScope(ids, b.user_id));
-  const txns = (await allTxns()).filter((t) => inScope(ids, t.user_id));
+  // LOW-LOAD: every figure below comes from OPEN bets (any date) or from
+  // the last 7 days — never from the whole history. Two single-field
+  // server-side queries, merged + deduped by id (a bet can be both open
+  // AND recent): openBets, todayBets, trend (7d), topMarkets (7d),
+  // topPlayers (today) and unsettledFinished (open) are all covered.
+  // Txns likewise: only the last 7 days feed ggrToday + trend.
+  const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+  const openBetRows = await queryRows('bets', { filters: [['status', '==', 'open']] });
+  const recentBetRows = await queryRows('bets', { filters: [['createdDate', '>=', weekAgo]] });
+  const betById = new Map();
+  for (const b of [...openBetRows, ...recentBetRows]) betById.set(b.id, b);
+  const bets = [...betById.values()].filter((b) => inScope(ids, b.user_id));
+  const txns = (await queryRows('transactions', { filters: [['createdDate', '>=', weekAgo]] }))
+    .filter((t) => inScope(ids, t.user_id));
   const todayBets = bets.filter((b) => b.created_date === today);
   const turnoverToday = todayBets.reduce((s, b) => s + (b.stake || 0), 0);
   const betsPlaced = todayBets.length;
@@ -1834,7 +1871,6 @@ route('GET', '/admin/dashboard', async (req, res) => {
       ggr: ggrOf(txns.filter((t) => t.created_date === d)),
     });
   }
-  const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
   const marketMap = new Map();
   for (const b of bets.filter((b) => (b.created_date || '') >= weekAgo)) {
     const cur = marketMap.get(b.market) || { market: b.market, bets: 0, turnover: 0 };
@@ -2214,13 +2250,14 @@ route('POST', '/exchange/offer', async (req, res) => {
     // left are the durable bet records themselves (offer + escrow +
     // pairs), which is what SAVE-ONLY-ON-BET requires. No slow poll,
     // no snapshot read.
-    const { offer, pairs, verification } = await exchange.createOffer(db, liveStore, changeBalance, user, b, {
+    const { offer, pairs, verification, balance } = await exchange.createOffer(db, liveStore, changeBalance, user, b, {
       skipAudit: true, idempotencyKey: idemKey || null, requestFingerprint: fingerprint,
     });
-    const fresh = await getUserById(user.id);
+    // LOW-LOAD: the balance comes from the placement transaction itself
+    // (post-debit, post-refund) — no extra user-doc re-read after the tx.
     const body = {
       offer, matchedPairs: pairs.length, pairs,
-      balance: fresh.balance, currency: 'DEMO', virtual: true,
+      balance, currency: 'DEMO', virtual: true,
       verification: {
         state: 'VERIFIED',
         verifiedAt: verification.verifiedAt,

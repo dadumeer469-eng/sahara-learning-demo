@@ -65,13 +65,16 @@ async function blockedAncestor(user) {
 
 // Credit already extended by an account = balances + open stakes of its
 // downline players. Master admin is uncapped.
-async function creditUsed(accountId) {
-  const ids = (await downlineIds(accountId)).filter((x) => x !== accountId);
-  if (!ids.length) return 0;
-  const users = await getDocsByIds('users', ids);
+// LOW-LOAD: `ids` accepts a precomputed downline (agentStats already walked
+// the tree once) so the BFS is not run twice per agentStats call.
+async function creditUsed(accountId, ids) {
+  const all = ids || await downlineIds(accountId);
+  const list = all.filter((x) => x !== accountId);
+  if (!list.length) return 0;
+  const users = await getDocsByIds('users', list);
   const bal = users.reduce((s, u) => s + (u.balance || 0), 0);
   let open = 0;
-  for (const c of chunk(ids)) {
+  for (const c of chunk(list)) {
     const bets = await queryRows('bets', { filters: [['userId', 'in', c], ['status', '==', 'open']] });
     open += bets.reduce((s, b) => s + (b.stake || 0), 0);
   }
@@ -147,22 +150,58 @@ async function openExposure(userIds) {
   return { openBets: n, openStake: stake, exposure };
 }
 
+// LOW-LOAD: one pass over a downline's bets instead of three separate
+// full scans. agentStats used to call settledStats (ALL bets of the
+// players) + openExposure (open bets of the downline) + a third loop
+// summing ALL bets of the players again for turnover — 2x all bets +
+// 1x open bets, every call. This single per-chunk scan computes all
+// three aggregates with EXACTLY the same math:
+//   - settled turnover/GGR/settledBets: won/lost bets of PLAYER ids whose
+//     settled_date falls in the period (same as settledStats).
+//   - turnoverAll: stakes of ALL bets of PLAYER ids, any status/period
+//     (same as agentStats' old turnover loop).
+//   - openBets/openStake/exposure: status == 'open' bets of ALL downline
+//     ids (same as openExposure).
+// `userIds` is the whole downline (superset), `playerIds` the players.
+async function betAggregates(userIds, playerIds, period) {
+  const range = periodRange(period);
+  const playerSet = new Set(playerIds);
+  let turnover = 0; let ggr = 0; let settledBets = 0; let turnoverAll = 0;
+  let openBets = 0; let openStake = 0; let exposure = 0;
+  for (const c of chunk(userIds)) {
+    const bets = await queryRows('bets', { filters: [['userId', 'in', c]] });
+    for (const b of bets) {
+      if (playerSet.has(b.user_id)) {
+        turnoverAll += b.stake || 0;
+        if (range && (b.status === 'won' || b.status === 'lost')) {
+          const d = b.settled_date || (b.settled_at || '').slice(0, 10);
+          if (d && d >= range.start && d < range.end) {
+            turnover += b.stake || 0;
+            ggr += (b.stake || 0) - (b.status === 'won' ? Math.round(b.potential_return || 0) : 0);
+            settledBets += 1;
+          }
+        }
+      }
+      if (b.status === 'open') {
+        openBets += 1;
+        openStake += b.stake || 0;
+        exposure += (b.potential_return || 0) - (b.stake || 0);
+      }
+    }
+  }
+  return { turnover, ggr, settledBets, turnoverAll, openBets, openStake, exposure };
+}
+
 // Full per-agent stats for the master agents list / agent detail.
 async function agentStats(agent, period) {
   const ids = await downlineIds(agent.id);
   const users = await getDocsByIds('users', ids);
   const playerIds = users.filter((u) => (u.role || 'user') === 'user').map((u) => u.id);
   const playersCount = playerIds.length;
-  const used = await creditUsed(agent.id);
-  const settled = await settledStats(playerIds, period || currentPeriod());
-  const open = await openExposure(ids);
-  let turnoverAll = 0;
-  for (const c of chunk(playerIds)) {
-    const bets = await queryRows('bets', { filters: [['userId', 'in', c]] });
-    turnoverAll += bets.reduce((s, b) => s + (b.stake || 0), 0);
-  }
+  const used = await creditUsed(agent.id, ids);
+  const agg = await betAggregates(ids, playerIds, period || currentPeriod());
   const rate = agent.commission_pct || 0;
-  const commissionEarned = Math.round(settled.ggr * rate / 100);
+  const commissionEarned = Math.round(agg.ggr * rate / 100);
   return {
     id: agent.id, email: agent.email, username: agent.username,
     name: `${agent.firstname || ''} ${agent.lastname || ''}`.trim() || agent.username,
@@ -171,10 +210,10 @@ async function agentStats(agent, period) {
     creditLimit: agent.credit_limit || 0, creditUsed: used,
     remainingCredit: Math.max(0, (agent.credit_limit || 0) - used),
     balance: agent.balance, commissionPct: rate,
-    playersCount, turnover: turnoverAll, openExposure: open.exposure,
-    openBets: open.openBets, openStake: open.openStake,
-    ggr: settled.ggr, settledTurnover: settled.turnover,
-    settledBets: settled.settledBets, commissionEarned, period: period || currentPeriod(),
+    playersCount, turnover: agg.turnoverAll, openExposure: agg.exposure,
+    openBets: agg.openBets, openStake: agg.openStake,
+    ggr: agg.ggr, settledTurnover: agg.turnover,
+    settledBets: agg.settledBets, commissionEarned, period: period || currentPeriod(),
   };
 }
 
