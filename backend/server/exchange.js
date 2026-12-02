@@ -194,7 +194,7 @@ function enforceStakeLimits(db, user, stake) {
 // the top); the taker's own price is re-validated at the top of
 // runMatching below (CBVS Slice 1 — TOCTOU close).
 
-function runMatching(db, liveStore, changeBalance, taker) {
+function runMatching(db, liveStore, changeBalance, taker, opts = {}) {
   const pairs = [];
   const takerUser = freshUser(db, taker.user_id);
   const takerIsBot = !!(takerUser && takerUser.is_bot);
@@ -222,15 +222,27 @@ function runMatching(db, liveStore, changeBalance, taker) {
   const oppositeSide = isFancy
     ? (taker.side === 'yes' ? 'no' : 'yes')
     : (taker.side === 'back' ? 'lay' : 'back');
+  // INSTANT FILL (opts.onlyOfferId — house leg only): the house taker
+  // must match ONLY the user's offer, never any other resting offer.
+  // Without this, price-then-oldest ordering lets the house fill an
+  // older same-price resting offer first (a bot is already skipped by
+  // the bot rule below, but a regular user's resting offer is not) and
+  // the user's bet then FAILS with a remainder instead of placing.
+  // Every gate below still applies to that one candidate: the lock
+  // check, restingPriceIsFresh, the fancy tick check and the bot rule.
+  const onlyOfferId = opts.onlyOfferId || null;
+  const onlyClause = onlyOfferId ? ' AND o.id = ?' : '';
+  const queryParams = [taker.event_id, takerMarket, taker.selection, oppositeSide,
+    taker.user_id, ...(isFancy ? [] : [taker.odds])];
+  if (onlyOfferId) queryParams.push(onlyOfferId);
   const candidates = db.prepare(`
     SELECT o.*, u.is_bot AS owner_is_bot FROM exchange_offers o
     JOIN users u ON u.id = o.user_id
     WHERE o.event_id = ? AND o.market = ? AND o.selection = ? AND o.side = ?
       AND o.status IN ('open', 'partially_matched')
-      AND o.user_id != ? AND ${priceClause}
+      AND o.user_id != ? AND ${priceClause}${onlyClause}
     ORDER BY ${order}, o.created_at ASC, o.rowid ASC
-  `).all(taker.event_id, takerMarket, taker.selection, oppositeSide,
-    taker.user_id, ...(isFancy ? [] : [taker.odds]));
+  `).all(...queryParams);
 
   for (const rest of candidates) {
     if (remainingOf(taker) <= 0) break;
@@ -465,6 +477,11 @@ function houseOppositePrice(liveStore, ev, market, selection, side) {
 //     remainder NEVER rests after a failed instant fill. Route-placed
 //     offers pass this; the liquidity bots do NOT (their offers keep
 //     resting exactly as today).
+//   - onlyOfferId: passed through to runMatching — the taker may only
+//     match the offer with this id. Used by the house leg (below) so
+//     the house fills the USER's offer and never an older resting
+//     offer at the same price. All matching gates still apply to
+//     that one candidate.
 // Returns { offer, pairs, verification, instantMatched } where
 // `verification` is the CBVS receipt (verifiedAt + snapshot identity)
 // stamped on the offer, and `instantMatched` is true when the house
@@ -532,7 +549,7 @@ function createOffer(db, liveStore, changeBalance, user, input, opts = {}) {
       offer.verified_snapshot_at, offer.verified_at);
   let pairs;
   try {
-    pairs = runMatching(db, liveStore, changeBalance, offer);
+    pairs = runMatching(db, liveStore, changeBalance, offer, { onlyOfferId: opts.onlyOfferId || null });
   } catch (err) {
     // Taker re-validation failed inside runMatching (snapshot moved
     // after the escrow debit). No pairs exist yet — the check is the
@@ -577,22 +594,36 @@ function createOffer(db, liveStore, changeBalance, user, input, opts = {}) {
         const house = getHouseUser(db);
         const { side: houseSide, odds: houseOdds } = houseOppositePrice(
           liveStore, ev, market, selection, side);
+        // onlyOfferId: the house taker matches ONLY this user's offer.
+        // Without it, price-then-oldest ordering fills an older
+        // same-price resting offer first (e.g. another user's back
+        // resting at 3.75) and the user's bet fails with a remainder.
+        // The lock check, restingPriceIsFresh, fancy tick check and
+        // bot rule inside runMatching still apply to this candidate.
         const houseResult = createOffer(db, liveStore, changeBalance, house, {
           eventId: ev.id, selection, side: houseSide, odds: houseOdds,
           stake: remainder, market,
-        }, { skipAudit: true });
-        // Only pairs against THIS user's offer count as the fill; the
-        // house may also have matched another resting offer first
-        // (e.g. a bot at the same price, ordered older first) — those
-        // pairs are the house's, not this user's.
+        }, { skipAudit: true, onlyOfferId: offer.id });
+        // Only pairs against THIS user's offer count as the fill (the
+        // house leg is restricted to this offer, so there cannot be
+        // any other pair — this filter is defence-in-depth).
         const userPairs = houseResult.pairs.filter((p) =>
           p.backer_offer_id === offer.id || p.layer_offer_id === offer.id);
         pairs.push(...userPairs);
         const after = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(offer.id);
         if (after.stake - after.matched_stake > 0) {
-          // House filled something else (or only part of the
-          // remainder) and is now fully matched: the user must NOT be
-          // left resting — fail closed below, like any fill failure.
+          // The house leg could not fill the user (its only candidate
+          // failed a gate — price moved or market locked between the
+          // user's verification and the house leg). The house offer
+          // itself must NOT leak as resting liquidity: cancel it so
+          // its still-held escrow is refunded in full, then fail
+          // closed below like any fill failure.
+          const houseOfferRow = db.prepare('SELECT * FROM exchange_offers WHERE id = ?')
+            .get(houseResult.offer.id);
+          if (houseOfferRow && (houseOfferRow.status === 'open'
+            || houseOfferRow.status === 'partially_matched')) {
+            cancelOffer(db, changeBalance, house, houseResult.offer.id);
+          }
           throw new HttpError(500, 'Instant fill failed — house could not fill the remaining stake');
         }
         instantMatched = userPairs.length > 0;

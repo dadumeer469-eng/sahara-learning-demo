@@ -445,3 +445,100 @@ test('P/L: fancy 1:1 — Yes/No ifWins are +stake/-stake, settleFancyRow pays th
   const settledNo = afterNo.data.settled.find((x) => x.kind === 'pair' && x.eventId === eventId);
   assert.equal(settledNo.realised, -100, 'fancy loser realised P/L == -stake (1:1)');
 });
+
+// ===========================================================================
+// REGRESSION (integration verifier, 2 Dec 2026): a liquidity bot resting
+// at the SAME price as the user must NOT steal the house fill. The house
+// taker matches price-then-oldest, so a bot offer older than the user's
+// at the same price was filled first and the user's bet FAILED (500)
+// instead of placing. The house leg must match ONLY the user's offer.
+// Each case gets its own event (openPLFixture) so the resting bot
+// offer cannot pollute any other case.
+// ===========================================================================
+const restBotOffer = (email, body) => {
+  const bot = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+  const seeded = createOffer(db, liveStore, changeBalance, bot, body, {});
+  assert.equal(seeded.offer.status, 'open', 'bot offer rests in the book');
+  return seeded.offer;
+};
+const pairsWithOffer = (offerId) => db.prepare(
+  'SELECT COUNT(*) c FROM exchange_pairs WHERE backer_offer_id = ? OR layer_offer_id = ?',
+).get(offerId, offerId).c;
+
+test('instant regression: bot back resting at the same price does NOT steal the house fill', async () => {
+  const { eventId, home } = await openPLFixture('BotGap Back A', 'BotGap Back B');
+  const botOffer = restBotOffer('bot-market-1@sahara.local',
+    { eventId, selection: home, side: 'back', odds: 3.75, stake: 100 });
+  const tok = await makeUser('pl-botgap-back@example.com');
+  const r = await offer({ eventId, selection: home, side: 'back', odds: 3.75, stake: 100 }, tok);
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.instantMatched, true, 'house filled the user, not the bot');
+  assert.equal(r.data.offer.status, 'matched');
+  assert.equal(r.data.matchedPairs, 1);
+  assert.equal(r.data.pairs[0].layer_id, 'user-house', 'house is the counterparty');
+  assert.equal(pairsWithOffer(botOffer.id), 0, 'no pair ever formed with the resting bot offer');
+  const botAfter = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(botOffer.id);
+  assert.equal(botAfter.status, 'open', 'bot offer still rests, untouched');
+  assert.equal(botAfter.matched_stake, 0);
+});
+
+test('instant regression: bot lay resting at the same price does NOT steal the house fill', async () => {
+  const { eventId, home } = await openPLFixture('BotGap Lay A', 'BotGap Lay B');
+  const botOffer = restBotOffer('bot-market-2@sahara.local',
+    { eventId, selection: home, side: 'lay', odds: 3.85, stake: 100 });
+  const tok = await makeUser('pl-botgap-lay@example.com');
+  const r = await offer({ eventId, selection: home, side: 'lay', odds: 3.85, stake: 100 }, tok);
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.instantMatched, true, 'house filled the user, not the bot');
+  assert.equal(r.data.offer.status, 'matched');
+  assert.equal(r.data.matchedPairs, 1);
+  assert.equal(r.data.pairs[0].backer_id, 'user-house', 'house backs the lay');
+  assert.equal(pairsWithOffer(botOffer.id), 0, 'no pair ever formed with the resting bot offer');
+  const botAfter = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(botOffer.id);
+  assert.equal(botAfter.status, 'open', 'bot offer still rests, untouched');
+  assert.equal(botAfter.matched_stake, 0);
+});
+
+test('instant regression: bot fancy yes resting at the same line does NOT steal the house fill', async () => {
+  const { eventId } = await openPLFixture('BotGap Fancy A', 'BotGap Fancy B');
+  const botOffer = restBotOffer('bot-market-1@sahara.local',
+    { eventId, market: 'Fancy', selection: '20 Over PLF', side: 'yes', odds: 157, stake: 100 });
+  const tok = await makeUser('pl-botgap-fancy@example.com');
+  const r = await offer({ eventId, market: 'Fancy', selection: '20 Over PLF', side: 'yes', odds: 157, stake: 100 }, tok);
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.instantMatched, true, 'house filled the user, not the bot');
+  assert.equal(r.data.offer.status, 'matched');
+  assert.equal(r.data.matchedPairs, 1);
+  assert.equal(r.data.pairs[0].layer_id, 'user-house', 'house (no side) is the counterparty');
+  assert.equal(pairsWithOffer(botOffer.id), 0, 'no pair ever formed with the resting bot offer');
+  const botAfter = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(botOffer.id);
+  assert.equal(botAfter.status, 'open', 'bot offer still rests, untouched');
+  assert.equal(botAfter.matched_stake, 0);
+});
+
+test('instant regression: another USER resting at the same price does NOT steal the house fill', async () => {
+  const { eventId, home } = await openPLFixture('BotGap User A', 'BotGap User B');
+  await makeUser('pl-botgap-other@example.com');
+  const otherUser = db.prepare('SELECT * FROM users WHERE email = ?').get('pl-botgap-other@example.com');
+  const seeded = createOffer(db, liveStore, changeBalance, otherUser, {
+    eventId, selection: home, side: 'back', odds: 3.75, stake: 100,
+  }, {});
+  assert.equal(seeded.offer.status, 'open', 'other user back rests in the book');
+  const tok = await makeUser('pl-botgap-user@example.com');
+  const r = await offer({ eventId, selection: home, side: 'back', odds: 3.75, stake: 100 }, tok);
+  assert.equal(r.status, 201, JSON.stringify(r.data));
+  assert.equal(r.data.instantMatched, true, 'house filled the user, not the other resting user');
+  assert.equal(r.data.offer.status, 'matched');
+  assert.equal(r.data.matchedPairs, 1);
+  assert.equal(r.data.pairs[0].layer_id, 'user-house', 'house is the counterparty');
+  assert.equal(pairsWithOffer(seeded.offer.id), 0, 'no pair ever formed with the other resting user offer');
+  const otherAfter = db.prepare('SELECT * FROM exchange_offers WHERE id = ?').get(seeded.offer.id);
+  assert.equal(otherAfter.status, 'open', 'other user offer still rests, untouched');
+  assert.equal(otherAfter.matched_stake, 0);
+  // No house offer is left resting on the event (a failed/partial
+  // house fill must be cancelled + refunded, never leaked as liquidity).
+  const houseResting = db.prepare(
+    "SELECT COUNT(*) c FROM exchange_offers WHERE user_id = 'user-house' AND event_id = ? AND status IN ('open', 'partially_matched')",
+  ).get(eventId).c;
+  assert.equal(houseResting, 0, 'no house offer rests on the event after the fill');
+});
