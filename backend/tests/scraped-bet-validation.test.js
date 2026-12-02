@@ -17,26 +17,24 @@
 // snapshot too, or post nothing — see the bots test in exchange.test.js.)
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
-
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-scraped-bet-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const { seedBase, makeIngest, makeCall } = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
+const ingest = makeIngest(liveStore);
+// Poll `fn` until it returns a truthy value (or the timeout expires).
+// The settle sweep is fire-and-forget via setImmediate by design, so a
+// test that depends on a settled result must wait for it instead of
+// reading the wallet immediately after the result snapshot lands.
+const waitFor = async (fn, { timeoutMs = 10000, intervalMs = 100 } = {}) => {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() >= deadline) return null;
+    await new Promise((r) => setTimeout(r, intervalMs));
+  }
+};
 // Same fabricated Crex-shaped payload as exchange.test.js.
 const fakeRealPayload = ({ matchId, state, status, t1 = 'Abu Dhabi Knight Riders', t2 = 'MI Emirates' }) => ({
   topMatches: {
@@ -63,18 +61,7 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Abu Dhabi Knight Riders
 
 let base;
 let token;
-const call = async (method, p, body, auth, key) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(auth ? { Authorization: auth } : {}),
-      ...(key ? { 'X-Scraper-Key': key } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 const offer = (body) => call('POST', '/exchange/offer', body, token);
 
 // Snapshot shaped like the reference page (SCRAPED_MARKET_SHAPE.md):
@@ -100,16 +87,17 @@ const sampleSnapshot = (overrides = {}) => ({
   ...overrides,
 });
 const postSnapshot = async (snap) => {
-  const r = await call('POST', '/api/scraped-rates', snap, null, 'test-scraper-key');
+  const r = await call('POST', '/api/scraped-rates', snap, null, { 'X-Scraper-Key': 'test-scraper-key' });
   assert.equal(r.status, 200, `post snapshot: ${JSON.stringify(r.data)}`);
   return r;
 };
 
 const EV = 'cbz-990101';
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
-  ingest(fakeRealPayload({ matchId: 990101, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990101, state: 'Preview', status: 'Match starts soon' }));
   const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
   assert.equal(adminLogin.status, 200);
   const created = await call('POST', '/admin/users',
@@ -337,12 +325,19 @@ test('fancy full loop: yes/no matched at the line, settled by the row result', a
       { name: '17 Over ADKR', no: { price: 118, amount: '100' }, yes: { price: 119, amount: '100' }, result: null },
     ],
   }));
+  // The settle sweep runs fire-and-forget via setImmediate, so the
+  // wallets are not settled yet when the result snapshot lands — wait
+  // for the settled pair to appear before asserting the balances.
+  const settled = await waitFor(async () => {
+    const p = await call('GET', '/exchange/positions', null, yesTok);
+    assert.equal(p.status, 200);
+    return p.data.settled.find((s) => s.kind === 'pair' && s.market === 'Fancy' && s.selection === '20 Over ADKR') || null;
+  });
+  assert.ok(settled, 'settled fancy pair in history');
+  assert.equal(settled.realised, 100);
   assert.equal((await call('GET', '/wallet', null, yesTok)).data.balance, 5100); // 5000 - 100 + 200
   assert.equal((await call('GET', '/wallet', null, noTok)).data.balance, 4900); // 5000 - 100, lost
   const pos = await call('GET', '/exchange/positions', null, yesTok);
   assert.equal(pos.status, 200);
   assert.ok(!pos.data.positions.some((p) => p.market === 'Fancy'), 'no open fancy position left');
-  const settled = pos.data.settled.find((s) => s.kind === 'pair' && s.market === 'Fancy' && s.selection === '20 Over ADKR');
-  assert.ok(settled, 'settled fancy pair in history');
-  assert.equal(settled.realised, 100);
 });

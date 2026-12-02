@@ -5,15 +5,33 @@
 // *** VIRTUAL PLAY CREDITS ONLY. NO REAL MONEY. ***
 // There are deliberately NO payment gateways, NO real deposit/withdraw,
 // NO crypto rails and NO links to real betting services in this codebase.
-// The "wallet" is an integer of fake credits in a local SQLite file.
+// The "wallet" is an integer of fake credits in Firestore.
 //
-// Zero external dependencies: node:http + node:sqlite + node:crypto.
-// Run:  npm start        (PORT env, default 4000)
+// FIRESTORE (Phase 3, 2 Dec 2026): durable records (users, bets/offers/
+// pairs, transactions, commission, settlements, settings, audit log)
+// live in the `sahara-exchange` Firestore project via server/firestore.js
+// (Admin SDK). Live match data stays in RAM only (server/liveStore.js).
+// Every money movement is a Firestore transaction (no negative balances,
+// every balance change has a ledger row). Run: npm start (PORT, default
+// 4000). Credentials: GOOGLE_APPLICATION_CREDENTIALS (service-account
+// key file) or FIRESTORE_EMULATOR_HOST — the server refuses to start
+// without one (fail-closed, see server/firestore.js).
 // ===========================================================================
 const http = require('node:http');
 const crypto = require('node:crypto');
-const { db } = require('./db');
-const { hashPassword, verifyPassword, signToken, verifyToken, JWT_SECRET_IS_DEFAULT } = require('./auth');
+const {
+  db, dbMode, newId, nowIso, pktDateString, createdDateFor,
+  getDoc, getDocsByIds, queryRows, countRows,
+  setDoc, addDoc, updateDoc, deleteDoc,
+  runTx, txGet, txCreate, txSet, txAdd, txUpdate, txDelete,
+  applyBalance, txApplyBalanceKnown, insertAudit,
+  getUserById, getUserByEmail, listUsersByRole, listUsersByIds,
+} = require('./firestore');
+const {
+  hashPassword, verifyPassword, signToken, verifyToken, verifyIdToken,
+  JWT_SECRET_IS_DEFAULT,
+} = require('./auth');
+const { getSetting, getSettings, writeSetting, invalidateSettingsCache } = require('./settings');
 const { PROMOTIONS, CATEGORIES, RANKING } = require('./seed');
 const { settleEvent, settleEventVoid, settleLineBets } = require('./settle');
 const agents = require('./agents');
@@ -25,8 +43,7 @@ const verifyService = require('./verifyService');
 const { attachLivePush } = require('./livePush');
 
 const PORT = process.env.PORT || 4000;
-const id = (p) => `${p}-${crypto.randomUUID().slice(0, 8)}`;
-const nowIso = () => new Date().toISOString();
+const id = newId;
 
 // ---------------------------------------------------------------- helpers
 function send(res, status, body) {
@@ -34,7 +51,7 @@ function send(res, status, body) {
   res.writeHead(status, {
     'Content-Type': 'application/json',
     'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Scraper-Key',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Scraper-Key, Idempotency-Key',
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   });
   res.end(data);
@@ -68,22 +85,37 @@ function publicUser(u) {
   };
 }
 
-function getUser(req) {
-  const payload = verifyToken(req.headers.authorization);
+// TRANSITIONAL AUTH (Phase 3 — Option A/B/C still open, owner decision):
+// Firebase ID tokens are tried first; the legacy scrypt + HS256 JWT is
+// the fallback until users migrate. No user is migrated in Phase 3.
+// The role/blocked state is ALWAYS re-read from the Firestore user doc
+// (never trusted from a token), and a disabled Firebase Auth user still
+// has valid tokens for up to 1h — so the blocked check reads the doc.
+async function getUser(req) {
+  const header = req.headers.authorization;
+  if (!header || typeof header !== 'string') return null;
+  const decoded = await verifyIdToken(header);
+  if (decoded && decoded.uid) {
+    let user = await getUserById(decoded.uid);
+    if (!user && decoded.email) user = await getUserByEmail(decoded.email);
+    if (user) return user;
+  }
+  const payload = verifyToken(header);
   if (!payload) return null;
-  return db.prepare('SELECT * FROM users WHERE id = ?').get(payload.sub) || null;
+  return getUserById(payload.sub);
 }
 
-function requireUser(req, res) {
-  const user = getUser(req);
+async function requireUser(req, res) {
+  const user = await getUser(req);
   if (!user) { send(res, 401, { error: 'Unauthorized — login required' }); return null; }
   // A blocked user's existing token stops working immediately.
   if (user.blocked) { send(res, 403, { error: 'This account has been blocked by the admin' }); return null; }
   // Kill-switch: a blocked AGENT freezes its whole downline instantly —
   // every player under it is refused, even though the player row itself
-  // is not blocked (research §3/§6).
-  const frozen = agents.blockedAncestor(db, user);
-  if (frozen && frozen.id !== user.id) {
+  // is not blocked. Enforced from the denormalised `ancestor_blocked`
+  // field (maintained by the block/unblock fan-out below) — one field
+  // read, no chain-walk per request.
+  if (user.ancestor_blocked) {
     send(res, 403, { error: 'Your agent account has been frozen by the admin — betting is paused' });
     return null;
   }
@@ -95,8 +127,8 @@ function requireUser(req, res) {
 // downline — every staff endpoint must scope with agents.visibleIds()
 // (see the per-route scoping below); master-only routes keep
 // requireAdmin.
-function requireStaff(req, res) {
-  const user = requireUser(req, res); if (!user) return null;
+async function requireStaff(req, res) {
+  const user = await requireUser(req, res); if (!user) return null;
   if (user.role !== 'admin' && user.role !== 'agent') {
     send(res, 403, { error: 'Admin access required' }); return null;
   }
@@ -105,42 +137,44 @@ function requireStaff(req, res) {
 
 // Admin guard: the role is read from the users table (server-side), never
 // from the token payload or anything the client sends. Non-admins get 403.
-function requireAdmin(req, res) {
-  const user = requireUser(req, res); if (!user) return null;
+async function requireAdmin(req, res) {
+  const user = await requireUser(req, res); if (!user) return null;
   if (user.role !== 'admin') { send(res, 403, { error: 'Admin access required' }); return null; }
   return user;
 }
 
-function recordTxn(userId, type, amount, balanceAfter, note) {
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(id('txn'), userId, type, amount, balanceAfter, note, nowIso());
+// Money movement: ONE Firestore transaction (user doc + ledger row
+// together, negative balance aborts). The caller's stale `user` row is
+// NOT trusted — applyBalance re-reads the balance inside the txn.
+async function changeBalance(user, amount, type, note) {
+  return applyBalance(user.id, amount, type, note);
 }
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  recordTxn(user.id, type, amount, balanceAfter, note);
-  return balanceAfter;
-}
-
-// ---- admin settings + audit log (see server/db.js) ----------------------
-// commission_pct is a stored setting only — the exchange stays
-// commission-free as documented; the frontend displays it.
-// SPEED FIX (1 Dec 2026): settings reads go through the shared cache
-// (server/settings.js) — one bulk SELECT per 30s instead of 10
-// sequential Turso round-trips per getSettings() call. See that file
-// for why verifyPaused() deliberately stays uncached.
-const { getSetting: cachedGetSetting, getSettings: cachedGetSettings, invalidateSettingsCache } = require('./settings');
-function getSetting(key) { return cachedGetSetting(db, key); }
-function getSettings() { return cachedGetSettings(db); }
 // Audit log: best-effort, never throws — a logging failure must never
 // break the admin action it records.
-function logAdmin(admin, action, detail) {
-  try {
-    db.prepare('INSERT INTO admin_audit_log (id, admin_id, admin_email, action, detail, created_at) VALUES (?,?,?,?,?,?)')
-      .run(id('audit'), admin ? admin.id : null, admin ? admin.email : null, action,
-        typeof detail === 'string' ? detail : JSON.stringify(detail ?? ''), nowIso());
-  } catch { /* audit logging must never break the action */ }
+async function logAdmin(admin, action, detail) {
+  await insertAudit(admin, action, detail);
+}
+
+// When an agent is blocked/unblocked, the denormalised ancestor_blocked
+// flag on every user in its downline must move with it, so requireUser
+// can enforce the freeze with a single field read. On unblock, each
+// downline user is re-checked against its REMAINING ancestors (another
+// blocked ancestor above still freezes it).
+async function fanOutAncestorBlocked(target, blocked) {
+  const ids = await agents.downlineIds(target.id);
+  for (const uid of ids) {
+    if (uid === target.id) continue;
+    let value = blocked;
+    if (!blocked) {
+      const u = await getUserById(uid);
+      if (u) {
+        const frozen = await agents.blockedAncestor(u);
+        value = Boolean(frozen && frozen.id !== u.id);
+      } else { value = false; }
+    }
+    await updateDoc('users', uid, { ancestor_blocked: value });
+  }
 }
 
 const adminUserRow = (u) => ({
@@ -159,68 +193,14 @@ const adminBetRow = (r) => ({
 });
 const queryParams = (req) => new URL(req.url, 'http://localhost').searchParams;
 
-const eventRow = (r) => {
-  const row = {
-    id: r.id, sport: r.sport, league: r.league, home: r.home, away: r.away,
-    startTime: r.start_time, status: r.status,
-    result: r.result ? JSON.parse(r.result) : null,
-    markets: JSON.parse(r.markets),
-  };
-  if (r.live_state) {
-    const st = JSON.parse(r.live_state);
-    if (st.real) {
-      // REAL match (Crex feed, see realdata.js): cricket innings-array
-      // score + the feed's own status text. Clearly flagged real.
-      row.real = true;
-      row.simulated = false;
-      row.live = r.status === 'live';
-      row.score = st.score;
-      row.statusText = st.statusText;
-      row.matchFormat = st.matchFormat;
-      row.matchDesc = st.matchDesc;
-      row.venue = st.venue;
-      // Crex score-card fields (B-9) — computed server-side from live
-      // Crex innings data; null when not derivable, never guessed.
-      row.crr = st.crr ?? null;
-      row.target = st.target ?? null;
-      row.needsRuns = st.needsRuns ?? null;
-      row.dayNumber = st.dayNumber ?? null;
-      row.inningsLabel = st.inningsLabel ?? null;
-      row.overNumber = st.overNumber ?? null;
-      // All innings (slice 3) + SV3 live detail (batsmen, bowler,
-      // ball-by-ball, session, overs-left-today) — null when absent.
-      // No flagUrl is served (no Crex endpoint returns one) — the
-      // frontend builds the flag image from the live team f_keys below
-      // using Crex's own CDN pattern (see realdata.js header verdict).
-      row.innings = Array.isArray(st.innings) ? st.innings : null;
-      row.liveDetail = st.liveDetail && typeof st.liveDetail === 'object'
-        ? st.liveDetail : null;
-      // Flag keys — live Crex team f_keys; null when the feed gave no
-      // key, in which case the frontend shows no flag (team code only).
-      row.homeFlagKey = st.homeFlagKey ?? null;
-      row.awayFlagKey = st.awayFlagKey ?? null;
-    }
-    // NOTE: the old "simulated" branch was removed (2026-12-01,
-    // rebuild B-9). Simulated matches were removed on the owner's order
-    // 2026-11-30; a live_state without real:true now renders no score
-    // rather than a simulated one.
-  }
-  return row;
-};
-
 // ---- LIVE STORE (in-memory live data — owner 1 Dec 2026) -------------
 // Live match data (Crex fixtures/scores + scraped reference-site rates)
-// lives ONLY here, in memory. NO live endpoint reads Turso, and the
-// Crex poller writes here, never to the events/scraped_rates tables.
-// WHY: the Turso libSQL worker facade blocks the Node main thread
-// synchronously (Atomics.wait, up to 30s per call — see dbFacade.js),
-// so every live endpoint that did DB calls hung for ~30s after the
-// 05:21 Turso redeploy (1 Dec 2026 outage). Moving the live path to
-// memory removes the DB from the request path entirely: a slow or dead
-// Turso can no longer stop the site from answering. Turso keeps ONLY
-// durable data (users, bets/offers/pairs, transactions, commission,
-// settlements, settings, audit log) — written only on bet/account
-// actions, never by background polling (SAVE-ONLY-ON-BET).
+// lives ONLY here, in memory. NO live endpoint reads Firestore, and the
+// Crex poller writes here, never to a live-data collection. A slow or
+// dead Firestore can no longer stop the site from answering. Firestore
+// keeps ONLY durable data (users, bets/offers/pairs, transactions,
+// commission, settlements, settings, audit log) — written only on
+// bet/account actions, never by background polling (SAVE-ONLY-ON-BET).
 const liveStore = createLiveStore();
 
 // Real cricket data poller (Crex live-score feed — see realdata.js).
@@ -239,33 +219,25 @@ const realdata = createRealDataPoller({
   // After every successful feed ingest, the exchange's two disclosed
   // liquidity bots re-post their standing offers around the fresh
   // SCRAPED rates (server/exchange.js). Liquidity bots only — play credits.
-  // CHUNKED (speed fix 2, 1 Dec 2026): the old synchronous refresh did
-  // ~210 sequential Turso round-trips in one burst and froze the event
-  // loop for 8-22 s (admin panel stuck on "loading"). The chunked
-  // variant plans the same work but executes one offer per setImmediate
-  // tick, so HTTP/WS keep flowing; end state is identical.
-  // DISABLED BY DEFAULT (1 Dec 2026 ~10:40, live outage): even chunked,
-  // one offer costs ~17 sequential Turso round-trips, and when Turso
-  // latency spikes to 1-2 s per round-trip a single chunk blocks the
-  // loop for 17-34 s — measured live: the backend went from fast
-  // (0.4-0.9 s) to flapping dead (every request timing out at 10-30 s)
-  // from ~05:35 UTC, with only brief 1.6 s windows between bursts.
-  // Resting bot offers keep their last prices (the book thins, it does
-  // not empty) and bet integrity is unaffected: user offers are still
-  // verified against the CURRENT scraped snapshot and runMatching
-  // re-validates the resting price, so a stale bot price can never
-  // fill. Re-enable by setting SAHARA_BOT_REFRESH=1 (Railway env) —
-  // the durable fix is an async/batched refresh that never uses the
-  // blocking sync facade on a timer (see exchange.js).
+  // CHUNKED: the refresh plans the work but executes one offer per
+  // setImmediate tick, so HTTP/WS keep flowing; end state is identical.
+  // DISABLED BY DEFAULT (1 Dec 2026 ~10:40, live outage): resting bot
+  // offers keep their last prices (the book thins, it does not empty)
+  // and bet integrity is unaffected: user offers are still verified
+  // against the CURRENT scraped snapshot and runMatching re-validates
+  // the resting price, so a stale bot price can never fill. Re-enable
+  // by setting SAHARA_BOT_REFRESH=1 — the durable fix is the async
+  // Firestore refresh (one txn per offer, no blocking facade).
   onPoll: () => {
     if (process.env.SAHARA_BOT_REFRESH !== '1') return;
-    exchange.refreshBotLiquidityChunked(db, liveStore, changeBalance);
+    exchange.refreshBotLiquidityChunked(db, liveStore, changeBalance)
+      .catch((err) => console.error('[exchange] bot refresh failed:', err.message));
   },
   // BALL-BY-BALL LAG FIX (1 Dec 2026): the moment a poll sees a live
   // score/balls change, push it over the WebSocket so the market page
   // re-renders in ~1 s instead of waiting for its 30 s poll. `livePush`
-  // is created below (line ~2545) but this hook only ever fires after
-  // realdata.start(), so the reference is live by then.
+  // is created below but this hook only ever fires after realdata.start(),
+  // so the reference is live by then.
   onLiveScore: (updates) => {
     if (!livePush) return;
     for (const u of updates) livePush.broadcastScore(u);
@@ -283,6 +255,17 @@ const txnRow = (r) => ({
   status: 'completed', currency: 'DEMO', virtual: true,
 });
 
+// Firestore has no server-side SUM/COUNT — admin aggregates are computed
+// in JS over BOUNDED reads (demo scale; the old SQL aggregates read the
+// same rows). Bounds match the old report limits (5000 rows max per
+// collection per call) so one admin-panel cycle cannot run away.
+const allUsers = () => queryRows('users', { limit: 5000 });
+const allBets = () => queryRows('bets', { limit: 5000 });
+const allPairs = () => queryRows('exchange_pairs', { limit: 5000 });
+const allTxns = () => queryRows('transactions', { limit: 5000 });
+const allOffers = () => queryRows('exchange_offers', { limit: 5000 });
+const inScope = (ids, uid) => !ids || ids.includes(uid);
+
 // ---------------------------------------------------------------- routes
 const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, pattern, handler });
@@ -291,6 +274,7 @@ const route = (method, pattern, handler) => routes.push({ method, pattern, handl
 route('GET', '/', (req, res) => send(res, 200, {
   name: 'sahara-learning-backend', virtualCreditsOnly: true,
   note: 'All balances are fake play credits. No real money, no payments.',
+  dbMode,
   realData: realdata.status(),
   exchange: { market: 'Match Winner', note: 'Back/lay exchange between users, play credits in escrow; two disclosed bot accounts (is_bot) provide liquidity.' },
 }));
@@ -307,7 +291,7 @@ route('POST', '/auth/register', async (req, res) => {
 
 route('POST', '/auth/login', async (req, res) => {
   const b = await readBody(req);
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get(b.email || '');
+  const user = await getUserByEmail(String(b.email || ''));
   if (!user || !verifyPassword(b.password || '', user.password_hash)) {
     return send(res, 401, { error: 'Invalid email or password' });
   }
@@ -317,8 +301,8 @@ route('POST', '/auth/login', async (req, res) => {
   return send(res, 200, { accessToken: signToken(user), user: publicUser(user) });
 });
 
-route('GET', '/auth/me', (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+route('GET', '/auth/me', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
   return send(res, 200, { user: publicUser(user) });
 });
 
@@ -326,31 +310,31 @@ route('POST', '/auth/logout', (req, res) => send(res, 200, { success: true, note
 
 // ---- profile (frontend: PUT /users/:id, POST /users/categories)
 route('PUT', '/users/:userId', async (req, res, params) => {
-  const user = requireUser(req, res); if (!user) return;
+  const user = await requireUser(req, res); if (!user) return;
   if (params.userId !== user.id) return send(res, 403, { error: 'Can only update your own profile' });
   const b = await readBody(req); // frontend sends multipart; accepts JSON fields, ignores uploads
   const fields = ['firstname', 'lastname', 'username', 'country'];
-  const sets = fields.filter((f) => typeof b[f] === 'string');
-  if (sets.length) {
-    db.prepare(`UPDATE users SET ${sets.map((f) => `${f} = ?`).join(', ')} WHERE id = ?`)
-      .run(...sets.map((f) => b[f]), user.id);
-  }
-  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  const sets = {};
+  for (const f of fields) if (typeof b[f] === 'string') sets[f] = b[f];
+  if (Object.keys(sets).length) await updateDoc('users', user.id, sets);
+  const fresh = await getUserById(user.id);
   return send(res, 200, { user: publicUser(fresh) });
 });
 
 route('POST', '/users/categories', (req, res) => send(res, 200, CATEGORIES));
 
 // ---- wallet (VIRTUAL play credits only) + frontend transactions endpoint
-route('GET', '/wallet', (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+route('GET', '/wallet', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
   return send(res, 200, { balance: user.balance, currency: 'DEMO', virtual: true,
     note: 'Play credits only — not real money, cannot be withdrawn.' });
 });
 
-const myTransactions = (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
-  const rows = db.prepare('SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC').all(user.id);
+const myTransactions = async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
+  const rows = await queryRows('transactions', {
+    filters: [['userId', '==', user.id]], orderBy: ['createdAt', 'desc'],
+  });
   return send(res, 200, rows.map(txnRow));
 };
 route('GET', '/wallet/transactions', myTransactions);
@@ -363,61 +347,53 @@ route('POST', '/users/mailsend', async (req, res) => {
 
 // ---- ADMIN PANEL (virtual play credits, no real money) ------
 // Every route here requires a logged-in user whose users.role is 'admin'
-// (requireAdmin, server-side). The admin account is seeded in
-// server/db.js: admin@sahara.local / admin1234 — see ADMIN.md.
-route('GET', '/admin/stats', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+// (requireAdmin, server-side). The admin account is seeded by the
+// Phase 7 seed script: admin@sahara.local — see ADMIN.md.
+route('GET', '/admin/stats', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
   // Agents see only their downline; master sees everything (null = all).
-  const ids = agents.visibleIds(db, staff);
-  const inScope = ids ? `AND id IN (${ids.map(() => '?').join(',')})` : '';
-  const inScopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
-  // SPEED FIX (1 Dec 2026): the old code ran 6 separate aggregate
-  // queries — 6 sequential Turso round-trips, each blocking the event
-  // loop. One SELECT with scalar subqueries returns the same numbers
-  // in a single round-trip (args repeat per subquery, in order).
-  const args = ids ? [...ids, ...ids, ...ids, ...ids, ...ids, ...ids] : [];
-  const row = db.prepare(`SELECT
-      (SELECT COUNT(*) FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}) AS users,
-      (SELECT COUNT(*) FROM bets WHERE status = 'open' ${inScopeBets}) AS openBets,
-      (SELECT COUNT(*) FROM bets WHERE status IN ('won', 'lost') ${inScopeBets}) AS settledBets,
-      (SELECT COALESCE(SUM(stake), 0) FROM bets WHERE 1 = 1 ${inScopeBets}) AS totalStaked,
-      (SELECT COALESCE(SUM(amount), 0) FROM transactions WHERE type = 'topup' ${inScopeBets}) AS totalTopup,
-      (SELECT COALESCE(SUM(balance), 0) FROM users WHERE COALESCE(is_bot, 0) = 0 ${inScope}) AS totalBalance`).get(...args);
-  const { users, openBets, settledBets, totalStaked, totalTopup, totalBalance } = row;
+  const ids = await agents.visibleIds(staff);
+  const users = (await allUsers()).filter((u) => !u.is_bot && inScope(ids, u.id));
+  const bets = (await allBets()).filter((b) => inScope(ids, b.user_id));
+  const topups = (await queryRows('transactions', {
+    filters: [['type', '==', 'topup']], limit: 5000,
+  })).filter((t) => inScope(ids, t.user_id));
+  const openBets = bets.filter((b) => b.status === 'open').length;
+  const settledBets = bets.filter((b) => b.status === 'won' || b.status === 'lost').length;
+  const totalStaked = bets.reduce((s, b) => s + (b.stake || 0), 0);
+  const totalTopup = topups.reduce((s, t) => s + (t.amount || 0), 0);
+  const totalBalance = users.reduce((s, u) => s + (u.balance || 0), 0);
   const eventCounts = { live: 0, upcoming: 0, finished: 0 };
   for (const ev of liveStore.allEvents()) {
     if (ev.status in eventCounts) eventCounts[ev.status] += 1;
   }
   return send(res, 200, {
-    users, openBets, settledBets, totalStaked, totalTopup, totalBalance,
+    users: users.length, openBets, settledBets, totalStaked, totalTopup, totalBalance,
     events: eventCounts, poller: realdata.status(),
     currency: 'DEMO', virtual: true,
   });
 });
 
-route('GET', '/admin/users', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  // Internal exchange liquidity bots (is_bot = 1) are not people — excluded.
-  const ids = agents.visibleIds(db, staff);
-  const scope = ids ? `AND u.id IN (${ids.map(() => '?').join(',')})` : '';
-  const rows = db.prepare(`SELECT u.id, u.email, u.username, u.balance, COALESCE(u.role, 'user') AS role,
-                            COALESCE(u.blocked, 0) AS blocked, u.created_at, u.parent_id,
-                            u.credit_limit, u.commission_pct,
-                            p.email AS parent_email
-                            FROM users u LEFT JOIN users p ON p.id = u.parent_id
-                            WHERE COALESCE(u.is_bot, 0) = 0 ${scope} ORDER BY u.created_at DESC`)
-    .all(...(ids || []));
+route('GET', '/admin/users', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  // Internal exchange liquidity bots (is_bot) are not people — excluded.
+  const ids = await agents.visibleIds(staff);
+  const rows = (await allUsers())
+    .filter((u) => !u.is_bot && inScope(ids, u.id))
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  const parents = await getDocsByIds('users', [...new Set(rows.map((u) => u.parent_id).filter(Boolean))]);
+  const parentEmail = new Map(parents.map((p) => [p.id, p.email]));
   return send(res, 200, rows.map((u) => ({
     id: u.id, email: u.email, username: u.username,
     balance: u.balance, role: u.role, blocked: Boolean(u.blocked), createdAt: u.created_at,
-    parentId: u.parent_id || null, parentEmail: u.parent_email || null,
+    parentId: u.parent_id || null, parentEmail: parentEmail.get(u.parent_id) || null,
     creditLimit: u.credit_limit || 0, commissionPct: u.commission_pct || 0,
   })));
 });
 
-route('GET', '/admin/bets', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
+route('GET', '/admin/bets', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
   // UNIFIED bet history (owner 1 Dec 2026): legacy bets + exchange
   // offers + matched pairs, each with the user, the RATE, stake,
   // status/winner and TIME + DATE — fancy included. The old version
@@ -427,9 +403,9 @@ route('GET', '/admin/bets', (req, res) => {
   // SPEED FIX (1 Dec 2026): load the report bundle ONCE for the whole
   // response — the old code re-ran the per-event queries inside
   // matchSummaries AND listBetsForEvent for every event.
-  const data = adminReports.loadReportData(db);
-  for (const s of adminReports.matchSummaries(db, liveStore, ids, data)) {
-    for (const b of adminReports.listBetsForEvent(db, liveStore, s.eventId, ids, data)) {
+  const data = await adminReports.loadReportData();
+  for (const s of await adminReports.matchSummaries(liveStore, ids, data)) {
+    for (const b of await adminReports.listBetsForEvent(liveStore, s.eventId, ids, data)) {
       rows.push({ ...b, eventId: s.eventId, eventLabel: s.label, league: s.league || null });
     }
   }
@@ -441,43 +417,47 @@ route('GET', '/admin/bets', (req, res) => {
 // Per MATCH: admin profit on that match, admin loss on that match,
 // WHICH users bet on it, who WON and who LOST. Per BET: which user, at
 // WHICH RATE, with TIME + DATE. Fancy bets get the same full record.
-// All of it from the durable Turso tables (bets / exchange_offers /
-// exchange_pairs) via server/adminReports.js; the mirror supplies
-// only the match labels. Agents see only their downline (null = master).
-route('GET', '/admin/matches', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  return send(res, 200, adminReports.matchSummaries(db, liveStore, ids));
+// All of it from the durable Firestore collections (bets /
+// exchange_offers / exchange_pairs) via server/adminReports.js; the
+// mirror supplies only the match labels. Agents see only their
+// downline (null = master).
+route('GET', '/admin/matches', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  const data = await adminReports.loadReportData();
+  return send(res, 200, await adminReports.matchSummaries(liveStore, ids, data));
 });
 
-route('GET', '/admin/matches/:eventId', (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  return send(res, 200, adminReports.matchReport(db, liveStore, String(params.eventId || ''), ids));
+route('GET', '/admin/matches/:eventId', async (req, res, params) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  const data = await adminReports.loadReportData();
+  return send(res, 200, await adminReports.matchReport(liveStore, String(params.eventId || ''), ids, data));
 });
 
-route('GET', '/admin/transactions', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  const scope = ids ? `AND t.user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const rows = db.prepare(`SELECT t.*, u.email AS user_email
-                            FROM transactions t
-                            LEFT JOIN users u ON u.id = t.user_id
-                            WHERE COALESCE(u.is_bot, 0) = 0 ${scope}
-                            ORDER BY t.created_at DESC LIMIT 500`).all(...(ids || []));
-  return send(res, 200, rows.map((r) => ({ ...txnRow(r), userEmail: r.user_email })));
+route('GET', '/admin/transactions', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  const rows = (await queryRows('transactions', { orderBy: ['createdAt', 'desc'], limit: 500 }))
+    .filter((t) => inScope(ids, t.user_id));
+  const users = await getDocsByIds('users', [...new Set(rows.map((t) => t.user_id).filter(Boolean))]);
+  const emailById = new Map(users.map((u) => [u.id, u.email]));
+  const isBotById = new Map(users.map((u) => [u.id, Boolean(u.is_bot)]));
+  return send(res, 200, rows
+    .filter((t) => !isBotById.get(t.user_id))
+    .map((r) => ({ ...txnRow(r), userEmail: emailById.get(r.user_id) || null })));
 });
 
 route('POST', '/admin/topup', async (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const staff = await requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
+  const target = await getUserById(String(b.userId || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts' });
   // Agents top up only their own players, and only up to their
   // remaining credit (child credit can never exceed the parent's).
   if (!agents.isMaster(staff)) {
-    if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
+    if (target.role !== 'user' || !(await agents.isInDownline(staff, target.id))) {
       return send(res, 403, { error: 'you can only top up players in your own downline' });
     }
   }
@@ -485,11 +465,11 @@ route('POST', '/admin/topup', async (req, res) => {
   if (!amount || amount <= 0 || amount > 100000) {
     return send(res, 400, { error: 'amount must be 1..100000 credits' });
   }
-  if (!agents.isMaster(staff) && amount > agents.remainingCredit(db, staff)) {
+  if (!agents.isMaster(staff) && amount > (await agents.remainingCredit(staff))) {
     return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
   }
-  const balance = changeBalance(target, amount, 'topup', 'Admin top-up of play credits (no real payment)');
-  logAdmin(staff, 'topup', `${target.email} +${amount}`);
+  const balance = await changeBalance(target, amount, 'topup', 'Admin top-up of play credits (no real payment)');
+  await logAdmin(staff, 'topup', `${target.email} +${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -502,19 +482,22 @@ route('POST', '/admin/topup', async (req, res) => {
 // removed: users cannot create requests (POST /wallet/topup-request is
 // gone — money moves ONLY via admin credit) and approve/reject stay
 // deleted, so the table is normally empty.
-route('GET', '/admin/topup-requests', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+route('GET', '/admin/topup-requests', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const status = queryParams(req).get('status');
-  const rows = (status === 'pending' || status === 'approved' || status === 'rejected')
-    ? db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
-                   LEFT JOIN users u ON u.id = t.user_id
-                   LEFT JOIN users p ON p.id = u.parent_id
-                   WHERE t.status = ? ORDER BY t.created_at DESC`).all(status)
-    : db.prepare(`SELECT t.*, u.email AS user_email, p.email AS agent_email FROM topup_requests t
-                   LEFT JOIN users u ON u.id = t.user_id
-                   LEFT JOIN users p ON p.id = u.parent_id
-                   ORDER BY t.created_at DESC`).all();
-  return send(res, 200, rows.map((r) => topupRequestRow(r, r.user_email)));
+  const rows = (await queryRows('topup_requests', { orderBy: ['createdAt', 'desc'] }))
+    .filter((r) => !(status === 'pending' || status === 'approved' || status === 'rejected') || r.status === status);
+  const userIds = [...new Set(rows.map((r) => r.user_id).filter(Boolean))];
+  const users = await getDocsByIds('users', userIds);
+  const byId = new Map(users.map((u) => [u.id, u]));
+  const parentIds = [...new Set(users.map((u) => u.parent_id).filter(Boolean))];
+  const parents = await getDocsByIds('users', parentIds);
+  const parentById = new Map(parents.map((p) => [p.id, p]));
+  return send(res, 200, rows.map((r) => {
+    const u = byId.get(r.user_id);
+    const agent = u && u.parent_id ? parentById.get(u.parent_id) : null;
+    return topupRequestRow({ ...r, agent_email: agent ? agent.email : null }, u ? u.email : null);
+  }));
 });
 
 // Shape the frontend's TopupRequest expects (src/api.ts): camelCase,
@@ -542,7 +525,7 @@ async function createAccountRoute(req, res, caller, preBody) {
   const name = typeof b.name === 'string' ? b.name.trim() : '';
   if (!email || !password) return send(res, 400, { error: 'email and password are required' });
   if (password.length < 6) return send(res, 400, { error: 'password must be at least 6 characters' });
-  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email)) {
+  if (await getUserByEmail(email)) {
     return send(res, 400, { error: 'An account with this email already exists' });
   }
   const wantRole = String(b.role || 'user').toLowerCase();
@@ -561,7 +544,7 @@ async function createAccountRoute(req, res, caller, preBody) {
   } else if (!agents.isMaster(caller)) {
     parent = caller;
   } else if (b.parentId) {
-    parent = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.parentId));
+    parent = await getUserById(String(b.parentId));
     if (!parent || parent.role !== 'agent') {
       return send(res, 400, { error: 'parentId must be an existing agent' });
     }
@@ -572,9 +555,10 @@ async function createAccountRoute(req, res, caller, preBody) {
   if (typeof commissionPct !== 'number' || commissionPct < 0 || commissionPct > 100) {
     return send(res, 400, { error: 'commissionPct must be a number 0..100' });
   }
+  const ceiling = await getSetting('commission_ceiling');
   if (role === 'agent') {
-    if (commissionPct > getSetting('commission_ceiling')) {
-      return send(res, 400, { error: `agent commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling` });
+    if (commissionPct > ceiling) {
+      return send(res, 400, { error: `agent commission cannot exceed the ${ceiling}% ceiling` });
     }
     if (commissionPct > (parent.commission_pct || 0)) {
       return send(res, 400, { error: 'agent commission cannot exceed the parent commission' });
@@ -590,42 +574,55 @@ async function createAccountRoute(req, res, caller, preBody) {
   // A player's initial balance is credit from the parent — it must fit
   // the parent's remaining credit (master admin is uncapped).
   if (role === 'user' && initialBalance > 0 && !agents.isMaster(parent)) {
-    if (initialBalance > agents.remainingCredit(db, parent)) {
+    if (initialBalance > (await agents.remainingCredit(parent))) {
       return send(res, 400, { error: 'initial balance exceeds the parent agent remaining credit' });
     }
   }
-  const user = {
-    id: id('user'), email, username: name || String(email).split('@')[0],
-    firstname: name, lastname: '', country: '', currency: 'DEMO',
-    balance: initialBalance, created_at: nowIso(),
-  };
-  db.prepare(`INSERT INTO users (id, email, username, firstname, lastname, country, currency, password_hash, balance, role, parent_id, credit_limit, commission_pct, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(user.id, user.email, user.username, user.firstname, user.lastname, user.country, user.currency,
-      hashPassword(password), user.balance, role, parent.id, creditLimit, commissionPct, user.created_at);
-  if (initialBalance > 0) {
-    recordTxn(user.id, 'bonus', initialBalance, initialBalance, 'Initial play credits set by admin');
-  }
-  logAdmin(caller, role === 'agent' ? 'agent.create' : 'user.create',
+  const userId = id('user');
+  const createdAt = nowIso();
+  // One transaction: the user doc (balance = initialBalance) + the
+  // bonus ledger row (amount = initialBalance, balance_after =
+  // initialBalance) — the old code wrote both in one synchronous
+  // block; the txn keeps them atomic here too.
+  await runTx(async (tx) => {
+    txCreate(tx, 'users', userId, {
+      id: userId, email, username: name || String(email).split('@')[0],
+      firstname: name, lastname: '', country: '', currency: 'DEMO',
+      password_hash: hashPassword(password),
+      balance: initialBalance, role, parent_id: parent.id, parent_email: parent.email || null,
+      credit_limit: creditLimit, commission_pct: commissionPct,
+      blocked: false, ancestor_blocked: Boolean(parent.blocked || parent.ancestor_blocked),
+      is_bot: false, max_stake: null, max_win: null, vip: false, tag: null,
+      free_bonus: 0, created_at: createdAt, created_date: createdDateFor(createdAt),
+    });
+    if (initialBalance > 0) {
+      txAdd(tx, 'transactions', {
+        user_id: userId, user_email: email, type: 'bonus', amount: initialBalance,
+        balance_after: initialBalance, note: 'Initial play credits set by admin',
+        created_at: createdAt, created_date: createdDateFor(createdAt),
+      });
+    }
+  });
+  await logAdmin(caller, role === 'agent' ? 'agent.create' : 'user.create',
     `${email} (role ${role}, parent ${parent.email}, initial ${initialBalance})`);
-  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  const fresh = await getUserById(userId);
   return send(res, 201, { user: publicUser(fresh) });
 }
 
 route('POST', '/admin/users', async (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const staff = await requireStaff(req, res); if (!staff) return;
   return createAccountRoute(req, res, staff);
 });
 
 // PATCH /admin/users/:id/block — toggle the blocked flag. The admin
 // account and the internal exchange bots can never be blocked.
 route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const staff = await requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   if (typeof b.blocked !== 'boolean') {
     return send(res, 400, { error: 'blocked must be a boolean' });
   }
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  const target = await getUserById(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'the admin account and internal bot accounts cannot be blocked' });
@@ -633,40 +630,43 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
   // Agents block only players in their own downline (never another
   // agent, never a sibling branch). Blocking an agent freezes its whole
   // downline — see requireUser's blocked-ancestor check.
-  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+  if (!agents.isMaster(staff) && !(await agents.isInDownline(staff, target.id))) {
     return send(res, 403, { error: 'you can only block accounts in your own downline' });
   }
   if (!agents.isMaster(staff) && target.role === 'agent') {
     return send(res, 403, { error: 'agents cannot block other agents' });
   }
-  db.prepare('UPDATE users SET blocked = ? WHERE id = ?').run(b.blocked ? 1 : 0, target.id);
-  logAdmin(staff, b.blocked ? 'user.block' : 'user.unblock', target.email);
-  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+  await updateDoc('users', target.id, { blocked: b.blocked });
+  // Fan-out the denormalised ancestor_blocked flag to the whole
+  // downline, so the freeze takes effect on the next request.
+  await fanOutAncestorBlocked(target, b.blocked);
+  await logAdmin(staff, b.blocked ? 'user.block' : 'user.unblock', target.email);
+  const fresh = await getUserById(target.id);
   return send(res, 200, { user: publicUser(fresh) });
 });
 
 // POST /admin/deduct — subtract credits from a user. Refuses
 // invalid amounts, missing users, admin/bot targets, and overdrafts.
 route('POST', '/admin/deduct', async (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const staff = await requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   const amount = b.amount;
   if (!Number.isInteger(amount) || amount <= 0) {
     return send(res, 400, { error: 'amount must be a positive integer number of credits' });
   }
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
+  const target = await getUserById(String(b.userId || ''));
   if (!target) return send(res, 400, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts' });
   }
-  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !(await agents.isInDownline(staff, target.id)))) {
     return send(res, 403, { error: 'you can only deduct from players in your own downline' });
   }
   if (amount > target.balance) {
     return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
   }
-  const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits');
-  logAdmin(staff, 'deduct', `${target.email} -${amount}`);
+  const balance = await changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits');
+  await logAdmin(staff, 'deduct', `${target.email} -${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -682,9 +682,9 @@ route('POST', '/admin/deduct', async (req, res) => {
 // Every call writes a wallet transaction row (via changeBalance) and an
 // audit-log entry with before/after balances.
 route('POST', '/admin/users/:id/credit', async (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const staff = await requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  const target = await getUserById(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 400, { error: 'cannot adjust the admin account or internal bot accounts' });
@@ -695,10 +695,10 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
   }
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
   if (!agents.isMaster(staff)) {
-    if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
+    if (target.role !== 'user' || !(await agents.isInDownline(staff, target.id))) {
       return send(res, 403, { error: 'you can only adjust players in your own downline' });
     }
-    if (amount > 0 && amount > agents.remainingCredit(db, staff)) {
+    if (amount > 0 && amount > (await agents.remainingCredit(staff))) {
       return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
     }
   } else if (target.role === 'agent' && amount > 0) {
@@ -712,9 +712,9 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
     return send(res, 400, { error: 'withdrawal exceeds the user balance — balance cannot go below 0' });
   }
   const before = target.balance;
-  const balance = changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
+  const balance = await changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
     `Admin credit adjustment by ${staff.email}${reason ? `: ${reason}` : ''}`);
-  logAdmin(staff, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
+  await logAdmin(staff, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
     `${target.email} ${amount > 0 ? '+' : ''}${amount} (balance ${before} -> ${balance})${reason ? ` — ${reason}` : ''}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
@@ -727,48 +727,48 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
 // endpoint — an open bet blocks deletion, and a settled bet left behind
 // simply keeps its user_id.
 route('DELETE', '/admin/users/:id', async (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const staff = await requireStaff(req, res); if (!staff) return;
   await readBody(req);
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  const target = await getUserById(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'the admin account and internal bot accounts cannot be deleted' });
   }
-  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !(await agents.isInDownline(staff, target.id)))) {
     return send(res, 403, { error: 'you can only delete players in your own downline' });
   }
   // Delete only with no open bets and no balance (research §5/§13).
   // For an agent, the whole downline must be empty and flat.
-  const scopeIds = target.role === 'agent' ? agents.downlineIds(db, target.id) : [target.id];
-  const ph = scopeIds.map(() => '?').join(',');
+  const scopeIds = target.role === 'agent' ? await agents.downlineIds(target.id) : [target.id];
   if (target.balance > 0) {
     return send(res, 400, { error: 'cannot delete an account with a remaining balance — deduct it first' });
   }
-  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE user_id IN (${ph}) AND status IN ('open', 'pending')`).get(...scopeIds).c;
+  const bets = await allBets();
+  const openBets = bets.filter((b) => scopeIds.includes(b.user_id) && (b.status === 'open' || b.status === 'pending')).length;
   if (openBets > 0) {
     return send(res, 400, { error: 'cannot delete a user with open bets' });
   }
   // Open exchange exposure: resting unmatched offers (escrow still held)
   // or matched pairs not yet settled. Either blocks deletion.
-  const openOffers = db.prepare(`SELECT COUNT(*) c FROM exchange_offers
-                                  WHERE user_id IN (${ph}) AND (status IN ('open', 'partially_matched') OR escrow_held > 0)`)
-    .get(...scopeIds).c;
-  const openPairs = db.prepare(`SELECT COUNT(*) c FROM exchange_pairs
-                                 WHERE (backer_id IN (${ph}) OR layer_id IN (${ph})) AND status = 'open'`)
-    .get(...scopeIds, ...scopeIds).c;
+  const offers = await allOffers();
+  const openOffers = offers.filter((o) => scopeIds.includes(o.user_id)
+    && (o.status === 'open' || o.status === 'partially_matched' || o.escrow_held > 0)).length;
+  const pairs = await allPairs();
+  const openPairs = pairs.filter((p) => (scopeIds.includes(p.backer_id) || scopeIds.includes(p.layer_id))
+    && p.status === 'open').length;
   if (openOffers > 0 || openPairs > 0) {
     return send(res, 400, { error: 'cannot delete a user with open exchange offers or matched pairs' });
   }
   // An agent with players still under it cannot be deleted — the
   // downline must be removed (or moved) first.
   if (target.role === 'agent') {
-    const kids = db.prepare('SELECT COUNT(*) c FROM users WHERE parent_id = ?').get(target.id).c;
+    const kids = (await queryRows('users', { filters: [['parentId', '==', target.id]] })).length;
     if (kids > 0) {
       return send(res, 400, { error: 'cannot delete an agent that still has players — delete or move them first' });
     }
   }
-  db.prepare('DELETE FROM users WHERE id = ?').run(target.id);
-  logAdmin(staff, 'user.delete', target.email);
+  await deleteDoc('users', target.id);
+  await logAdmin(staff, 'user.delete', target.email);
   return send(res, 200, { success: true });
 });
 
@@ -790,9 +790,9 @@ route('DELETE', '/admin/users/:id', async (req, res, params) => {
 //    can change their own role. Every change writes an audit-log entry
 //    with the before/after role.
 route('POST', '/admin/users/:id/role', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  const target = await getUserById(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.is_bot) {
     return send(res, 400, { error: 'cannot change the role of internal bot accounts' });
@@ -813,7 +813,7 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
   if (oldRole === 'admin') {
     return send(res, 400, { error: 'a master admin cannot be demoted' });
   }
-  const ceiling = getSetting('commission_ceiling');
+  const ceiling = await getSetting('commission_ceiling');
 
   if (newRole === 'agent') {
     // Parent defaults to the acting master admin; a named parent must
@@ -836,14 +836,15 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
     if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
       return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 credits' });
     }
-    if (creditLimit > agents.remainingCredit(db, admin)) {
+    if (creditLimit > (await agents.remainingCredit(admin))) {
       return send(res, 400, { error: 'credit limit exceeds the parent remaining credit' });
     }
-    db.prepare("UPDATE users SET role = 'agent', parent_id = ?, commission_pct = ?, credit_limit = ? WHERE id = ?")
-      .run(admin.id, commissionPct, creditLimit, target.id);
-    logAdmin(admin, 'user.role.promote',
+    await updateDoc('users', target.id, {
+      role: 'agent', parent_id: admin.id, commission_pct: commissionPct, credit_limit: creditLimit,
+    });
+    await logAdmin(admin, 'user.role.promote',
       `${target.email} ${oldRole} -> agent (parent ${admin.email}, commission ${commissionPct}%, credit limit ${creditLimit})`);
-    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+    const fresh = await getUserById(target.id);
     return send(res, 200, { user: publicUser(fresh) });
   }
 
@@ -859,10 +860,11 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
     if (!Number.isInteger(creditLimit) || creditLimit < 0 || creditLimit > 10000000) {
       return send(res, 400, { error: 'creditLimit must be an integer 0..10000000 credits' });
     }
-    db.prepare("UPDATE users SET role = 'admin', parent_id = NULL, commission_pct = ?, credit_limit = ? WHERE id = ?")
-      .run(commissionPct, creditLimit, target.id);
-    logAdmin(admin, 'user.role.promote', `${target.email} ${oldRole} -> master_admin (additional root admin)`);
-    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+    await updateDoc('users', target.id, {
+      role: 'admin', parent_id: null, commission_pct: commissionPct, credit_limit: creditLimit,
+    });
+    await logAdmin(admin, 'user.role.promote', `${target.email} ${oldRole} -> master_admin (additional root admin)`);
+    const fresh = await getUserById(target.id);
     return send(res, 200, {
       user: publicUser(fresh),
       note: 'Additional root admin created — this account now has full master-admin access.',
@@ -871,31 +873,31 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
 
   // Demotion: agent -> player. Same guards as DELETE (research §5/§13):
   // no downline, no balance, no open bets, no open exchange exposure.
-  const kids = db.prepare('SELECT COUNT(*) c FROM users WHERE parent_id = ?').get(target.id).c;
+  const kids = (await queryRows('users', { filters: [['parentId', '==', target.id]] })).length;
   if (kids > 0) {
     return send(res, 400, { error: 'cannot demote an agent that still has players or agents under it — move or delete them first' });
   }
   if (target.balance > 0) {
     return send(res, 400, { error: 'cannot demote an agent with a remaining balance — withdraw it first' });
   }
-  const scopeIds = agents.downlineIds(db, target.id);
-  const ph = scopeIds.map(() => '?').join(',');
-  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE user_id IN (${ph}) AND status IN ('open', 'pending')`).get(...scopeIds).c;
+  const scopeIds = await agents.downlineIds(target.id);
+  const bets = await allBets();
+  const openBets = bets.filter((bet) => scopeIds.includes(bet.user_id) && (bet.status === 'open' || bet.status === 'pending')).length;
   if (openBets > 0) {
     return send(res, 400, { error: 'cannot demote an agent with open bets' });
   }
-  const openOffers = db.prepare(`SELECT COUNT(*) c FROM exchange_offers
-                                  WHERE user_id IN (${ph}) AND (status IN ('open', 'partially_matched') OR escrow_held > 0)`)
-    .get(...scopeIds).c;
-  const openPairs = db.prepare(`SELECT COUNT(*) c FROM exchange_pairs
-                                 WHERE (backer_id IN (${ph}) OR layer_id IN (${ph})) AND status = 'open'`)
-    .get(...scopeIds, ...scopeIds).c;
+  const offers = await allOffers();
+  const openOffers = offers.filter((o) => scopeIds.includes(o.user_id)
+    && (o.status === 'open' || o.status === 'partially_matched' || o.escrow_held > 0)).length;
+  const pairs = await allPairs();
+  const openPairs = pairs.filter((p) => (scopeIds.includes(p.backer_id) || scopeIds.includes(p.layer_id))
+    && p.status === 'open').length;
   if (openOffers > 0 || openPairs > 0) {
     return send(res, 400, { error: 'cannot demote an agent with open exchange offers or matched pairs' });
   }
-  db.prepare("UPDATE users SET role = 'user', commission_pct = 0, credit_limit = 0 WHERE id = ?").run(target.id);
-  logAdmin(admin, 'user.role.demote', `${target.email} agent -> player`);
-  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
+  await updateDoc('users', target.id, { role: 'user', commission_pct: 0, credit_limit: 0 });
+  await logAdmin(admin, 'user.role.demote', `${target.email} agent -> player`);
+  const fresh = await getUserById(target.id);
   return send(res, 200, { user: publicUser(fresh) });
 });
 
@@ -908,11 +910,11 @@ route('POST', '/admin/users/:id/role', async (req, res, params) => {
 //      /admin/topup (add) and POST /admin/deduct (subtract). The old
 //      POST /wallet/topup and POST /wallet/topup-request routes and the
 //      /admin/topup-requests approve/reject flow were deleted with it;
-//      the topup_requests table is left in place (harmless) for history.
+//      the topup_requests collection is left in place (harmless) for history.
 
 // Public settings — the frontend reads limits/maintenance/announcement
 // without logging in. Same shape as GET /admin/settings.
-route('GET', '/api/settings', (req, res) => send(res, 200, getSettings()));
+route('GET', '/api/settings', async (req, res) => send(res, 200, await getSettings()));
 const promoRow = (r) => ({
   id: r.id, title: r.title, description: r.description || null,
   bonusAmount: r.bonus_amount, active: Boolean(r.active),
@@ -921,47 +923,56 @@ const promoRow = (r) => ({
 
 // GGR (bookmaker only): stakes minus wins. Ledger amounts are SIGNED
 // (bet_stake is negative, bet_win positive), so stakes-minus-wins is
-// -SUM(bet_stake) - SUM(bet_win).
-const ggrSql = (where) => `SELECT COALESCE(-SUM(CASE WHEN type = 'bet_stake' THEN amount END), 0)
-  - COALESCE(SUM(CASE WHEN type = 'bet_win' THEN amount END), 0) AS ggr
-  FROM transactions ${where}`;
+// -SUM(bet_stake) - SUM(bet_win). Computed in JS over the bounded
+// transaction read (Firestore has no server-side SUM).
+function ggrOf(txns) {
+  let ggr = 0;
+  for (const t of txns) {
+    if (t.type === 'bet_stake') ggr -= t.amount;
+    else if (t.type === 'bet_win') ggr -= t.amount;
+  }
+  return ggr;
+}
 
-route('GET', '/admin/overview', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const scopeUsers = ids ? `AND id IN (${ids.map(() => '?').join(',')})` : '';
-  const args = ids || [];
-  const totalUsers = db.prepare(`SELECT COUNT(*) c FROM users WHERE COALESCE(is_bot, 0) = 0 ${scopeUsers}`).get(...args).c;
-  const activeToday = db.prepare(`
-    SELECT COUNT(*) c FROM (
-      SELECT user_id FROM bets WHERE date(created_at) = date('now') ${scopeBets}
-      UNION SELECT user_id FROM transactions WHERE date(created_at) = date('now') ${scopeBets}
-    )`).get(...args, ...args).c;
-  const turnover = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE 1 = 1 ${scopeBets}`).get(...args).s
-    + db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs WHERE 1 = 1 ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(...args).s;
-  const turnoverToday = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE date(created_at) = date('now') ${scopeBets}`).get(...args).s
-    + db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM exchange_pairs WHERE date(created_at) = date('now') ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(...args).s;
-  const openBets = db.prepare(`SELECT COUNT(*) c FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).c;
-  const openExposure = db.prepare(`SELECT COALESCE(SUM(potential_return - stake), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s
-    + db.prepare(`SELECT COALESCE(SUM(liability), 0) s FROM exchange_pairs WHERE status = 'open' ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(...args).s;
-  const ggr = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')})` : '')).get(...args).ggr;
-  const ggrToday = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = date('now')` : "WHERE date(created_at) = date('now')")).get(...args).ggr;
+route('GET', '/admin/overview', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  const users = (await allUsers()).filter((u) => !u.is_bot && inScope(ids, u.id));
+  const bets = (await allBets()).filter((b) => inScope(ids, b.user_id));
+  const pairs = (await allPairs()).filter((p) => inScope(ids, p.backer_id));
+  const txns = (await allTxns()).filter((t) => inScope(ids, t.user_id));
+  const today = pktDateString(new Date());
+  const activeToday = new Set([
+    ...bets.filter((b) => b.created_date === today).map((b) => b.user_id),
+    ...txns.filter((t) => t.created_date === today).map((t) => t.user_id),
+  ]).size;
+  const turnover = bets.reduce((s, b) => s + (b.stake || 0), 0)
+    + pairs.reduce((s, p) => s + (p.stake || 0), 0);
+  const turnoverToday = bets.filter((b) => b.created_date === today).reduce((s, b) => s + (b.stake || 0), 0)
+    + pairs.filter((p) => p.created_date === today).reduce((s, p) => s + (p.stake || 0), 0);
+  const openBets = bets.filter((b) => b.status === 'open').length;
+  const openExposure = bets.filter((b) => b.status === 'open')
+    .reduce((s, b) => s + ((b.potential_return || 0) - (b.stake || 0)), 0)
+    + pairs.filter((p) => p.status === 'open').reduce((s, p) => s + (p.liability || 0), 0);
+  const ggr = ggrOf(txns);
+  const ggrToday = ggrOf(txns.filter((t) => t.created_date === today));
   const eventCounts = { live: 0, upcoming: 0, finished: 0 };
   for (const ev of liveStore.allEvents()) {
     if (ev.status in eventCounts) eventCounts[ev.status] += 1;
   }
-  const txns = db.prepare(`SELECT t.*, u.email AS user_email FROM transactions t
-                            LEFT JOIN users u ON u.id = t.user_id
-                            WHERE 1 = 1 ${scopeBets.replace(/user_id/g, 't.user_id')}
-                            ORDER BY t.created_at DESC LIMIT 10`).all(...args);
+  const recentTxns = (await queryRows('transactions', { orderBy: ['createdAt', 'desc'], limit: 10 }))
+    .filter((t) => inScope(ids, t.user_id));
+  const txnUsers = await getDocsByIds('users', [...new Set(recentTxns.map((t) => t.user_id).filter(Boolean))]);
+  const emailById = new Map(txnUsers.map((u) => [u.id, u.email]));
   const audits = agents.isMaster(staff)
-    ? db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT 10').all()
-    : db.prepare('SELECT * FROM admin_audit_log WHERE admin_id = ? ORDER BY created_at DESC LIMIT 10').all(staff.id);
+    ? await queryRows('admin_audit_log', { orderBy: ['createdAt', 'desc'], limit: 10 })
+    : await queryRows('admin_audit_log', {
+      filters: [['adminId', '==', staff.id]], orderBy: ['createdAt', 'desc'], limit: 10,
+    });
   const recentActivity = [
-    ...txns.map((t) => ({
+    ...recentTxns.map((t) => ({
       id: t.id, kind: 'txn',
-      text: `${t.user_email || 'unknown'}: ${t.type} ${t.amount}`,
+      text: `${emailById.get(t.user_id) || 'unknown'}: ${t.type} ${t.amount}`,
       createdAt: t.created_at,
     })),
     ...audits.map((a) => ({
@@ -971,32 +982,45 @@ route('GET', '/admin/overview', (req, res) => {
     })),
   ].sort((x, y) => (x.createdAt < y.createdAt ? 1 : x.createdAt > y.createdAt ? -1 : 0)).slice(0, 10);
   return send(res, 200, {
-    totalUsers, activeToday, turnover, turnoverToday, openBets, openExposure,
+    totalUsers: users.length, activeToday, turnover, turnoverToday, openBets, openExposure,
     ggr, ggrToday,
     liveEvents: eventCounts.live, upcomingEvents: eventCounts.upcoming, finishedEvents: eventCounts.finished,
     recentActivity,
   });
 });
 
-route('GET', '/admin/users/:id', (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+route('GET', '/admin/users/:id', async (req, res, params) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const target = await getUserById(String(params.id || ''));
   if (!target || target.is_bot) return send(res, 404, { error: 'user not found' });
-  if (!agents.isMaster(staff) && !agents.isInDownline(db, staff, target.id)) {
+  if (!agents.isMaster(staff) && !(await agents.isInDownline(staff, target.id))) {
     return send(res, 403, { error: 'this account is not in your downline' });
   }
-  const parent = target.parent_id ? db.prepare('SELECT email FROM users WHERE id = ?').get(target.parent_id) : null;
+  const parent = target.parent_id ? await getUserById(target.parent_id) : null;
   const targetWithParent = { ...target, parent_email: parent ? parent.email : null };
-  const bets = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
-                            FROM bets b LEFT JOIN users u ON u.id = b.user_id
-                            LEFT JOIN events e ON e.id = b.event_id
-                            WHERE b.user_id = ? ORDER BY b.created_at DESC LIMIT 100`).all(target.id);
-  const txns = db.prepare('SELECT * FROM transactions WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(target.id);
-  const exp = db.prepare(`SELECT COALESCE(SUM(stake), 0) AS openStake, COUNT(*) AS openBets,
-                           COALESCE(SUM(potential_return), 0) AS maxPayout
-                           FROM bets WHERE user_id = ? AND status = 'open'`).get(target.id);
-  const escrowHeld = db.prepare(`SELECT COALESCE(SUM(escrow_held), 0) s FROM exchange_offers
-                                  WHERE user_id = ? AND status IN ('open', 'partially_matched')`).get(target.id).s;
+  // The bets list keeps the old shape; home/away/league come from the
+  // live mirror only when the event is still listed (the old events
+  // table join returned nulls ever since the 1 Dec live split, so the
+  // fallback to event_id is the same output as before).
+  const bets = (await queryRows('bets', {
+    filters: [['userId', '==', target.id]], orderBy: ['createdAt', 'desc'], limit: 100,
+  })).map((b) => {
+    const ev = liveStore.getEvent(b.event_id);
+    return { ...b, user_email: target.email, home: ev ? ev.home : null, away: ev ? ev.away : null, league: ev ? (ev.league || null) : null };
+  });
+  const txns = await queryRows('transactions', {
+    filters: [['userId', '==', target.id]], orderBy: ['createdAt', 'desc'], limit: 100,
+  });
+  const openBets = bets.filter((b) => b.status === 'open');
+  const exp = {
+    openStake: openBets.reduce((s, b) => s + (b.stake || 0), 0),
+    openBets: openBets.length,
+    maxPayout: openBets.reduce((s, b) => s + (b.potential_return || 0), 0),
+  };
+  const escrowHeld = (await queryRows('exchange_offers', {
+    filters: [['userId', '==', target.id], ['status', 'in', ['open', 'partially_matched']]],
+  })).reduce((s, o) => s + (o.escrow_held || 0), 0);
+  const data = await adminReports.loadReportData();
   return send(res, 200, {
     user: adminUserRow(targetWithParent),
     bets: bets.map(adminBetRow),
@@ -1004,81 +1028,90 @@ route('GET', '/admin/users/:id', (req, res, params) => {
     // + matched pairs, each with the user, the RATE, stake, status and
     // TIME + DATE (fancy included) — the old `bets` list above reads
     // only the legacy table. Plus per-match P/L for this user.
-    betHistory: adminReports.unifiedHistoryForUser(db, liveStore, target.id),
-    matchPL: adminReports.userMatchPL(db, liveStore, target.id),
+    betHistory: await adminReports.unifiedHistoryForUser(liveStore, target.id),
+    matchPL: await adminReports.userMatchPL(liveStore, target.id, data),
     transactions: txns.map(txnRow),
     exposure: { openStake: exp.openStake, openBets: exp.openBets, maxPayout: exp.maxPayout, escrowHeld },
   });
 });
 
 route('PATCH', '/admin/users/:id/limits', async (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  const staff = await requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
+  const target = await getUserById(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 403, { error: 'limits cannot be set on the admin account or internal bot accounts' });
   }
-  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !(await agents.isInDownline(staff, target.id)))) {
     return send(res, 403, { error: 'you can only set limits for players in your own downline' });
   }
-  const sets = []; const vals = [];
+  const sets = {};
   if ('maxStake' in b) {
     const v = b.maxStake;
     if (v !== null && (!Number.isInteger(v) || (v !== 0 && (v < 1 || v > 1000000)))) {
       return send(res, 400, { error: 'maxStake must be null, 0 (no limit) or an integer 1..1000000' });
     }
-    sets.push('max_stake = ?'); vals.push(v === null || v === 0 ? null : v);
+    sets.max_stake = v === null || v === 0 ? null : v;
   }
   if ('maxWin' in b) {
     const v = b.maxWin;
     if (v !== null && (!Number.isInteger(v) || (v !== 0 && (v < 1 || v > 10000000)))) {
       return send(res, 400, { error: 'maxWin must be null, 0 (no limit) or an integer 1..10000000' });
     }
-    sets.push('max_win = ?'); vals.push(v === null || v === 0 ? null : v);
+    sets.max_win = v === null || v === 0 ? null : v;
   }
   if ('vip' in b) {
     if (typeof b.vip !== 'boolean') return send(res, 400, { error: 'vip must be a boolean' });
-    sets.push('vip = ?'); vals.push(b.vip ? 1 : 0);
+    sets.vip = b.vip;
   }
   if ('tag' in b) {
     const v = b.tag;
     if (v !== null && (typeof v !== 'string' || v.length > 30)) {
       return send(res, 400, { error: 'tag must be null or a string of at most 30 characters' });
     }
-    sets.push('tag = ?'); vals.push(v);
+    sets.tag = v;
   }
-  if (!sets.length) return send(res, 400, { error: 'nothing to update — send maxStake, maxWin, vip or tag' });
-  db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, target.id);
-  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
-  logAdmin(staff, 'user.limits', `${fresh.email} maxStake=${fresh.max_stake ?? 'none'} maxWin=${fresh.max_win ?? 'none'} vip=${Boolean(fresh.vip)} tag=${fresh.tag ?? ''}`);
+  if (!Object.keys(sets).length) return send(res, 400, { error: 'nothing to update — send maxStake, maxWin, vip or tag' });
+  await updateDoc('users', target.id, sets);
+  const fresh = await getUserById(target.id);
+  await logAdmin(staff, 'user.limits', `${fresh.email} maxStake=${fresh.max_stake ?? 'none'} maxWin=${fresh.max_win ?? 'none'} vip=${Boolean(fresh.vip)} tag=${fresh.tag ?? ''}`);
   return send(res, 200, { user: adminUserRow(fresh) });
 });
 
 route('POST', '/admin/bets/:id/void', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
   if (!reason || reason.length > 200) {
     return send(res, 400, { error: 'reason is required (1..200 characters)' });
   }
-  const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
+  const bet = await getDoc('bets', String(params.id || ''));
   if (!bet) return send(res, 404, { error: 'bet not found' });
   if (bet.status !== 'open') {
     return send(res, 400, { error: `only open bets can be voided (this bet is ${bet.status})` });
   }
-  const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
-  if (owner) {
-    changeBalance(owner, bet.stake, 'refund', `Bet ${bet.id} voided by admin: ${reason}`);
-  }
-  db.prepare("UPDATE bets SET status = 'void', settled_at = ? WHERE id = ?").run(nowIso(), bet.id);
-  const fresh = db.prepare('SELECT * FROM bets WHERE id = ?').get(bet.id);
-  logAdmin(admin, 'bet.void', `${bet.id} refunded ${bet.stake} — ${reason}`);
+  // Status change + refund in ONE transaction — a crash between them
+  // can no longer leave a bet voided without its refund (or vice versa).
+  const settled = await runTx(async (tx) => {
+    const fresh = await txGet(tx, 'bets', bet.id);
+    if (!fresh || fresh.status !== 'open') return false;
+    // Reads before writes (Firestore forbids reads-after-writes).
+    const owner = await txGet(tx, 'users', fresh.user_id);
+    txUpdate(tx, 'bets', fresh.id, { status: 'void', settled_at: nowIso() });
+    if (owner) {
+      await txApplyBalanceKnown(tx, owner, fresh.stake, 'refund', `Bet ${fresh.id} voided by admin: ${reason}`);
+    }
+    return true;
+  });
+  if (!settled) return send(res, 400, { error: 'bet is no longer open' });
+  const fresh = await getDoc('bets', bet.id);
+  await logAdmin(admin, 'bet.void', `${bet.id} refunded ${bet.stake} — ${reason}`);
   return send(res, 200, { bet: betRow(fresh), refunded: bet.stake });
 });
 
-route('GET', '/admin/events', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+route('GET', '/admin/events', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const status = queryParams(req).get('status');
   const rows = liveStore.allEvents().filter((ev) =>
     (status === 'live' || status === 'upcoming' || status === 'finished')
@@ -1094,61 +1127,65 @@ route('GET', '/admin/events', (req, res) => {
 });
 
 const marketToggle = (toStatus) => async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   await readBody(req);
   const ev = liveStore.getEvent(String(params.id || ''));
   if (!ev) return send(res, 404, { error: 'event not found' });
-  // The override lives on the mirror entry (never a Turso row) and is
+  // The override lives on the mirror entry (never a Firestore row) and is
   // re-applied on every poll rebuild, so a suspension is never silently
   // overwritten by the next Crex tick.
   const updated = liveStore.setMarketStatus(ev.id, params.marketName, toStatus);
   if (!updated) return send(res, 404, { error: 'market not found for this event' });
-  logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${params.marketName}`);
+  await logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${params.marketName}`);
   return send(res, 200, { eventId: ev.id, market: updated.market, status: updated.status });
 };
 route('POST', '/admin/events/:id/markets/:marketName/suspend', marketToggle('suspended'));
 route('POST', '/admin/events/:id/markets/:marketName/resume', marketToggle('open'));
 
 route('POST', '/admin/events/:id/settle', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const ev = liveStore.getEvent(String(params.id || ''));
   if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
   if (ev.status === 'finished') return send(res, 400, { error: 'event already finished' });
   if (b.void === true) {
     const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
-    const settled = settleEventVoid(db, changeBalance, ev, { reason });
+    const settled = await settleEventVoid(db, changeBalance, ev, { reason });
     liveStore.markFinished(ev.id, { winner: null, void: true, reason });
-    logAdmin(admin, 'event.settle.void', `${ev.id} — ${reason || 'no result'}`);
+    await logAdmin(admin, 'event.settle.void', `${ev.id} — ${reason || 'no result'}`);
     return send(res, 200, { eventId: ev.id, settledBets: settled });
   }
   const winner = typeof b.winner === 'string' ? b.winner.trim() : '';
   if (!winner) return send(res, 400, { error: 'winner is required (or void: true)' });
   const homeScore = Number.isFinite(Number(b.homeScore)) ? Number(b.homeScore) : undefined;
   const awayScore = Number.isFinite(Number(b.awayScore)) ? Number(b.awayScore) : undefined;
-  const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
+  const settled = await settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
   liveStore.markFinished(ev.id, { homeScore, awayScore, winner });
-  logAdmin(admin, 'event.settle', `${ev.id} winner=${winner}`);
+  await logAdmin(admin, 'event.settle', `${ev.id} winner=${winner}`);
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled });
 });
 
-route('GET', '/admin/exposure', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const args = ids || [];
+route('GET', '/admin/exposure', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  const bets = (await allBets()).filter((b) => b.status === 'open' && inScope(ids, b.user_id));
+  const pairs = (await allPairs()).filter((p) => p.status === 'open' && inScope(ids, p.backer_id));
+  const users = await getDocsByIds('users', [...new Set([
+    ...bets.map((b) => b.user_id), ...pairs.map((p) => p.backer_id), ...pairs.map((p) => p.layer_id),
+  ].filter(Boolean))]);
+  const userById = new Map(users.map((u) => [u.id, u]));
   const events = liveStore.allEvents();
   const perEvent = events.map((ev) => {
-    const bets = db.prepare(`SELECT COUNT(*) AS openBets, COALESCE(SUM(stake), 0) AS staked,
-                              COALESCE(SUM(potential_return - stake), 0) AS maxPayout
-                              FROM bets WHERE event_id = ? AND status = 'open' ${scopeBets}`).get(ev.id, ...args);
-    const pairLiability = db.prepare(`SELECT COALESCE(SUM(liability), 0) s FROM exchange_pairs
-                                       WHERE event_id = ? AND status = 'open' ${scopeBets.replace(/user_id/g, 'backer_id')}`).get(ev.id, ...args).s;
+    const evBets = bets.filter((b) => b.event_id === ev.id);
+    const evPairs = pairs.filter((p) => p.event_id === ev.id);
+    const maxPayout = evBets.reduce((s, b) => s + ((b.potential_return || 0) - (b.stake || 0)), 0);
+    const pairLiability = evPairs.reduce((s, p) => s + (p.liability || 0), 0);
     return {
       eventId: ev.id, label: `${ev.home} vs ${ev.away}`, league: ev.league || null,
-      status: ev.status, openBets: bets.openBets, staked: bets.staked,
-      maxPayout: bets.maxPayout, pairLiability,
-      exposure: bets.maxPayout + pairLiability,
+      status: ev.status, openBets: evBets.length,
+      staked: evBets.reduce((s, b) => s + (b.stake || 0), 0),
+      maxPayout, pairLiability,
+      exposure: maxPayout + pairLiability,
     };
   });
   // Top backers: open bookmaker stakes + open exchange pairs (backer
@@ -1162,21 +1199,17 @@ route('GET', '/admin/exposure', (req, res) => {
     cur.openStake += stake; cur.exposure += exposure;
     backers.set(email, cur);
   };
-  for (const r of db.prepare(`SELECT b.stake, b.potential_return, u.email FROM bets b
-                               JOIN users u ON u.id = b.user_id
-                               WHERE b.status = 'open' AND COALESCE(u.is_bot, 0) = 0 ${scopeBets.replace(/user_id/g, 'b.user_id')}`).all(...args)) {
-    add(r.email, r.stake, r.potential_return - r.stake);
+  for (const b of bets) {
+    const u = userById.get(b.user_id);
+    if (u && !u.is_bot) add(u.email, b.stake, (b.potential_return || 0) - (b.stake || 0));
   }
-  for (const r of db.prepare(`SELECT p.stake, p.liability, p.backer_id, p.layer_id, ub.email AS backer_email, ul.email AS layer_email,
-                               ub.is_bot AS backer_bot, ul.is_bot AS layer_bot
-                               FROM exchange_pairs p
-                               LEFT JOIN users ub ON ub.id = p.backer_id
-                               LEFT JOIN users ul ON ul.id = p.layer_id
-                               WHERE p.status = 'open' ${scopeBets.replace(/user_id/g, 'p.backer_id')}`).all(...args)) {
-    if (!r.backer_bot) add(r.backer_email, r.stake, r.liability);
+  for (const p of pairs) {
+    const backer = userById.get(p.backer_id);
+    const layer = userById.get(p.layer_id);
+    if (backer && !backer.is_bot) add(backer.email, p.stake, p.liability);
     // The layer side is only counted when the layer is in the viewer's
     // downline (an agent must never see another branch's exposure).
-    if (!r.layer_bot && (!ids || ids.includes(r.layer_id))) add(r.layer_email, r.liability, r.stake);
+    if (layer && !layer.is_bot && (!ids || ids.includes(p.layer_id))) add(layer.email, p.liability, p.stake);
   }
   const topBackers = [...backers.values()].sort((a, b) => b.openStake - a.openStake).slice(0, 10);
   return send(res, 200, {
@@ -1185,14 +1218,14 @@ route('GET', '/admin/exposure', (req, res) => {
   });
 });
 
-route('GET', '/admin/promotions', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
-  const rows = db.prepare('SELECT * FROM promotions ORDER BY created_at DESC').all();
+route('GET', '/admin/promotions', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  const rows = await queryRows('promotions', { orderBy: ['createdAt', 'desc'] });
   return send(res, 200, rows.map(promoRow));
 });
 
 route('POST', '/admin/promotions', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const title = typeof b.title === 'string' ? b.title.trim() : '';
   if (!title || title.length > 80) {
@@ -1204,91 +1237,112 @@ route('POST', '/admin/promotions', async (req, res) => {
   if (!Number.isInteger(b.bonusAmount) || b.bonusAmount < 1 || b.bonusAmount > 100000) {
     return send(res, 400, { error: 'bonusAmount must be an integer 1..100000 credits' });
   }
-  const promo = {
-    id: id('promo'), title, description: typeof b.description === 'string' ? b.description : null,
-    bonus_amount: b.bonusAmount, active: 1, created_at: nowIso(), created_by: admin.email,
-  };
-  db.prepare(`INSERT INTO promotions (id, title, description, bonus_amount, active, created_at, created_by)
-              VALUES (?,?,?,?,?,?,?)`)
-    .run(promo.id, promo.title, promo.description, promo.bonus_amount, promo.active, promo.created_at, promo.created_by);
-  logAdmin(admin, 'promo.create', `${title} bonus ${b.bonusAmount}`);
+  const promoId = id('promo');
+  const createdAt = nowIso();
+  await setDoc('promotions', promoId, {
+    id: promoId, title, description: typeof b.description === 'string' ? b.description : null,
+    bonus_amount: b.bonusAmount, active: true, created_at: createdAt, created_by: admin.email,
+  });
+  await logAdmin(admin, 'promo.create', `${title} bonus ${b.bonusAmount}`);
+  const promo = await getDoc('promotions', promoId);
   return send(res, 201, { promotion: promoRow(promo) });
 });
 
 route('PATCH', '/admin/promotions/:id', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   if (typeof b.active !== 'boolean') {
     return send(res, 400, { error: 'active must be a boolean' });
   }
-  const promo = db.prepare('SELECT * FROM promotions WHERE id = ?').get(String(params.id || ''));
+  const promo = await getDoc('promotions', String(params.id || ''));
   if (!promo) return send(res, 404, { error: 'promotion not found' });
-  db.prepare('UPDATE promotions SET active = ? WHERE id = ?').run(b.active ? 1 : 0, promo.id);
-  const fresh = db.prepare('SELECT * FROM promotions WHERE id = ?').get(promo.id);
-  logAdmin(admin, 'promo.update', `${fresh.title} active=${b.active}`);
+  await updateDoc('promotions', promo.id, { active: b.active });
+  const fresh = await getDoc('promotions', promo.id);
+  await logAdmin(admin, 'promo.update', `${fresh.title} active=${b.active}`);
   return send(res, 200, { promotion: promoRow(fresh) });
 });
 
 route('POST', '/admin/promotions/:id/grant', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
-  const promo = db.prepare('SELECT * FROM promotions WHERE id = ?').get(String(params.id || ''));
+  const promo = await getDoc('promotions', String(params.id || ''));
   if (!promo) return send(res, 404, { error: 'promotion not found' });
   if (!promo.active) return send(res, 400, { error: 'promotion is not active' });
-  const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
+  const target = await getUserById(String(b.userId || ''));
   if (!target || target.is_bot || target.role === 'admin') {
     return send(res, 400, { error: 'cannot grant a promotion to this user' });
   }
-  const already = db.prepare('SELECT 1 FROM promo_grants WHERE promotion_id = ? AND user_id = ?')
-    .get(promo.id, target.id);
+  const already = (await queryRows('promo_grants', {
+    filters: [['promotionId', '==', promo.id], ['userId', '==', target.id]], limit: 1,
+  }))[0];
   if (already) return send(res, 400, { error: 'this promotion was already granted to this user' });
-  const balance = changeBalance(target, promo.bonus_amount, 'bonus', `Promo: ${promo.title}`);
-  db.prepare('INSERT INTO promo_grants (promotion_id, user_id, created_at) VALUES (?,?,?)')
-    .run(promo.id, target.id, nowIso());
-  logAdmin(admin, 'promo.grant', `${promo.title} -> ${target.email} +${promo.bonus_amount}`);
+  // Credit + grant record in ONE transaction — a crash can no longer
+  // leave a bonus paid without its grant row (which would allow a
+  // double grant on retry). A concurrent double-grant loses the
+  // tx.create race and is reported as already-granted, not a 500.
+  let balance;
+  try {
+    balance = await runTx(async (tx) => {
+      const fresh = await txGet(tx, 'users', target.id);
+      if (!fresh) throw new Error('user not found');
+      const after = await txApplyBalanceKnown(tx, fresh, promo.bonus_amount, 'bonus', `Promo: ${promo.title}`);
+      txCreate(tx, 'promo_grants', `${promo.id}_${target.id}`, {
+        promotion_id: promo.id, user_id: target.id, created_at: nowIso(),
+      });
+      return after;
+    });
+  } catch (err) {
+    const msg = String((err && err.message) || '');
+    const code = String((err && err.code) || '');
+    if (code === '6' || code.includes('ALREADY_EXISTS') || msg.includes('ALREADY_EXISTS') || msg.includes('already exists')) {
+      return send(res, 400, { error: 'this promotion was already granted to this user' });
+    }
+    throw err;
+  }
+  await logAdmin(admin, 'promo.grant', `${promo.title} -> ${target.email} +${promo.bonus_amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance });
 });
 
-route('GET', '/admin/reports', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+route('GET', '/admin/reports', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
   const daysParam = Number(queryParams(req).get('days'));
   const days = daysParam === 7 || daysParam === 30 || daysParam === 90 ? daysParam : 30;
   const startDate = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
-  const ids = agents.visibleIds(db, staff);
-  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const args = ids || [];
+  const ids = await agents.visibleIds(staff);
   const daily = [];
   for (let i = days - 1; i >= 0; i -= 1) {
     daily.push({ date: new Date(Date.now() - i * 86400000).toISOString().slice(0, 10), turnover: 0, ggr: 0, bets: 0 });
   }
   const byDate = new Map(daily.map((d) => [d.date, d]));
-  for (const r of db.prepare(`SELECT date(created_at) AS d, COALESCE(SUM(stake), 0) AS s, COUNT(*) AS c
-                               FROM bets WHERE date(created_at) >= ? ${scopeBets} GROUP BY d`).all(startDate, ...args)) {
-    const row = byDate.get(r.d); if (row) { row.turnover += r.s; row.bets += r.c; }
+  const bets = (await allBets()).filter((b) => (b.created_date || '') >= startDate && inScope(ids, b.user_id));
+  const pairs = (await allPairs()).filter((p) => (p.created_date || '') >= startDate && inScope(ids, p.backer_id));
+  const txns = (await allTxns()).filter((t) => (t.type === 'bet_stake' || t.type === 'bet_win')
+    && (t.created_date || '') >= startDate && inScope(ids, t.user_id));
+  for (const b of bets) {
+    const row = byDate.get(b.created_date); if (row) { row.turnover += b.stake || 0; row.bets += 1; }
   }
-  for (const r of db.prepare(`SELECT date(created_at) AS d, COALESCE(SUM(stake), 0) AS s
-                               FROM exchange_pairs WHERE date(created_at) >= ? ${scopeBets.replace(/user_id/g, 'backer_id')} GROUP BY d`).all(startDate, ...args)) {
-    const row = byDate.get(r.d); if (row) row.turnover += r.s;
+  for (const p of pairs) {
+    const row = byDate.get(p.created_date); if (row) row.turnover += p.stake || 0;
   }
-  for (const r of db.prepare(`SELECT date(created_at) AS d,
-                               COALESCE(-SUM(CASE WHEN type = 'bet_stake' THEN amount END), 0)
-                               - COALESCE(SUM(CASE WHEN type = 'bet_win' THEN amount END), 0) AS g
-                               FROM transactions WHERE type IN ('bet_stake', 'bet_win')
-                               AND date(created_at) >= ? ${scopeBets} GROUP BY d`).all(startDate, ...args)) {
-    const row = byDate.get(r.d); if (row) row.ggr = r.g;
+  for (const t of txns) {
+    const row = byDate.get(t.created_date);
+    // Signed ledger amounts: bet_stake negative, bet_win positive —
+    // GGR = stakes - wins = -SUM(amount).
+    if (row) row.ggr -= t.amount || 0;
   }
-  const netSql = `SELECT u.email AS email,
-    COALESCE(SUM(CASE WHEN t.type = 'bet_win' THEN t.amount WHEN t.type = 'bet_stake' THEN t.amount ELSE 0 END), 0) AS net
-    FROM transactions t JOIN users u ON u.id = t.user_id
-    WHERE t.type IN ('bet_stake', 'bet_win') AND COALESCE(u.is_bot, 0) = 0
-    ${ids ? `AND t.user_id IN (${ids.map(() => '?').join(',')})` : ''}
-    AND date(t.created_at) >= ? GROUP BY u.id, u.email`;
   // Net uses signed ledger amounts (bet_stake negative, bet_win
   // positive), so net = SUM(bet_win) + SUM(bet_stake) = wins - stakes.
-  const topWinners = db.prepare(`${netSql} HAVING net > 0 ORDER BY net DESC LIMIT 10`).all(...args, startDate)
-    .map((r) => ({ email: r.email, net: r.net }));
-  const topLosers = db.prepare(`${netSql} HAVING net < 0 ORDER BY net ASC LIMIT 10`).all(...args, startDate)
-    .map((r) => ({ email: r.email, net: r.net }));
+  const netByUser = new Map();
+  for (const t of txns) {
+    netByUser.set(t.user_id, (netByUser.get(t.user_id) || 0) + (t.amount || 0));
+  }
+  const users = await getDocsByIds('users', [...netByUser.keys()]);
+  const byId = new Map(users.map((u) => [u.id, u]));
+  const nets = [...netByUser.entries()]
+    .filter(([uid]) => { const u = byId.get(uid); return u && !u.is_bot; })
+    .map(([uid, net]) => ({ email: byId.get(uid).email, net }));
+  const topWinners = nets.filter((r) => r.net > 0).sort((a, b) => b.net - a.net).slice(0, 10);
+  const topLosers = nets.filter((r) => r.net < 0).sort((a, b) => a.net - b.net).slice(0, 10);
   return send(res, 200, { daily, topWinners, topLosers });
 });
 
@@ -1305,13 +1359,13 @@ const SETTING_VALIDATORS = {
   verify_paused: (v) => v === 0 || v === 1 || typeof v === 'boolean',
 };
 
-route('GET', '/admin/settings', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
-  return send(res, 200, getSettings());
+route('GET', '/admin/settings', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  return send(res, 200, await getSettings());
 });
 
 route('POST', '/admin/settings', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const key = String(b.key || '');
   if (!(key in SETTING_VALIDATORS)) {
@@ -1320,25 +1374,23 @@ route('POST', '/admin/settings', async (req, res) => {
   if (!SETTING_VALIDATORS[key](b.value)) {
     return send(res, 400, { error: `invalid value for ${key}` });
   }
-  const stored = key === 'maintenance_mode' ? (b.value === true || b.value === 1 ? 1 : 0) : b.value;
-  const newMin = key === 'min_stake' ? stored : getSetting('min_stake');
-  const newMax = key === 'max_stake' ? stored : getSetting('max_stake');
+  const stored = key === 'maintenance_mode' || key === 'verify_paused'
+    ? (b.value === true || b.value === 1 ? 1 : 0) : b.value;
+  const newMin = key === 'min_stake' ? stored : await getSetting('min_stake');
+  const newMax = key === 'max_stake' ? stored : await getSetting('max_stake');
   if (newMin > newMax) {
     return send(res, 400, { error: 'min_stake must be <= max_stake' });
   }
-  db.prepare(`INSERT INTO admin_settings (key, value) VALUES (?, ?)
-              ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
-    .run(key, String(stored));
-  invalidateSettingsCache(); // settings cache (server/settings.js) must see the write at once
-  logAdmin(admin, 'settings.update', `${key}=${stored}`);
-  return send(res, 200, { settings: getSettings() });
+  await writeSetting(key, stored);
+  await logAdmin(admin, 'settings.update', `${key}=${stored}`);
+  return send(res, 200, { settings: await getSettings() });
 });
 
-route('GET', '/admin/audit-log', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+route('GET', '/admin/audit-log', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const raw = Number(queryParams(req).get('limit'));
   const limit = Number.isFinite(raw) ? Math.min(500, Math.max(1, Math.floor(raw))) : 100;
-  const rows = db.prepare('SELECT * FROM admin_audit_log ORDER BY created_at DESC LIMIT ?').all(limit);
+  const rows = await queryRows('admin_audit_log', { orderBy: ['createdAt', 'desc'], limit });
   return send(res, 200, rows.map((r) => ({
     id: r.id, adminEmail: r.admin_email || null, action: r.action,
     detail: r.detail || null, createdAt: r.created_at,
@@ -1352,15 +1404,15 @@ route('GET', '/admin/audit-log', (req, res) => {
 
 // Who am I in the tree — the frontend uses this to pick the master panel
 // vs the agent panel, and to show the agent's own credit/commission.
-route('GET', '/admin/me', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const parent = staff.parent_id ? db.prepare('SELECT email FROM users WHERE id = ?').get(staff.parent_id) : null;
+route('GET', '/admin/me', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const parent = staff.parent_id ? await getUserById(staff.parent_id) : null;
   return send(res, 200, {
     id: staff.id, email: staff.email, username: staff.username, role: staff.role,
     parentId: staff.parent_id || null, parentEmail: parent ? parent.email : null,
     balance: staff.balance, creditLimit: staff.credit_limit || 0,
     commissionPct: staff.commission_pct || 0,
-    remainingCredit: agents.isMaster(staff) ? null : agents.remainingCredit(db, staff),
+    remainingCredit: agents.isMaster(staff) ? null : await agents.remainingCredit(staff),
     blocked: Boolean(staff.blocked),
   });
 });
@@ -1371,12 +1423,10 @@ route('GET', '/admin/me', (req, res) => {
 // sees only its own subtree: itself + its players. Internal exchange
 // bots (is_bot) are excluded. TreeNode = { id, email, username, role,
 // balance, creditLimit, commissionPct, blocked, children }.
-route('GET', '/admin/tree', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const rows = db.prepare(`SELECT id, email, username, COALESCE(role, 'user') AS role,
-                            balance, credit_limit, commission_pct, COALESCE(blocked, 0) AS blocked,
-                            parent_id, created_at FROM users WHERE COALESCE(is_bot, 0) = 0
-                            ORDER BY created_at ASC`).all();
+route('GET', '/admin/tree', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const rows = (await allUsers()).filter((u) => !u.is_bot)
+    .sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
   const nodes = new Map();
   for (const u of rows) {
     nodes.set(u.id, {
@@ -1399,65 +1449,74 @@ route('GET', '/admin/tree', (req, res) => {
 
 // ---- Agents (master admin only for create/credit/limits; the list
 //      itself is staff-scoped — an agent sees only its own row) --------
-route('GET', '/admin/agents', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+route('GET', '/admin/agents', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
   const period = queryParams(req).get('period') || agents.currentPeriod();
   const rows = agents.isMaster(staff)
-    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY created_at DESC").all()
+    ? await listUsersByRole('agent')
     : [staff]; // an agent sees only its own branch (itself)
-  return send(res, 200, rows.map((a) => {
-    const s = agents.agentStats(db, a, period);
-    const ov = agents.masterOverride(db, a, s.ggr);
-    return { ...s, masterOverride: ov.amount, masterRate: ov.masterRate };
-  }));
+  const out = [];
+  for (const a of rows) {
+    const s = await agents.agentStats(a, period);
+    const ov = await agents.masterOverride(a, s.ggr);
+    out.push({ ...s, masterOverride: ov.amount, masterRate: ov.masterRate });
+  }
+  return send(res, 200, out);
 });
 
 // POST /admin/agents — same account creation as POST /admin/users with
 // role 'agent' forced (master only).
 route('POST', '/admin/agents', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   return createAccountRoute(req, res, admin, { ...b, role: 'agent' });
 });
 
-route('GET', '/admin/agents/:id', (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.id || ''));
-  if (!target) return send(res, 404, { error: 'agent not found' });
+route('GET', '/admin/agents/:id', async (req, res, params) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const target = await getUserById(String(params.id || ''));
+  if (!target || target.role !== 'agent') return send(res, 404, { error: 'agent not found' });
   if (!agents.isMaster(staff) && staff.id !== target.id) {
     return send(res, 403, { error: 'agents can only view their own record' });
   }
   const period = queryParams(req).get('period') || agents.currentPeriod();
-  const stats = agents.agentStats(db, target, period);
-  const ids = agents.downlineIds(db, target.id);
-  const ph = ids.map(() => '?').join(',');
-  const players = db.prepare(`SELECT u.*, p.email AS parent_email FROM users u
-                               LEFT JOIN users p ON p.id = u.parent_id
-                               WHERE u.id IN (${ph}) AND COALESCE(u.role, 'user') = 'user'
-                               ORDER BY u.created_at DESC`).all(...ids).map(adminUserRow);
-  const bets = db.prepare(`SELECT b.*, u.email AS user_email, e.home AS home, e.away AS away, e.league AS league
-                            FROM bets b LEFT JOIN users u ON u.id = b.user_id
-                            LEFT JOIN events e ON e.id = b.event_id
-                            WHERE b.user_id IN (${ph}) ORDER BY b.created_at DESC LIMIT 100`).all(...ids)
-    .map((r) => ({
-      ...betRow(r), userEmail: r.user_email,
-      eventLabel: (r.home && r.away) ? `${r.home} vs ${r.away}` : r.event_id,
-      league: r.league || null,
-    }));
-  const exposurePerEvent = db.prepare(`SELECT b.event_id, e.home, e.away,
-      COUNT(*) AS openBets, COALESCE(SUM(b.stake), 0) AS staked,
-      COALESCE(SUM(b.potential_return - b.stake), 0) AS exposure
-      FROM bets b LEFT JOIN events e ON e.id = b.event_id
-      WHERE b.user_id IN (${ph}) AND b.status = 'open' GROUP BY b.event_id`).all(...ids)
-    .map((r) => ({
-      eventId: r.event_id, label: r.home && r.away ? `${r.home} vs ${r.away}` : r.event_id,
-      openBets: r.openBets, staked: r.staked, exposure: r.exposure,
-    }));
-  const ov = agents.masterOverride(db, target, stats.ggr);
+  const stats = await agents.agentStats(target, period);
+  const ids = await agents.downlineIds(target.id);
+  const downline = await listUsersByIds(ids);
+  const byId = new Map(downline.map((u) => [u.id, u]));
+  const players = downline.filter((u) => (u.role || 'user') === 'user')
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+    .map((u) => adminUserRow({ ...u, parent_email: u.parent_id ? (byId.get(u.parent_id) || {}).email || null : null }));
+  const bets = (await allBets()).filter((b) => ids.includes(b.user_id))
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+    .slice(0, 100)
+    .map((b) => {
+      const ev = liveStore.getEvent(b.event_id);
+      return {
+        ...betRow(b), userEmail: (byId.get(b.user_id) || {}).email || null,
+        eventLabel: ev ? `${ev.home} vs ${ev.away}` : b.event_id,
+        league: ev ? (ev.league || null) : null,
+      };
+    });
+  const exposureByEvent = new Map();
+  for (const b of (await allBets()).filter((b) => ids.includes(b.user_id) && b.status === 'open')) {
+    const cur = exposureByEvent.get(b.event_id) || { openBets: 0, staked: 0, exposure: 0 };
+    cur.openBets += 1; cur.staked += b.stake || 0;
+    cur.exposure += (b.potential_return || 0) - (b.stake || 0);
+    exposureByEvent.set(b.event_id, cur);
+  }
+  const exposurePerEvent = [...exposureByEvent.entries()].map(([eventId, e]) => {
+    const ev = liveStore.getEvent(eventId);
+    return {
+      eventId, label: ev ? `${ev.home} vs ${ev.away}` : eventId,
+      openBets: e.openBets, staked: e.staked, exposure: e.exposure,
+    };
+  });
+  const ov = await agents.masterOverride(target, stats.ggr);
   return send(res, 200, {
     agent: { ...stats, masterOverride: ov.amount, masterRate: ov.masterRate },
     players, bets, exposurePerEvent,
-    settlement: computeSettlement(db, target, period),
+    settlement: await computeSettlement(target, period),
   });
 });
 
@@ -1465,10 +1524,10 @@ route('GET', '/admin/agents/:id', (req, res, params) => {
 // credits from the master to the agent: the agent's balance grows but
 // can never exceed its credit limit. Top-down pulls credits back.
 route('POST', '/admin/agents/:id/credit', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
-  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.id || ''));
-  if (!target) return send(res, 404, { error: 'agent not found' });
+  const target = await getUserById(String(params.id || ''));
+  if (!target || target.role !== 'agent') return send(res, 404, { error: 'agent not found' });
   const direction = b.direction === 'topdown' ? 'topdown' : 'topup';
   const amount = Math.floor(Number(b.amount));
   if (!amount || amount <= 0 || amount > 1000000) {
@@ -1479,15 +1538,15 @@ route('POST', '/admin/agents/:id/credit', async (req, res, params) => {
     if (target.balance + amount > (target.credit_limit || 0)) {
       return send(res, 400, { error: 'top-up would exceed the agent credit limit' });
     }
-    const balance = changeBalance(target, amount, 'agent_credit', `Agent credit top-up by master${reason ? `: ${reason}` : ''}`);
-    logAdmin(admin, 'agent.credit.topup', `${target.email} +${amount}${reason ? ` — ${reason}` : ''}`);
+    const balance = await changeBalance(target, amount, 'agent_credit', `Agent credit top-up by master${reason ? `: ${reason}` : ''}`);
+    await logAdmin(admin, 'agent.credit.topup', `${target.email} +${amount}${reason ? ` — ${reason}` : ''}`);
     return send(res, 200, { agentId: target.id, email: target.email, balance });
   }
   if (amount > target.balance) {
     return send(res, 400, { error: 'top-down exceeds the agent balance' });
   }
-  const balance = changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by master${reason ? `: ${reason}` : ''}`);
-  logAdmin(admin, 'agent.credit.topdown', `${target.email} -${amount}${reason ? ` — ${reason}` : ''}`);
+  const balance = await changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by master${reason ? `: ${reason}` : ''}`);
+  await logAdmin(admin, 'agent.credit.topdown', `${target.email} -${amount}${reason ? ` — ${reason}` : ''}`);
   return send(res, 200, { agentId: target.id, email: target.email, balance });
 });
 
@@ -1496,55 +1555,62 @@ route('POST', '/admin/agents/:id/credit', async (req, res, params) => {
 // refused; a credit limit below what the agent already extended is
 // refused.
 route('PATCH', '/admin/agents/:id/limits', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
-  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.id || ''));
-  if (!target) return send(res, 404, { error: 'agent not found' });
-  const sets = []; const vals = [];
+  const target = await getUserById(String(params.id || ''));
+  if (!target || target.role !== 'agent') return send(res, 404, { error: 'agent not found' });
+  const sets = {};
   if ('creditLimit' in b) {
     const v = b.creditLimit;
     if (!Number.isInteger(v) || v < 0 || v > 10000000) {
       return send(res, 400, { error: 'creditLimit must be an integer 0..10000000' });
     }
-    if (v < agents.creditUsed(db, target.id)) {
+    if (v < (await agents.creditUsed(target.id))) {
       return send(res, 400, { error: 'credit limit cannot go below the credit already extended' });
     }
-    sets.push('credit_limit = ?'); vals.push(v);
+    sets.credit_limit = v;
   }
   if ('commissionPct' in b) {
     const v = b.commissionPct;
     if (typeof v !== 'number' || v < 0 || v > 100) {
       return send(res, 400, { error: 'commissionPct must be a number 0..100' });
     }
-    if (v > getSetting('commission_ceiling')) {
-      return send(res, 400, { error: `commission cannot exceed the ${getSetting('commission_ceiling')}% ceiling` });
+    const ceiling = await getSetting('commission_ceiling');
+    if (v > ceiling) {
+      return send(res, 400, { error: `commission cannot exceed the ${ceiling}% ceiling` });
     }
     if (v > (admin.commission_pct || 0)) {
       return send(res, 400, { error: 'commission cannot exceed the master admin rate' });
     }
-    sets.push('commission_pct = ?'); vals.push(v);
+    sets.commission_pct = v;
   }
-  if (!sets.length) return send(res, 400, { error: 'nothing to update — send creditLimit or commissionPct' });
-  db.prepare(`UPDATE users SET ${sets.join(', ')} WHERE id = ?`).run(...vals, target.id);
-  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id);
-  logAdmin(admin, 'agent.limits', `${fresh.email} creditLimit=${fresh.credit_limit} commissionPct=${fresh.commission_pct}`);
-  return send(res, 200, { agent: agents.agentStats(db, fresh) });
+  if (!Object.keys(sets).length) return send(res, 400, { error: 'nothing to update — send creditLimit or commissionPct' });
+  await updateDoc('users', target.id, sets);
+  const fresh = await getUserById(target.id);
+  await logAdmin(admin, 'agent.limits', `${fresh.email} creditLimit=${fresh.credit_limit} commissionPct=${fresh.commission_pct}`);
+  return send(res, 200, { agent: await agents.agentStats(fresh) });
 });
 
 // ---- Players (scoped list; creation goes through POST /admin/users) ---
-route('GET', '/admin/players', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  const scope = ids ? `AND u.id IN (${ids.map(() => '?').join(',')})` : '';
-  const rows = db.prepare(`SELECT u.*, p.email AS parent_email FROM users u
-                            LEFT JOIN users p ON p.id = u.parent_id
-                            WHERE COALESCE(u.role, 'user') = 'user' AND COALESCE(u.is_bot, 0) = 0 ${scope}
-                            ORDER BY u.created_at DESC`).all(...(ids || []));
+route('GET', '/admin/players', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  const rows = (await allUsers())
+    .filter((u) => (u.role || 'user') === 'user' && !u.is_bot && inScope(ids, u.id))
+    .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+  const bets = await allBets();
+  const openByUser = new Map();
+  for (const b of bets) {
+    if (b.status !== 'open') continue;
+    const cur = openByUser.get(b.user_id) || { n: 0, stake: 0, exposure: 0 };
+    cur.n += 1; cur.stake += b.stake || 0; cur.exposure += (b.potential_return || 0) - (b.stake || 0);
+    openByUser.set(b.user_id, cur);
+  }
+  const parents = await getDocsByIds('users', [...new Set(rows.map((u) => u.parent_id).filter(Boolean))]);
+  const parentEmail = new Map(parents.map((p) => [p.id, p.email]));
   return send(res, 200, rows.map((u) => {
-    const open = db.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(stake), 0) AS stake,
-                              COALESCE(SUM(potential_return - stake), 0) AS exposure
-                              FROM bets WHERE user_id = ? AND status = 'open'`).get(u.id);
-    return { ...adminUserRow(u), agentEmail: u.parent_email || null, openBets: open.n, openStake: open.stake, openExposure: open.exposure };
+    const open = openByUser.get(u.id) || { n: 0, stake: 0, exposure: 0 };
+    return { ...adminUserRow({ ...u, parent_email: parentEmail.get(u.parent_id) || null }), agentEmail: parentEmail.get(u.parent_id) || null, openBets: open.n, openStake: open.stake, openExposure: open.exposure };
   }));
 });
 
@@ -1553,19 +1619,20 @@ route('GET', '/admin/players', (req, res) => {
 // (source of truth). commission = round(GGR × rate / 100) once, at the
 // period total. balanceCarriedForward = previous stored period's carried
 // forward + this period's commission (0 when nothing was stored yet).
-function computeSettlement(db, agent, period) {
-  const ids = agents.downlineIds(db, agent.id);
-  const playerIds = db.prepare(`SELECT id FROM users WHERE id IN (${ids.map(() => '?').join(',')}) AND COALESCE(role, 'user') = 'user'`)
-    .all(...ids).map((r) => r.id);
-  const settled = agents.settledStats(db, playerIds, period);
+async function computeSettlement(agent, period) {
+  const ids = await agents.downlineIds(agent.id);
+  const downline = await listUsersByIds(ids);
+  const playerIds = downline.filter((u) => (u.role || 'user') === 'user').map((u) => u.id);
+  const settled = await agents.settledStats(playerIds, period);
   const rate = agent.commission_pct || 0;
   const commission = Math.round(settled.ggr * rate / 100);
-  const prev = db.prepare(`SELECT balance_carried_forward FROM settlements
-                            WHERE agent_id = ? AND period < ? ORDER BY period DESC LIMIT 1`)
-    .get(agent.id, period);
+  const prevRows = await queryRows('settlements', {
+    filters: [['agentId', '==', agent.id]], orderBy: ['period', 'desc'], limit: 10,
+  });
+  const prev = prevRows.find((r) => r.period < period);
   const carriedForward = (prev ? prev.balance_carried_forward : 0) + commission;
-  const stored = db.prepare('SELECT * FROM settlements WHERE agent_id = ? AND period = ?').get(agent.id, period);
-  const ov = agents.masterOverride(db, agent, settled.ggr);
+  const stored = await getDoc('settlements', `${agent.id}_${period}`);
+  const ov = await agents.masterOverride(agent, settled.ggr);
   return {
     agentId: agent.id, agentEmail: agent.email, period,
     turnover: settled.turnover, ggr: settled.ggr, settledBets: settled.settledBets,
@@ -1575,70 +1642,80 @@ function computeSettlement(db, agent, period) {
   };
 }
 
-route('GET', '/admin/settlements', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+route('GET', '/admin/settlements', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
   const period = queryParams(req).get('period') || agents.currentPeriod();
   const rows = agents.isMaster(staff)
-    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY email").all()
+    ? await listUsersByRole('agent')
     : [staff]; // an agent sees only its own settlement
-  return send(res, 200, rows.map((a) => computeSettlement(db, a, period)));
+  const out = [];
+  for (const a of rows) out.push(await computeSettlement(a, period));
+  return send(res, 200, out);
 });
 
-route('GET', '/admin/settlements/:agentId', (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
-  if (!target) return send(res, 404, { error: 'agent not found' });
+route('GET', '/admin/settlements/:agentId', async (req, res, params) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const target = await getUserById(String(params.agentId || ''));
+  if (!target || target.role !== 'agent') return send(res, 404, { error: 'agent not found' });
   if (!agents.isMaster(staff) && staff.id !== target.id) {
     return send(res, 403, { error: 'agents can only view their own settlement' });
   }
   const period = queryParams(req).get('period') || agents.currentPeriod();
-  const entries = db.prepare('SELECT * FROM commission_entries WHERE agent_id = ? AND period = ? ORDER BY created_at')
-    .all(target.id, period).map((r) => ({
-      id: r.id, period: r.period, sourceBetId: r.source_bet_id || null,
-      ggr: r.ggr, rate: r.rate, amount: r.amount, kind: r.kind,
-      note: r.note || null, createdAt: r.created_at,
-    }));
-  return send(res, 200, { ...computeSettlement(db, target, period), entries });
+  const entries = (await queryRows('commission_entries', {
+    filters: [['agentId', '==', target.id], ['period', '==', period]],
+    orderBy: ['createdAt', 'asc'],
+  })).map((r) => ({
+    id: r.id, period: r.period, sourceBetId: r.source_bet_id || null,
+    ggr: r.ggr, rate: r.rate, amount: r.amount, kind: r.kind,
+    note: r.note || null, createdAt: r.created_at,
+  }));
+  return send(res, 200, { ...(await computeSettlement(target, period)), entries });
 });
 
 // Generate (post) a settlement: stores the statement and one commission
 // ledger entry for the period. Idempotent — regenerating replaces the
 // stored statement and its commission entry (reversals are kept: they
-// are separate 'reversal' rows and are never deleted).
+// are separate 'reversal' rows and are never deleted). The upsert +
+// delete + insert happen in ONE transaction, so a crash can never leave
+// a statement without its entry (or a duplicate entry).
 route('POST', '/admin/settlements/:agentId/generate', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
-  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
-  if (!target) return send(res, 404, { error: 'agent not found' });
+  const target = await getUserById(String(params.agentId || ''));
+  if (!target || target.role !== 'agent') return send(res, 404, { error: 'agent not found' });
   const period = typeof b.period === 'string' && agents.periodRange(b.period) ? b.period : agents.currentPeriod();
-  const stmt = computeSettlement(db, target, period);
-  db.prepare(`INSERT INTO settlements (id, agent_id, period, turnover, ggr, rate, commission, balance_carried_forward, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?)
-              ON CONFLICT(agent_id, period) DO UPDATE SET turnover = excluded.turnover, ggr = excluded.ggr,
-                rate = excluded.rate, commission = excluded.commission,
-                balance_carried_forward = excluded.balance_carried_forward, created_at = excluded.created_at`)
-    .run(id('settle'), target.id, period, stmt.turnover, stmt.ggr, stmt.rate, stmt.commission,
-      stmt.balanceCarriedForward, nowIso());
-  db.prepare("DELETE FROM commission_entries WHERE agent_id = ? AND period = ? AND kind = 'commission'")
-    .run(target.id, period);
-  db.prepare(`INSERT INTO commission_entries (id, agent_id, period, source_bet_id, ggr, rate, amount, kind, note, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(id('comm'), target.id, period, null, stmt.ggr, stmt.rate, stmt.commission, 'commission',
-      `Weekly settlement ${period}`, nowIso());
-  logAdmin(admin, 'settlement.generate', `${target.email} ${period} turnover=${stmt.turnover} ggr=${stmt.ggr} commission=${stmt.commission}`);
-  return send(res, 200, { ...computeSettlement(db, target, period), entries: [] });
+  const stmt = await computeSettlement(target, period);
+  const existing = await queryRows('commission_entries', {
+    filters: [['agentId', '==', target.id], ['period', '==', period], ['kind', '==', 'commission']],
+  });
+  const createdAt = nowIso();
+  await runTx(async (tx) => {
+    txSet(tx, 'settlements', `${target.id}_${period}`, {
+      agent_id: target.id, period, turnover: stmt.turnover, ggr: stmt.ggr,
+      rate: stmt.rate, commission: stmt.commission,
+      balance_carried_forward: stmt.balanceCarriedForward, created_at: createdAt,
+    });
+    for (const e of existing) txDelete(tx, 'commission_entries', e.id);
+    txAdd(tx, 'commission_entries', {
+      agent_id: target.id, period, source_bet_id: null, ggr: stmt.ggr,
+      rate: stmt.rate, amount: stmt.commission, kind: 'commission',
+      note: `Weekly settlement ${period}`, created_at: createdAt,
+    });
+  });
+  await logAdmin(admin, 'settlement.generate', `${target.email} ${period} turnover=${stmt.turnover} ggr=${stmt.ggr} commission=${stmt.commission}`);
+  return send(res, 200, { ...(await computeSettlement(target, period)), entries: [] });
 });
 
 // CSV export of one agent's settlement (master or the agent itself).
-route('GET', '/admin/settlements/:agentId/export', (req, res, params) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const target = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'agent'").get(String(params.agentId || ''));
-  if (!target) return send(res, 404, { error: 'agent not found' });
+route('GET', '/admin/settlements/:agentId/export', async (req, res, params) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const target = await getUserById(String(params.agentId || ''));
+  if (!target || target.role !== 'agent') return send(res, 404, { error: 'agent not found' });
   if (!agents.isMaster(staff) && staff.id !== target.id) {
     return send(res, 403, { error: 'agents can only export their own settlement' });
   }
   const period = queryParams(req).get('period') || agents.currentPeriod();
-  const stmt = computeSettlement(db, target, period);
+  const stmt = await computeSettlement(target, period);
   const rows = [
     ['Agent', 'Period', 'Turnover', 'GGR', 'Rate %', 'Commission', 'Balance carried forward', 'Master override'],
     [target.email, period, stmt.turnover, stmt.ggr, stmt.rate, stmt.commission, stmt.balanceCarriedForward, stmt.masterOverride],
@@ -1654,13 +1731,11 @@ route('GET', '/admin/settlements/:agentId/export', (req, res, params) => {
 
 // ---- Risk (scoped): per-agent exposure, top selections, liability -----
 // ceiling warning, unsettled-but-finished queue --------------------------
-route('GET', '/admin/risk', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  const scopeBets = ids ? `AND b.user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const args = ids || [];
-  // Event labels/status come from the IN-MEMORY mirror (the events
-  // table is no longer written by the live path — 1 Dec 2026 split).
+route('GET', '/admin/risk', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  // Event labels/status come from the IN-MEMORY mirror (there is no
+  // events collection — the 1 Dec 2026 split).
   const eventInfo = new Map(liveStore.allEvents().map((ev) => [ev.id, ev]));
   const labelOf = (id) => {
     const ev = eventInfo.get(id);
@@ -1668,46 +1743,53 @@ route('GET', '/admin/risk', (req, res) => {
   };
   const statusOf = (id) => eventInfo.get(id)?.status || null;
   const finishedIds = [...eventInfo.values()].filter((ev) => ev.status === 'finished').map((ev) => ev.id);
-  const totalExposure = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
-                                     FROM bets b WHERE b.status = 'open' ${scopeBets}`).get(...args).s;
-  const perEvent = db.prepare(`SELECT b.event_id,
-      COUNT(*) AS openBets, COALESCE(SUM(b.stake), 0) AS staked,
-      COALESCE(SUM(b.potential_return - b.stake), 0) AS exposure
-      FROM bets b
-      WHERE b.status = 'open' ${scopeBets} GROUP BY b.event_id ORDER BY exposure DESC`).all(...args)
-    .map((r) => ({
-      eventId: r.event_id, label: labelOf(r.event_id),
-      status: statusOf(r.event_id), openBets: r.openBets, staked: r.staked, exposure: r.exposure,
-    }));
-  const perAgent = (agents.isMaster(staff)
-    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0").all()
-    : [staff]).map((a) => {
-      const downIds = agents.downlineIds(db, a.id);
-      const open = agents.openExposure(db, downIds);
-      return { agentId: a.id, agentEmail: a.email, ...open };
-    });
-  const topSelections = db.prepare(`SELECT b.event_id, b.market, b.selection,
-      COUNT(*) AS bets, COALESCE(SUM(b.stake), 0) AS stake,
-      COALESCE(SUM(b.potential_return), 0) AS potentialPayout,
-      COALESCE(SUM(b.potential_return - b.stake), 0) AS netExposure
-      FROM bets b
-      WHERE b.status = 'open' ${scopeBets}
-      GROUP BY b.event_id, b.market, b.selection ORDER BY stake DESC LIMIT 20`).all(...args)
-    .map((r) => ({
-      eventId: r.event_id, eventLabel: labelOf(r.event_id),
-      market: r.market, selection: r.selection, bets: r.bets, stake: r.stake,
-      potentialPayout: r.potentialPayout, netExposure: r.netExposure,
-    }));
-  const unsettledFinished = finishedIds.length ? db.prepare(`SELECT b.event_id,
-      COUNT(b.id) AS openBets, COALESCE(SUM(b.stake), 0) AS openStake
-      FROM bets b
-      WHERE b.event_id IN (${finishedIds.map(() => '?').join(',')}) AND b.status = 'open' ${scopeBets.replace(/b\.user_id/g, 'b.user_id')}
-      GROUP BY b.event_id ORDER BY openStake DESC`).all(...finishedIds, ...args)
-    .map((r) => ({
-      eventId: r.event_id, label: labelOf(r.event_id),
-      openBets: r.openBets, openStake: r.openStake,
-    })) : [];
-  const ceiling = getSetting('liability_ceiling');
+  const openBets = (await allBets()).filter((b) => b.status === 'open' && inScope(ids, b.user_id));
+  const totalExposure = openBets.reduce((s, b) => s + ((b.potential_return || 0) - (b.stake || 0)), 0);
+  const perEventMap = new Map();
+  for (const b of openBets) {
+    const cur = perEventMap.get(b.event_id) || { openBets: 0, staked: 0, exposure: 0 };
+    cur.openBets += 1; cur.staked += b.stake || 0;
+    cur.exposure += (b.potential_return || 0) - (b.stake || 0);
+    perEventMap.set(b.event_id, cur);
+  }
+  const perEvent = [...perEventMap.entries()]
+    .map(([eventId, e]) => ({
+      eventId, label: labelOf(eventId),
+      status: statusOf(eventId), openBets: e.openBets, staked: e.staked, exposure: e.exposure,
+    }))
+    .sort((a, b) => b.exposure - a.exposure);
+  const perAgent = [];
+  const agentList = agents.isMaster(staff) ? await listUsersByRole('agent') : [staff];
+  for (const a of agentList) {
+    const downIds = await agents.downlineIds(a.id);
+    const open = await agents.openExposure(downIds);
+    perAgent.push({ agentId: a.id, agentEmail: a.email, ...open });
+  }
+  const selMap = new Map();
+  for (const b of openBets) {
+    const key = [b.event_id, b.market, b.selection].join('\0');
+    const cur = selMap.get(key) || {
+      eventId: b.event_id, market: b.market, selection: b.selection,
+      bets: 0, stake: 0, potentialPayout: 0, netExposure: 0,
+    };
+    cur.bets += 1; cur.stake += b.stake || 0;
+    cur.potentialPayout += b.potential_return || 0;
+    cur.netExposure += (b.potential_return || 0) - (b.stake || 0);
+    selMap.set(key, cur);
+  }
+  const topSelections = [...selMap.values()]
+    .sort((a, b) => b.stake - a.stake).slice(0, 20)
+    .map((r) => ({ ...r, eventLabel: labelOf(r.eventId) }));
+  const unsettledFinished = finishedIds.length
+    ? [...perEventMap.entries()]
+      .filter(([eventId]) => finishedIds.includes(eventId))
+      .map(([eventId, e]) => ({
+        eventId, label: labelOf(eventId),
+        openBets: e.openBets, openStake: e.staked,
+      }))
+      .sort((a, b) => b.openStake - a.openStake)
+    : [];
+  const ceiling = await getSetting('liability_ceiling');
   return send(res, 200, {
     totalExposure, liabilityCeiling: ceiling,
     liabilityWarning: ceiling > 0 && totalExposure >= ceiling * 0.8,
@@ -1717,59 +1799,72 @@ route('GET', '/admin/risk', (req, res) => {
 });
 
 // ---- Dashboard: today's book (scoped) ----------------------------------
-route('GET', '/admin/dashboard', (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
-  const ids = agents.visibleIds(db, staff);
-  const scopeBets = ids ? `AND user_id IN (${ids.map(() => '?').join(',')})` : '';
-  const args = ids || [];
-  const today = new Date().toISOString().slice(0, 10);
+route('GET', '/admin/dashboard', async (req, res) => {
+  const staff = await requireStaff(req, res); if (!staff) return;
+  const ids = await agents.visibleIds(staff);
+  const today = pktDateString(new Date());
   // Live/upcoming/finished event ids come from the IN-MEMORY mirror
-  // (the events table is no longer written by the live path).
+  // (there is no events collection — the 1 Dec live split).
   const eventInfo = new Map(liveStore.allEvents().map((ev) => [ev.id, ev]));
   const idsFor = (status) => [...eventInfo.values()].filter((ev) => ev.status === status).map((ev) => ev.id);
   const liveIds = idsFor('live');
   const upcomingIds = idsFor('upcoming');
   const finishedIds = idsFor('finished');
-  const inList = (list) => (list.length ? `AND b.event_id IN (${list.map(() => '?').join(',')})` : 'AND 1 = 0');
-  const turnoverToday = db.prepare(`SELECT COALESCE(SUM(stake), 0) s FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(today, ...args).s;
-  const betsPlaced = db.prepare(`SELECT COUNT(*) c FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(today, ...args).c;
-  const potentialPayout = db.prepare(`SELECT COALESCE(SUM(potential_return), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s;
-  const openLiability = db.prepare(`SELECT COALESCE(SUM(potential_return - stake), 0) s FROM bets WHERE status = 'open' ${scopeBets}`).get(...args).s;
-  const liabilityLive = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
-                                     FROM bets b
-                                     WHERE b.status = 'open' ${inList(liveIds)} ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...liveIds, ...args).s;
-  const liabilityPreMatch = db.prepare(`SELECT COALESCE(SUM(b.potential_return - b.stake), 0) s
-                                     FROM bets b
-                                     WHERE b.status = 'open' ${inList(upcomingIds)} ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...upcomingIds, ...args).s;
-  const ggrToday = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = date('now')` : "WHERE date(created_at) = date('now')")).get(...args).ggr;
+  const bets = (await allBets()).filter((b) => inScope(ids, b.user_id));
+  const txns = (await allTxns()).filter((t) => inScope(ids, t.user_id));
+  const todayBets = bets.filter((b) => b.created_date === today);
+  const turnoverToday = todayBets.reduce((s, b) => s + (b.stake || 0), 0);
+  const betsPlaced = todayBets.length;
+  const openBets = bets.filter((b) => b.status === 'open');
+  const potentialPayout = openBets.reduce((s, b) => s + (b.potential_return || 0), 0);
+  const openLiability = openBets.reduce((s, b) => s + ((b.potential_return || 0) - (b.stake || 0)), 0);
+  const liabilityLive = openBets.filter((b) => liveIds.includes(b.event_id))
+    .reduce((s, b) => s + ((b.potential_return || 0) - (b.stake || 0)), 0);
+  const liabilityPreMatch = openBets.filter((b) => upcomingIds.includes(b.event_id))
+    .reduce((s, b) => s + ((b.potential_return || 0) - (b.stake || 0)), 0);
+  const ggrToday = ggrOf(txns.filter((t) => t.created_date === today));
   const trend = [];
   for (let i = 6; i >= 0; i -= 1) {
     const d = new Date(Date.now() - i * 86400000).toISOString().slice(0, 10);
-    const t = db.prepare(`SELECT COALESCE(SUM(stake), 0) s, COUNT(*) c FROM bets WHERE date(created_at) = ? ${scopeBets}`).get(d, ...args);
-    const g = db.prepare(ggrSql(ids ? `WHERE user_id IN (${ids.map(() => '?').join(',')}) AND date(created_at) = ?` : 'WHERE date(created_at) = ?')).get(...args, d).ggr;
-    trend.push({ date: d, turnover: t.s, bets: t.c, ggr: g });
+    const dayBets = bets.filter((b) => b.created_date === d);
+    trend.push({
+      date: d,
+      turnover: dayBets.reduce((s, b) => s + (b.stake || 0), 0),
+      bets: dayBets.length,
+      ggr: ggrOf(txns.filter((t) => t.created_date === d)),
+    });
   }
-  const topMarkets = db.prepare(`SELECT b.market, COUNT(*) AS bets, COALESCE(SUM(b.stake), 0) AS turnover
-      FROM bets b WHERE date(b.created_at) >= date('now', '-7 days') ${scopeBets}
-      GROUP BY b.market ORDER BY turnover DESC LIMIT 5`).all(...args)
-    .map((r) => ({ market: r.market, bets: r.bets, turnover: r.turnover }));
-  const topPlayers = db.prepare(`SELECT u.email AS email, COUNT(*) AS bets, COALESCE(SUM(b.stake), 0) AS turnover
-      FROM bets b JOIN users u ON u.id = b.user_id
-      WHERE date(b.created_at) = date('now') ${scopeBets.replace(/user_id/g, 'b.user_id')}
-      GROUP BY u.id, u.email ORDER BY turnover DESC LIMIT 5`).all(...args)
-    .map((r) => ({ email: r.email, bets: r.bets, turnover: r.turnover }));
-  const unsettledFinished = finishedIds.length ? db.prepare(`SELECT COUNT(*) c FROM bets b
-      WHERE b.event_id IN (${finishedIds.map(() => '?').join(',')}) AND b.status = 'open' ${scopeBets.replace(/user_id/g, 'b.user_id')}`).get(...finishedIds, ...args).c : 0;
-  const leaderboard = (agents.isMaster(staff)
-    ? db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0").all()
-    : [staff]).map((a) => {
-      const s = agents.agentStats(db, a);
-      return {
-        agentId: a.id, agentEmail: a.email, playersCount: s.playersCount,
-        turnover: s.turnover, ggr: s.ggr, openExposure: s.openExposure,
-        commissionEarned: s.commissionEarned,
-      };
-    }).sort((x, y) => y.turnover - x.turnover);
+  const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
+  const marketMap = new Map();
+  for (const b of bets.filter((b) => (b.created_date || '') >= weekAgo)) {
+    const cur = marketMap.get(b.market) || { market: b.market, bets: 0, turnover: 0 };
+    cur.bets += 1; cur.turnover += b.stake || 0;
+    marketMap.set(b.market, cur);
+  }
+  const topMarkets = [...marketMap.values()].sort((a, b) => b.turnover - a.turnover).slice(0, 5);
+  const playerMap = new Map();
+  for (const b of todayBets) {
+    const cur = playerMap.get(b.user_id) || { userId: b.user_id, bets: 0, turnover: 0 };
+    cur.bets += 1; cur.turnover += b.stake || 0;
+    playerMap.set(b.user_id, cur);
+  }
+  const playerUsers = await getDocsByIds('users', [...playerMap.keys()]);
+  const emailById = new Map(playerUsers.map((u) => [u.id, u.email]));
+  const topPlayers = [...playerMap.values()]
+    .map((p) => ({ email: emailById.get(p.userId) || p.userId, bets: p.bets, turnover: p.turnover }))
+    .sort((a, b) => b.turnover - a.turnover).slice(0, 5);
+  const unsettledFinished = openBets.filter((b) => finishedIds.includes(b.event_id)).length;
+  const agentList = agents.isMaster(staff) ? await listUsersByRole('agent') : [staff];
+  const leaderboard = [];
+  for (const a of agentList) {
+    const s = await agents.agentStats(a);
+    leaderboard.push({
+      agentId: a.id, agentEmail: a.email, playersCount: s.playersCount,
+      turnover: s.turnover, ggr: s.ggr, openExposure: s.openExposure,
+      commissionEarned: s.commissionEarned,
+    });
+  }
+  leaderboard.sort((x, y) => y.turnover - x.turnover);
   return send(res, 200, {
     turnoverToday, betsPlaced, potentialPayout, openLiability,
     liabilityLive, liabilityPreMatch, ggrToday,
@@ -1778,22 +1873,24 @@ route('GET', '/admin/dashboard', (req, res) => {
 });
 
 // ---- Per-agent P&L report (master) --------------------------------------
-route('GET', '/admin/reports/agents', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+route('GET', '/admin/reports/agents', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const period = queryParams(req).get('period') || agents.currentPeriod();
-  const rows = db.prepare("SELECT * FROM users WHERE role = 'agent' AND COALESCE(is_bot, 0) = 0 ORDER BY email").all();
-  return send(res, 200, rows.map((a) => {
-    const s = agents.agentStats(db, a, period);
-    const ov = agents.masterOverride(db, a, s.ggr);
-    return {
+  const rows = await listUsersByRole('agent');
+  const out = [];
+  for (const a of rows) {
+    const s = await agents.agentStats(a, period);
+    const ov = await agents.masterOverride(a, s.ggr);
+    out.push({
       agentId: a.id, agentEmail: a.email, period,
       playersCount: s.playersCount, turnover: s.turnover,
       settledTurnover: s.settledTurnover, ggr: s.ggr,
       commissionPct: s.commissionPct, commissionEarned: s.commissionEarned,
       masterOverride: ov.amount, openExposure: s.openExposure,
       balance: s.balance, creditLimit: s.creditLimit, creditUsed: s.creditUsed,
-    };
-  }));
+    });
+  }
+  return send(res, 200, out);
 });
 
 // ---- Manual settle / correct a single bet (master) ----------------------
@@ -1808,32 +1905,41 @@ const betPayout = (bet) => (bet.status === 'won' ? Math.round(bet.potential_retu
 const betGgrContribution = (bet) => bet.stake - betPayout(bet);
 
 route('POST', '/admin/bets/:id/settle', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const result = String(b.result || '').toLowerCase();
   if (!['won', 'lost', 'void'].includes(result)) {
     return send(res, 400, { error: 'result must be won, lost or void' });
   }
-  const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
+  const bet = await getDoc('bets', String(params.id || ''));
   if (!bet) return send(res, 404, { error: 'bet not found' });
   if (bet.status !== 'open') {
     return send(res, 400, { error: `only open bets can be settled manually (this bet is ${bet.status})` });
   }
-  const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
   const status = result === 'void' ? 'void' : result;
-  db.prepare("UPDATE bets SET status = ?, settled_at = ? WHERE id = ?").run(status, nowIso(), bet.id);
-  let paid = 0;
-  if (owner) {
-    if (result === 'won') { paid = Math.round(bet.potential_return); changeBalance(owner, paid, 'bet_win', `Bet ${bet.id} manually settled as won by admin`); }
-    if (result === 'void') { paid = bet.stake; changeBalance(owner, paid, 'refund', `Bet ${bet.id} manually settled as void by admin`); }
-  }
-  logAdmin(admin, 'bet.settle', `${bet.id} ${bet.status} -> ${status} paid=${paid}`);
-  const fresh = db.prepare('SELECT * FROM bets WHERE id = ?').get(bet.id);
+  const paid = result === 'won' ? Math.round(bet.potential_return) : result === 'void' ? bet.stake : 0;
+  // Status + payout in ONE transaction (guarded: only an `open` bet pays).
+  const settled = await runTx(async (tx) => {
+    const fresh = await txGet(tx, 'bets', bet.id);
+    if (!fresh || fresh.status !== 'open') return false;
+    // Reads before writes (Firestore forbids reads-after-writes).
+    const owner = paid > 0 ? await txGet(tx, 'users', fresh.user_id) : null;
+    txUpdate(tx, 'bets', fresh.id, { status, settled_at: nowIso() });
+    if (owner) {
+      await txApplyBalanceKnown(tx, owner, paid,
+        result === 'won' ? 'bet_win' : 'refund',
+        `Bet ${fresh.id} manually settled as ${result} by admin`);
+    }
+    return true;
+  });
+  if (!settled) return send(res, 400, { error: 'bet is no longer open' });
+  await logAdmin(admin, 'bet.settle', `${bet.id} ${bet.status} -> ${status} paid=${paid}`);
+  const fresh = await getDoc('bets', bet.id);
   return send(res, 200, { bet: betRow(fresh), paid });
 });
 
 route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const result = String(b.result || '').toLowerCase();
   const reason = typeof b.reason === 'string' ? b.reason.trim().slice(0, 200) : '';
@@ -1841,7 +1947,7 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
     return send(res, 400, { error: 'result must be won, lost or void' });
   }
   if (!reason) return send(res, 400, { error: 'reason is required for a correction' });
-  const bet = db.prepare('SELECT * FROM bets WHERE id = ?').get(String(params.id || ''));
+  const bet = await getDoc('bets', String(params.id || ''));
   if (!bet) return send(res, 404, { error: 'bet not found' });
   if (!['won', 'lost', 'void', 'refunded'].includes(bet.status)) {
     return send(res, 400, { error: `only settled bets can be corrected (this bet is ${bet.status})` });
@@ -1854,45 +1960,59 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
   const newBet = { ...bet, status: newStatus };
   const newPayout = betPayout(newBet);
   const delta = newPayout - oldPayout;
-  const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
-  if (owner && delta !== 0) {
-    changeBalance(owner, delta, 'correction', `Bet ${bet.id} corrected ${bet.status} -> ${newStatus} by admin: ${reason}`);
-  }
-  db.prepare('UPDATE bets SET status = ?, settled_at = ? WHERE id = ?').run(newStatus, nowIso(), bet.id);
+  // Status + balance delta in ONE transaction (guarded: only the
+  // expected old status can be corrected — a concurrent correction
+  // loses the race and is reported instead of double-paying).
+  const corrected = await runTx(async (tx) => {
+    const fresh = await txGet(tx, 'bets', bet.id);
+    if (!fresh || fresh.status !== bet.status) return false;
+    // Reads before writes (Firestore forbids reads-after-writes).
+    const owner = delta !== 0 ? await txGet(tx, 'users', fresh.user_id) : null;
+    txUpdate(tx, 'bets', fresh.id, { status: newStatus, settled_at: nowIso() });
+    if (owner) {
+      await txApplyBalanceKnown(tx, owner, delta, 'correction',
+        `Bet ${fresh.id} corrected ${fresh.status} -> ${newStatus} by admin: ${reason}`);
+    }
+    return true;
+  });
+  if (!corrected) return send(res, 400, { error: 'bet result changed since it was read — re-check and retry' });
   // Reversing commission entries: only for agents whose settlement for
   // the original settlement week was already generated — otherwise the
   // live computation already reflects the correction.
   const period = bet.settled_at ? agents.isoWeek(new Date(bet.settled_at)) : agents.currentPeriod();
   const deltaGgr = betGgrContribution(newBet) - betGgrContribution(bet);
-  if (deltaGgr !== 0 && owner) {
-    let cur = owner;
-    const seen = new Set();
-    while (cur && cur.parent_id && !seen.has(cur.id)) {
-      seen.add(cur.id);
-      const parent = db.prepare('SELECT * FROM users WHERE id = ?').get(cur.parent_id);
-      if (!parent) break;
-      if (parent.role === 'agent' || parent.role === 'admin') {
-        const hasSettlement = db.prepare('SELECT 1 FROM settlements WHERE agent_id = ? AND period = ?')
-          .get(parent.id, period);
-        if (hasSettlement) {
-          const rate = parent.role === 'admin'
-            ? Math.max(0, (parent.commission_pct || 0) - (cur.commission_pct || 0))
-            : (parent.commission_pct || 0);
-          const amount = -Math.round(deltaGgr * rate / 100);
-          if (amount !== 0) {
-            db.prepare(`INSERT INTO commission_entries (id, agent_id, period, source_bet_id, ggr, rate, amount, kind, note, created_at)
-                        VALUES (?,?,?,?,?,?,?,?,?,?)`)
-              .run(id('comm'), parent.id, period, bet.id, deltaGgr, rate, amount, 'reversal',
-                `Correction of bet ${bet.id}: ${reason}`, nowIso());
+  if (deltaGgr !== 0) {
+    const owner = await getUserById(bet.user_id);
+    if (owner) {
+      let cur = owner;
+      const seen = new Set();
+      while (cur && cur.parent_id && !seen.has(cur.id)) {
+        seen.add(cur.id);
+        const parent = await getUserById(cur.parent_id);
+        if (!parent) break;
+        if (parent.role === 'agent' || parent.role === 'admin') {
+          const hasSettlement = await getDoc('settlements', `${parent.id}_${period}`);
+          if (hasSettlement) {
+            const rate = parent.role === 'admin'
+              ? Math.max(0, (parent.commission_pct || 0) - (cur.commission_pct || 0))
+              : (parent.commission_pct || 0);
+            const amount = -Math.round(deltaGgr * rate / 100);
+            if (amount !== 0) {
+              await addDoc('commission_entries', {
+                agent_id: parent.id, period, source_bet_id: bet.id, ggr: deltaGgr,
+                rate, amount, kind: 'reversal',
+                note: `Correction of bet ${bet.id}: ${reason}`, created_at: nowIso(),
+              });
+            }
           }
         }
+        cur = parent;
+        if (parent.role === 'admin') break;
       }
-      cur = parent;
-      if (parent.role === 'admin') break;
     }
   }
-  logAdmin(admin, 'bet.correct', `${bet.id} ${bet.status} -> ${newStatus} delta=${delta} — ${reason}`);
-  const fresh = db.prepare('SELECT * FROM bets WHERE id = ?').get(bet.id);
+  await logAdmin(admin, 'bet.correct', `${bet.id} ${bet.status} -> ${newStatus} delta=${delta} — ${reason}`);
+  const fresh = await getDoc('bets', bet.id);
   return send(res, 200, { bet: betRow(fresh), delta });
 });
 
@@ -1914,7 +2034,7 @@ route('GET', '/sports/events', (req, res) => {
   //   hasFreshScraped — a scraped snapshot exists and is <= 60s old
   //   hasFancy        — that snapshot carries >= 1 fancy row
   // LIVE PATH (1 Dec 2026): rows come from the in-memory mirror, never
-  // from Turso — a slow DB must never stop this endpoint answering.
+  // from Firestore — a slow DB must never stop this endpoint answering.
   const out = [];
   for (const ev of liveStore.allEvents()) {
     if (!isTodayPkt(ev.startTime) && ev.status !== 'live') continue;
@@ -1952,9 +2072,11 @@ route('GET', '/sports/events/:eventId', (req, res, params) => {
 // the positions endpoint (B-8) and the admin panel still need. Bets
 // placed before the deletion keep settling through the normal paths.
 
-route('GET', '/bets', (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
-  const rows = db.prepare('SELECT * FROM bets WHERE user_id = ? ORDER BY created_at DESC').all(user.id);
+route('GET', '/bets', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
+  const rows = await queryRows('bets', {
+    filters: [['userId', '==', user.id]], orderBy: ['createdAt', 'desc'],
+  });
   return send(res, 200, rows.map(betRow));
 });
 
@@ -2015,7 +2137,7 @@ route('GET', '/bets', (req, res) => {
 // the book liquid (is_bot accounts) — priced from the fresh scraped
 // snapshot only (B-3).
 route('POST', '/exchange/offer', async (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+  const user = await requireUser(req, res); if (!user) return;
   const b = await readBody(req);
   const started = process.hrtime.bigint();
   const latencyMs = () => Number(process.hrtime.bigint() - started) / 1e6;
@@ -2030,7 +2152,7 @@ route('POST', '/exchange/offer', async (req, res) => {
   }
   const fingerprint = idemKey ? verifyService.requestFingerprint(user.id, b) : null;
   if (idemKey) {
-    const prior = verifyService.findReplay(db, user.id, idemKey);
+    const prior = await verifyService.findReplay(db, user.id, idemKey);
     if (prior) {
       if (prior.request_fingerprint && prior.request_fingerprint !== fingerprint) {
         return send(res, 409, { error: 'Idempotency-Key already used with a different request', code: 'IDEMPOTENCY_CONFLICT' });
@@ -2048,16 +2170,16 @@ route('POST', '/exchange/offer', async (req, res) => {
   // Exactly one verification_log row per placement attempt (CBVS audit):
   // a claimed idempotency row is updated in place, otherwise a fresh
   // row is inserted. Best-effort — logging never fails the bet.
-  const finishAudit = (result, reasonCode, receipt, responseStatus, responseBody) => {
+  const finishAudit = async (result, reasonCode, receipt, responseStatus, responseBody) => {
     const lat = latencyMs();
     verifyService.noteOutcome(result, lat, result === 'VERIFIED' && v
       ? { eventId: v.eventId, market: v.market, selection: v.selection, side: v.side, odds: v.odds }
       : { reasonCode, eventId: v ? v.eventId : null });
     const responseJson = responseBody != null ? JSON.stringify(responseBody) : null;
     if (claimRowId) {
-      verifyService.updateVerificationOutcome(db, claimRowId, result, reasonCode, lat, responseStatus, responseJson);
+      await verifyService.updateVerificationOutcome(db, claimRowId, result, reasonCode, lat, responseStatus, responseJson);
     } else if (v) {
-      verifyService.recordVerification(db, {
+      await verifyService.recordVerification(db, {
         idempotencyKey: idemKey || null, userId: user.id,
         eventId: v.eventId, market: v.market, selection: v.selection, side: v.side, odds: v.odds,
         snapshotMatchKey: receipt ? receipt.snapshotMatchKey : null,
@@ -2069,32 +2191,33 @@ route('POST', '/exchange/offer', async (req, res) => {
   };
   try {
     // Input checks first (same 400s/404 as before — exchange.js).
-    v = exchange.validateOfferInput(db, liveStore, user, b);
+    v = await exchange.validateOfferInput(db, liveStore, user, b);
     // Then the fail-closed CBVS check (409s) — route layer. createOffer
     // re-verifies immediately before escrow (TOCTOU guard + bot path).
-    verifyService.verifyOffer(db, liveStore, v.ev, v.market, v.selection, v.side, v.odds);
+    await verifyService.verifyOffer(db, liveStore, v.ev, v.market, v.selection, v.side, v.odds);
     // Claim the idempotency key now that the request is valid (input
     // errors never claim a key, so a bad request can be retried).
     if (idemKey) {
-      const claim = verifyService.claimIdempotencyKey(db, user.id, idemKey, fingerprint, {
+      const claim = await verifyService.claimIdempotencyKey(db, user.id, idemKey, fingerprint, {
         eventId: v.eventId, market: v.market, selection: v.selection, side: v.side, odds: v.odds,
       });
       if (claim && claim.conflict) {
         return send(res, 409, { error: 'Duplicate request already in progress', code: 'IDEMPOTENCY_IN_FLIGHT' });
       }
       // A successful claim is the row id (string); a null claim means
-      // the audit DB is unavailable — proceed without a claim row.
+      // the audit store is unavailable — proceed without a claim row.
       claimRowId = typeof claim === 'string' ? claim : null;
     }
     // 1-SECOND BET PLACEMENT (owner 1 Dec 2026, 05:45): the bet path
-    // does ZERO live-path DB reads (event + scraped rate both come from
-    // the in-memory store above); the only Turso writes left are the
-    // durable bet records themselves (offer + escrow + pairs), which is
-    // what SAVE-ONLY-ON-BET requires. No slow poll, no snapshot read.
-    const { offer, pairs, verification } = exchange.createOffer(db, liveStore, changeBalance, user, b, {
+    // does ZERO live-path Firestore reads (event + scraped rate both
+    // come from the in-memory store above); the only Firestore writes
+    // left are the durable bet records themselves (offer + escrow +
+    // pairs), which is what SAVE-ONLY-ON-BET requires. No slow poll,
+    // no snapshot read.
+    const { offer, pairs, verification } = await exchange.createOffer(db, liveStore, changeBalance, user, b, {
       skipAudit: true, idempotencyKey: idemKey || null, requestFingerprint: fingerprint,
     });
-    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+    const fresh = await getUserById(user.id);
     const body = {
       offer, matchedPairs: pairs.length, pairs,
       balance: fresh.balance, currency: 'DEMO', virtual: true,
@@ -2105,20 +2228,20 @@ route('POST', '/exchange/offer', async (req, res) => {
         snapshotReceivedAt: verification.snapshotReceivedAt,
       },
     };
-    finishAudit('VERIFIED', null, verification, 201, body);
+    await finishAudit('VERIFIED', null, verification, 201, body);
     return send(res, 201, body);
   } catch (err) {
     if (err instanceof exchange.HttpError) {
       const body = { error: err.message, ...(err.code ? { code: err.code } : {}) };
       if (verifyService.isVerificationCode(err.code)) {
-        finishAudit('REJECTED', err.code, null, err.status, body);
+        await finishAudit('REJECTED', err.code, null, err.status, body);
       }
       return send(res, err.status, body);
     }
     // Non-verification failure (500): release the claim so the key is
     // reusable — a crash must never permanently block a retry.
     if (claimRowId) {
-      try { db.prepare('DELETE FROM verification_log WHERE id = ?').run(claimRowId); } catch { /* best-effort */ }
+      await verifyService.deleteVerificationRow(db, claimRowId);
     }
     throw err;
   }
@@ -2129,32 +2252,32 @@ route('POST', '/exchange/offer', async (req, res) => {
 // open bookmaker bets + matched exchange pairs (at PAIR odds) +
 // unmatched escrow reported separately. Optional ?eventId= filters to
 // one event (the Market page). Never includes another user's data.
-route('GET', '/exchange/positions', (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+route('GET', '/exchange/positions', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
   const eventId = queryParams(req).get('eventId') || undefined;
-  return send(res, 200, exchange.positionsForUser(db, user.id, eventId, liveStore));
+  return send(res, 200, await exchange.positionsForUser(db, user.id, eventId, liveStore));
 });
 
-route('GET', '/exchange/book/:eventId', (req, res, params) => {
+route('GET', '/exchange/book/:eventId', async (req, res, params) => {
   if (!params.eventId.startsWith('cbz-')) {
     return send(res, 404, { error: 'event not found (exchange covers real matches only)' });
   }
   const ev = liveStore.getEvent(params.eventId);
   if (!ev) return send(res, 404, { error: 'event not found' });
-  return send(res, 200, exchange.bookForEvent(db, ev, liveStore));
+  return send(res, 200, await exchange.bookForEvent(db, ev));
 });
 
-route('GET', '/exchange/my-offers', (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
-  return send(res, 200, exchange.listMyOffers(db, user.id, liveStore));
+route('GET', '/exchange/my-offers', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
+  return send(res, 200, await exchange.listMyOffers(db, user.id, liveStore));
 });
 
 route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
-  const user = requireUser(req, res); if (!user) return;
+  const user = await requireUser(req, res); if (!user) return;
   await readBody(req);
   try {
-    const result = exchange.cancelOffer(db, changeBalance, user, params.offerId);
-    const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+    const result = await exchange.cancelOffer(db, changeBalance, user, params.offerId);
+    const fresh = await getUserById(user.id);
     return send(res, 200, { ...result, balance: fresh.balance, currency: 'DEMO', virtual: true });
   } catch (err) {
     if (err instanceof exchange.HttpError) {
@@ -2171,7 +2294,7 @@ route('POST', '/exchange/cancel/:offerId', async (req, res, params) => {
 // and pays out exchange pairs — it must never be callable without an
 // admin login. Previously it had no auth at all.
 route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const ev = liveStore.getEvent(String(params.eventId || ''));
   if (!ev) return send(res, 404, { error: 'event not found' });
@@ -2184,9 +2307,9 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
     return send(res, 400, { error: 'homeScore and awayScore are required' });
   }
   const winner = homeScore > awayScore ? ev.home : homeScore < awayScore ? ev.away : 'Draw';
-  const settled = settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
+  const settled = await settleEvent(db, changeBalance, ev, winner, { homeScore, awayScore, winner });
   liveStore.markFinished(ev.id, { homeScore, awayScore, winner });
-  logAdmin(admin, 'demo.settle', { eventId: ev.id, winner, homeScore, awayScore });
+  await logAdmin(admin, 'demo.settle', { eventId: ev.id, winner, homeScore, awayScore });
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled });
 });
 
@@ -2202,25 +2325,23 @@ route('POST', '/demo/events/:eventId/result', async (req, res, params) => {
 // hardened API — the key only keeps random POSTs out.
 //
 // LIVE PATH (1 Dec 2026, owner order): snapshots live ONLY in the
-// in-memory store (server/liveStore.js). NO Turso write happens here —
-// the old INSERT INTO scraped_rates went through the blocking libSQL
-// facade and made scraper pushes abort while the backend hung (~30s
-// responses, 1 Dec 2026 outage). Ingest is now: validate → memory →
-// broadcast → 200, in milliseconds. The fancy settle sweep runs ASYNC
-// afterwards (setImmediate) and can never delay the response or the
-// broadcast. Live rate snapshots are NEVER persisted (SAVE-ONLY-ON-BET).
+// in-memory store (server/liveStore.js). NO Firestore write happens
+// here — ingest is: validate → memory → broadcast → 200, in
+// milliseconds. The fancy settle sweep runs ASYNC afterwards
+// (setImmediate) and can never delay the response or the broadcast.
+// Live rate snapshots are NEVER persisted (SAVE-ONLY-ON-BET).
 // ---- CBVS admin endpoints (Slice 1, master admin only) -------------
 // Central Bet Verification Service monitoring: health, audit log,
 // pause/resume, and scraper feed status. All four routes are master
 // admin only (requireAdmin, role 'admin'); agents get 403. Reads are
 // cheap (in-memory metrics + indexed verification_log queries) and
 // never touch the live snapshot path.
-route('GET', '/admin/verify/health', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+route('GET', '/admin/verify/health', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const m = verifyService.getMetrics();
   return send(res, 200, {
     ok: true,
-    paused: verifyService.verifyPaused(db),
+    paused: await verifyService.verifyPaused(),
     service: 'cbvs',
     uptimeSec: Math.floor(process.uptime()),
     lastVerificationAt: m.lastVerifiedAt || null,
@@ -2234,51 +2355,50 @@ route('GET', '/admin/verify/health', (req, res) => {
   });
 });
 
-route('GET', '/admin/verify/logs', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+route('GET', '/admin/verify/logs', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const q = new URL(req.url, 'http://localhost').searchParams;
   const limit = Math.min(Math.max(parseInt(q.get('limit') || '50', 10) || 50, 1), 200);
   const offset = Math.max(parseInt(q.get('offset') || '0', 10) || 0, 0);
-  const where = [];
-  const args = [];
+  const filters = [];
   const result = (q.get('result') || '').trim().toUpperCase();
   if (result === 'VERIFIED' || result === 'REJECTED' || result === 'PENDING') {
-    where.push('result = ?'); args.push(result);
+    filters.push(['result', '==', result]);
   }
   const reason = (q.get('reason') || '').trim().toUpperCase();
-  if (reason) { where.push('reason_code = ?'); args.push(reason); }
+  if (reason) filters.push(['reasonCode', '==', reason]);
   const eventId = (q.get('eventId') || '').trim();
-  if (eventId) { where.push('event_id = ?'); args.push(eventId); }
+  if (eventId) filters.push(['eventId', '==', eventId]);
   const userId = (q.get('userId') || '').trim();
-  if (userId) { where.push('user_id = ?'); args.push(userId); }
-  const clause = where.length ? 'WHERE ' + where.join(' AND ') : '';
-  const total = db.prepare(`SELECT COUNT(*) c FROM verification_log ${clause}`).get(...args).c;
-  const rows = db.prepare(
-    `SELECT * FROM verification_log ${clause} ORDER BY created_at DESC LIMIT ? OFFSET ?`
-  ).all(...args, limit, offset);
-  return send(res, 200, { ok: true, total, limit, offset, logs: rows });
+  if (userId) filters.push(['userId', '==', userId]);
+  const total = await countRows('verification_log', { filters });
+  const rows = await queryRows('verification_log', {
+    filters, orderBy: ['createdAt', 'desc'], limit: limit + offset,
+  });
+  // Firestore has no OFFSET — fetch limit+offset rows and page in
+  // memory (bounded by the limit; the log is an audit view, not a hot path).
+  const page = rows.slice(offset, offset + limit);
+  return send(res, 200, { ok: true, total, limit, offset, logs: page });
 });
 
 route('POST', '/admin/verify/suspend', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   await readBody(req).catch(() => null);
-  db.prepare("UPDATE admin_settings SET value = '1' WHERE key = 'verify_paused'").run();
-  invalidateSettingsCache(); // cached getSettings() must see the pause at once
-  logAdmin(admin, 'verify.suspend', 'Verification paused — all offers 409 VERIFICATION_PAUSED');
+  await writeSetting('verify_paused', 1);
+  await logAdmin(admin, 'verify.suspend', 'Verification paused — all offers 409 VERIFICATION_PAUSED');
   return send(res, 200, { ok: true, verifyPaused: true });
 });
 
 route('POST', '/admin/verify/resume', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const admin = await requireAdmin(req, res); if (!admin) return;
   await readBody(req).catch(() => null);
-  db.prepare("UPDATE admin_settings SET value = '0' WHERE key = 'verify_paused'").run();
-  invalidateSettingsCache(); // cached getSettings() must see the resume at once
-  logAdmin(admin, 'verify.resume', 'Verification resumed');
+  await writeSetting('verify_paused', 0);
+  await logAdmin(admin, 'verify.resume', 'Verification resumed');
   return send(res, 200, { ok: true, verifyPaused: false });
 });
 
-route('GET', '/admin/verify/scraper', (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+route('GET', '/admin/verify/scraper', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const m = verifyService.getMetrics();
   const feed = verifyService.verifyScraperFeed(liveStore);
   return send(res, 200, {
@@ -2412,22 +2532,19 @@ route('POST', '/api/scraped-rates', async (req, res) => {
     b.fancy = cleaned.rows;
     verifyService.notePhantomRowsDropped(cleaned.dropped);
   }
-  // MEMORY ONLY — no DB write on this path (see header above). The
+  // MEMORY ONLY — no Firestore write on this path (see header above). The
   // snapshot lands in the store, is broadcast to every WebSocket
   // client FIRST, and only then does the fancy settle sweep run async.
-  // A slow or dead Turso can never make this push abort or time out.
+  // A slow or dead Firestore can never make this push abort or time out.
   const stored = liveStore.ingestSnapshot(b);
   if (livePush) livePush.broadcast(stored);
   // Fancy settle sweep (B-5): a fresh snapshot that marks a fancy row
   // settled (result !== null) closes the open fancy bets on that row.
-  // ASYNC on purpose — a sweep failure (or a slow Turso write) must
+  // ASYNC on purpose — a sweep failure (or a slow Firestore write) must
   // never delay the response or the broadcast above.
   setImmediate(() => {
-    try {
-      exchange.settleFancyFromSnapshot(db, liveStore, changeBalance, b);
-    } catch (err) {
-      console.error('[scraped-rates] fancy settle sweep failed:', err.message);
-    }
+    exchange.settleFancyFromSnapshot(db, liveStore, changeBalance, b)
+      .catch((err) => console.error('[scraped-rates] fancy settle sweep failed:', err.message));
   });
   return send(res, 200, {
     ok: true, matchKey, receivedAt: now,
@@ -2542,24 +2659,31 @@ route('POST', '/sportsbook/callback/open', async (req, res) => {
 // ---- dashboard extras (frontend endpoints)
 route('GET', '/dashboard/selectCategory', (req, res) => send(res, 200, CATEGORIES));
 route('POST', '/dashboard/setFreeBonus', async (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+  const user = await requireUser(req, res); if (!user) return;
   const b = await readBody(req);
   const value = Math.max(0, Math.floor(Number(b.value) || 0));
-  db.prepare('UPDATE users SET free_bonus = ? WHERE id = ?').run(value, user.id);
+  await updateDoc('users', user.id, { free_bonus: value });
   return send(res, 200, { value, currency: 'DEMO', virtual: true });
 });
-route('GET', '/dashboard/getFreeBonus', (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+route('GET', '/dashboard/getFreeBonus', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
   return send(res, 200, { value: user.free_bonus, currency: 'DEMO', virtual: true });
 });
 route('POST', '/dashboard/favoriteSet', async (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+  const user = await requireUser(req, res); if (!user) return;
   const b = await readBody(req);
-  db.prepare('INSERT OR IGNORE INTO favorites (user_id, game_id) VALUES (?,?)').run(user.id, String(b.gameId));
+  // Model spec §2.4: favourites live in the `users/{userId}/favorites`
+  // subcollection (doc ID = gameId), so the Security Rules inherit the
+  // user-doc ownership check. No casino games exist any more (B-10),
+  // so this is a no-op store; favoriteGet still returns [].
+  await db.collection('users').doc(user.id).collection('favorites')
+    .doc(String(b.gameId)).set({
+      userId: user.id, gameId: String(b.gameId), createdAt: new Date(),
+    }, { merge: true });
   return send(res, 200, { success: true });
 });
 route('POST', '/dashboard/favoriteGet', async (req, res) => {
-  const user = requireUser(req, res); if (!user) return;
+  const user = await requireUser(req, res); if (!user) return;
   await readBody(req);
   // No casino games exist any more (B-10): favourites resolve to nothing.
   return send(res, 200, []);
@@ -2605,17 +2729,21 @@ const server = http.createServer(async (req, res) => {
 // broadcast the moment it lands, and a new client gets the latest
 // snapshots on connect. Same HTTP port — no extra listener, no extra
 // deploy. The 5s poll in the frontend stays as the fallback.
-// The welcome snapshot list comes from the in-memory store (never Turso).
+// The welcome snapshot list comes from the in-memory store (never Firestore).
 const livePush = attachLivePush(server, () => liveStore.latestSnapshots());
 
 if (require.main === module) {
   server.listen(PORT, () => {
-    console.log(`Sahara backend listening on http://localhost:${PORT}`);
+    console.log(`Sahara backend listening on http://localhost:${PORT} (dbMode=${dbMode})`);
     // CBVS Slice 1 — fail-closed secrets: LOUD boot warnings when a
     // publicly-known dev fallback is in use. A default JWT secret
     // means anyone can forge admin tokens; a default scraper key
     // means anyone can inject fake rates (and in SAHARA_REAL=1 the
     // ingest route refuses default-key pushes outright).
+    // NOTE (Phase 3): the JWT secret is transitional only — the legacy
+    // login fallback. It disappears when the auth migration (Option
+    // A/B/C, owner decision) lands. Firestore credentials are NOT
+    // optional: firestore.js refuses to start without them.
     if (JWT_SECRET_IS_DEFAULT) {
       console.error('[SECURITY] JWT_SECRET is NOT set — using the publicly-known dev fallback. Set JWT_SECRET (or SAHARA_JWT_SECRET) in production.');
     }

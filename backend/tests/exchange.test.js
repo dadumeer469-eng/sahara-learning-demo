@@ -6,62 +6,20 @@
 // ingest path as production, driven with fabricated payloads.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-exch-')), 'test.db');
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const { queryRows } = require('../server/firestore');
 const { refreshBotLiquidity } = require('../server/exchange');
+const {
+  seedBase, changeBalance, makeIngest, fakeRealPayload, makeCall, getUser,
+} = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
-// Fabricated Crex-shaped payload (same `state`/`status` options as before:
-// Preview / Complete, with `status` the result text for finished matches).
-const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real Beta' }) => ({
-  topMatches: {
-    [String(matchId)]: {
-      b: 'T1', c: 'T2', d: state === 'Complete' ? 2 : 1, e: '1', f: 0, fo: 'T20',
-      g: '', h: '', i: '', j: null, k: null, l: null, m: null,
-      n: state === 'Preview' ? 0 : state === 'In Progress' ? 4 : 8,
-      n1: 0, oi: '1', or: 0, q: 'S1',
-      res: state === 'Complete' ? status : null,
-      a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: Date.now(), v: 'V1',
-    },
-  },
-  mapping: {
-    t: [
-      { f_key: 'T1', n: t1, sn: 'RAL' },
-      { f_key: 'T2', n: t2, sn: 'RBE' },
-    ],
-    s: [{ f_key: 'S1', n: 'Fabricated Series (test)', sn: 'FAB' }],
-    v: [{ f_key: 'V1', n: 'Test Oval, Testville' }],
-    p: [], u: [],
-  },
-});
+const ingest = makeIngest(liveStore);
 
 let base;
 const tokens = {};
 let adminToken;
-const call = async (method, p, body, auth, key) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}), ...(key ? { 'X-Scraper-Key': key } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 // POST /exchange/offer is fail-closed against the scraped reference
 // rates (route-layer check in server/index.js): an offer is accepted
 // only while a FRESH scraped snapshot exists for the match and the
@@ -83,7 +41,7 @@ const scrapedSnapshot = (alphaBack, alphaLay, betaBack, betaLay) => ({
   },
 });
 const seedScraped = async (aBack, aLay, bBack, bLay) => {
-  const r = await call('POST', '/api/scraped-rates', scrapedSnapshot(aBack, aLay, bBack, bLay), null, 'sahara-demo-scraper-key');
+  const r = await call('POST', '/api/scraped-rates', scrapedSnapshot(aBack, aLay, bBack, bLay), null, { 'X-Scraper-Key': 'sahara-demo-scraper-key' });
   assert.equal(r.status, 200, `seed scraped snapshot: ${JSON.stringify(r.data)}`);
 };
 // Public registration is disabled — test users are created by the admin
@@ -102,9 +60,10 @@ const adminCreateToken = async (email) => {
   return login.data.accessToken;
 };
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
-  ingest(fakeRealPayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
   await seedScraped(2.0, 2.0, 2.0, 2.0);
   for (const name of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h']) {
     tokens[name] = await adminCreateToken(`${name}@example.com`);
@@ -114,6 +73,11 @@ after(() => server.close());
 
 const wallet = async (t) => (await call('GET', '/wallet', null, t)).data.balance;
 const EV = 'cbz-990001';
+// Resting-offer counts filter by status in JS: a single-field
+// (eventId) Firestore query needs no composite index.
+const restingCount = async (eventId) => (await queryRows('exchange_offers', {
+  filters: [['eventId', '==', eventId]],
+})).filter((o) => o.status === 'open' || o.status === 'partially_matched').length;
 
 test('back offer locks stake as escrow and rests in the book', async () => {
   const r = await call('POST', '/exchange/offer',
@@ -142,7 +106,8 @@ test('lay offer locks liability and fully matches the resting back at its price'
   assert.equal(r.data.matchedPairs, 1);
   assert.equal(r.data.offer.status, 'matched');
   assert.equal(r.data.offer.sizeMatched, 500);
-  const pair = db.prepare('SELECT * FROM exchange_pairs WHERE event_id = ?').get(EV);
+  const pairs = await queryRows('exchange_pairs', { filters: [['eventId', '==', EV]] });
+  const pair = pairs[0];
   assert.equal(pair.odds, 2.0);
   assert.equal(pair.stake, 500);
   assert.equal(pair.liability, 500);
@@ -164,9 +129,9 @@ test('price improvement: taker lay matched at resting back odds, excess liabilit
   assert.equal(d.data.matchedPairs, 1);
   // D reserved round(300*1.0)=300 liability, pair needs round(300*0.8)=240 -> 60 refunded.
   assert.equal(d.data.balance, 5000 - 300 + 60);
-  const pair = db.prepare(
-    "SELECT * FROM exchange_pairs WHERE event_id = ? AND backer_id = (SELECT id FROM users WHERE email = 'c@example.com')",
-  ).get(EV);
+  const cUser = await getUser('c@example.com');
+  const pairs = await queryRows('exchange_pairs', { filters: [['eventId', '==', EV]] });
+  const pair = pairs.find((p) => p.backer_id === cUser.id);
   assert.equal(pair.odds, 1.8);
   assert.equal(pair.liability, 240);
 });
@@ -213,7 +178,7 @@ test('offer validation rejects bad prices, stakes, selections and strangers', as
 });
 
 test('settlement: matched pairs pay the pot to the winning side', async () => {
-  ingest(fakeRealPayload({ matchId: 990001, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
+  await ingest(fakeRealPayload({ matchId: 990001, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
   // Pair 1: A backed Alpha (won) -> pot 500 + 500 = 1000 on top of 4500.
   assert.equal(await wallet(tokens.a), 5500);
   // B laid Alpha (lost) -> nothing back.
@@ -225,14 +190,14 @@ test('settlement: matched pairs pay the pot to the winning side', async () => {
   // Pair 3: E backed Beta (lost) -> nothing; F laid Beta (won) -> pot 400 + 400 = 800.
   assert.equal(await wallet(tokens.e), 4600);
   assert.equal(await wallet(tokens.f), 5400);
-  const open = db.prepare("SELECT COUNT(*) AS n FROM exchange_pairs WHERE status = 'open'").get();
-  assert.equal(open.n, 0);
+  const open = await queryRows('exchange_pairs', { filters: [['status', '==', 'open']] });
+  assert.equal(open.length, 0);
   const book = await call('GET', `/exchange/book/${EV}`);
   assert.equal(book.data.totalMatched, 1200); // volume is history — survives settlement
 });
 
 test('void match refunds both sides of a matched pair in full', async () => {
-  ingest(fakeRealPayload({ matchId: 990002, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990002, state: 'Preview', status: 'Match starts soon' }));
   // The price-improvement test left the snapshot at Alpha back 1.8;
   // this test offers at 2.0, so re-seed the 2.0 prices first.
   await seedScraped(2.0, 2.0, 2.0, 2.0);
@@ -244,20 +209,20 @@ test('void match refunds both sides of a matched pair in full', async () => {
     { eventId: ev2, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 200 }, tokens.h);
   assert.equal(h.data.balance, 4800);
   assert.equal(h.data.matchedPairs, 1);
-  ingest(fakeRealPayload({ matchId: 990002, state: 'Complete', status: 'Match abandoned due to rain' }));
+  await ingest(fakeRealPayload({ matchId: 990002, state: 'Complete', status: 'Match abandoned due to rain' }));
   assert.equal(await wallet(tokens.g), 5000); // stake refunded
   assert.equal(await wallet(tokens.h), 5000); // liability refunded
-  const pair = db.prepare('SELECT * FROM exchange_pairs WHERE event_id = ?').get(ev2);
-  assert.equal(pair.status, 'refunded');
+  const pairs = await queryRows('exchange_pairs', { filters: [['eventId', '==', ev2]] });
+  assert.equal(pairs[0].status, 'refunded');
 });
 
 test('liquidity bots price from the scraped snapshot and never match each other', async () => {
-  ingest(fakeRealPayload({ matchId: 990003, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990003, state: 'Preview', status: 'Match starts soon' }));
   const ev3 = 'cbz-990003';
   await seedScraped(2.0, 2.0, 2.0, 2.0);
-  const bots = db.prepare('SELECT * FROM users WHERE is_bot = 1').all();
+  const bots = await queryRows('users', { filters: [['isBot', '==', true]] });
   assert.equal(bots.length, 2);
-  const r1 = refreshBotLiquidity(db, liveStore, changeBalance);
+  const r1 = await refreshBotLiquidity(null, liveStore, changeBalance);
   assert.ok(r1.posted >= 4, `expected >= 4 bot offers, got ${r1.posted}`);
   const book = await call('GET', `/exchange/book/${ev3}`);
   for (const sel of ['Real Alpha', 'Real Beta']) {
@@ -269,23 +234,17 @@ test('liquidity bots price from the scraped snapshot and never match each other'
   }
   // The two bots' prices straddle the model odds, so without the
   // bot-vs-bot exclusion they would have filled each other instantly.
-  const botPairs = db.prepare(`
-    SELECT COUNT(*) AS n FROM exchange_pairs p
-    JOIN users bu ON bu.id = p.backer_id JOIN users lu ON lu.id = p.layer_id
-    WHERE bu.is_bot = 1 AND lu.is_bot = 1
-  `).get();
-  assert.equal(botPairs.n, 0);
+  const botIds = new Set(bots.map((b) => b.id));
+  const allPairs = await queryRows('exchange_pairs');
+  const botPairs = allPairs.filter((p) => botIds.has(p.backer_id) && botIds.has(p.layer_id));
+  assert.equal(botPairs.length, 0);
   // A second refresh replaces the resting offers instead of piling up.
-  const restingBefore = db.prepare(
-    "SELECT COUNT(*) AS n FROM exchange_offers WHERE event_id = ? AND status IN ('open','partially_matched')",
-  ).get(ev3).n;
-  refreshBotLiquidity(db, liveStore, changeBalance);
-  const restingAfter = db.prepare(
-    "SELECT COUNT(*) AS n FROM exchange_offers WHERE event_id = ? AND status IN ('open','partially_matched')",
-  ).get(ev3).n;
+  const restingBefore = await restingCount(ev3);
+  await refreshBotLiquidity(null, liveStore, changeBalance);
+  const restingAfter = await restingCount(ev3);
   assert.equal(restingAfter, restingBefore);
   for (const bot of bots) {
-    const fresh = db.prepare('SELECT balance FROM users WHERE id = ?').get(bot.id);
+    const fresh = (await queryRows('users', { filters: [['isBot', '==', true]] })).find((u) => u.id === bot.id);
     assert.ok(fresh.balance >= 0, 'bot balance never negative');
   }
 });
@@ -296,25 +255,23 @@ test('liquidity bots price from the scraped snapshot and never match each other'
 // sequential Turso round-trips that froze the whole server). A price
 // move must still re-price the affected selections.
 test('bot refresh at unchanged prices posts/cancels nothing; a price move re-prices', async () => {
-  ingest(fakeRealPayload({ matchId: 990006, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990006, state: 'Preview', status: 'Match starts soon' }));
   const ev6 = 'cbz-990006';
   await seedScraped(2.0, 2.0, 2.0, 2.0);
-  const first = refreshBotLiquidity(db, liveStore, changeBalance);
+  const first = await refreshBotLiquidity(null, liveStore, changeBalance);
   assert.ok(first.posted >= 4, `expected >= 4 bot offers, got ${first.posted}`);
-  const resting = () => db.prepare(
-    "SELECT COUNT(*) AS n FROM exchange_offers WHERE event_id = ? AND status IN ('open','partially_matched')",
-  ).get(ev6).n;
-  const balances = () => db.prepare('SELECT COALESCE(SUM(balance), 0) s FROM users WHERE is_bot = 1').get().s;
-  const restingBefore = resting();
-  const balancesBefore = balances();
-  const second = refreshBotLiquidity(db, liveStore, changeBalance);
+  const balances = async () => (await queryRows('users', { filters: [['isBot', '==', true]] }))
+    .reduce((s, u) => s + u.balance, 0);
+  const restingBefore = await restingCount(ev6);
+  const balancesBefore = await balances();
+  const second = await refreshBotLiquidity(null, liveStore, changeBalance);
   assert.equal(second.posted, 0, 'unchanged prices: no re-posts');
   assert.equal(second.refreshed, 0, 'unchanged prices: no cancels');
-  assert.equal(resting(), restingBefore, 'resting offers untouched');
-  assert.equal(balances(), balancesBefore, 'no escrow moved');
+  assert.equal(await restingCount(ev6), restingBefore, 'resting offers untouched');
+  assert.equal(await balances(), balancesBefore, 'no escrow moved');
   // The scraped price moves: the bots must re-price to the new price.
   await seedScraped(2.5, 2.5, 2.5, 2.5);
-  const third = refreshBotLiquidity(db, liveStore, changeBalance);
+  const third = await refreshBotLiquidity(null, liveStore, changeBalance);
   assert.ok(third.posted >= 4, `expected re-posts after a price move, got ${third.posted}`);
   const book = await call('GET', `/exchange/book/${ev6}`);
   assert.equal(book.data.book['Real Alpha'].availableToBack[0].odds, 2.5);
@@ -322,14 +279,14 @@ test('bot refresh at unchanged prices posts/cancels nothing; a price move re-pri
 });
 
 test('bots post nothing without a fresh snapshot (no scraped rate = no show)', async () => {
-  ingest(fakeRealPayload({ matchId: 990005, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990005, state: 'Preview', status: 'Match starts soon' }));
   liveStore.clearSnapshots();
-  const r = refreshBotLiquidity(db, liveStore, changeBalance);
+  const r = await refreshBotLiquidity(null, liveStore, changeBalance);
   assert.equal(r.posted, 0);
 });
 
 test('matching re-validates the resting price — a stale resting offer never fills', async () => {
-  ingest(fakeRealPayload({ matchId: 990004, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990004, state: 'Preview', status: 'Match starts soon' }));
   const ev4 = 'cbz-990004';
   // A backs Real Alpha @2.0 while the scraped price is 2.0 -> rests.
   await seedScraped(2.0, 2.0, 2.0, 2.0);

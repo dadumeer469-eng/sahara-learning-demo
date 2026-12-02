@@ -16,11 +16,10 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const { seedBase } = require('./helpers');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-slice2-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, liveStore } = require('../server/index');
 
@@ -65,6 +64,7 @@ const snap = (overrides = {}) => ({
 });
 
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
   const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
@@ -240,8 +240,11 @@ test('Slice 2 flags heartbeat: default key -> 403 in real mode (separate server,
   const m = indexSrc.match(/SCRAPER_KEY\s*=\s*process\.env\.SCRAPER_KEY\s*\|\|\s*'([^']+)'/);
   assert.ok(m, 'default SCRAPER_KEY fallback found in server source');
   const defaultKey = m[1];
-  const childDb = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-slice2-child-')), 'test.db');
-  const env = { ...process.env, SAHARA_REAL: '1', SAHARA_DB: childDb };
+  // The child shares the parent's environment (incl. the Firestore
+  // service-account key) — it just boots a second server with NO
+  // SCRAPER_KEY set and SAHARA_REAL=1. Its live store is in-memory, so
+  // it never touches the shared Firestore data.
+  const env = { ...process.env, SAHARA_REAL: '1' };
   delete env.SCRAPER_KEY;
   const child = spawn(process.execPath, ['-e',
     "const {server}=require('./server/index');"

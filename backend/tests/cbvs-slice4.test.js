@@ -19,28 +19,18 @@
 //     by the no-snapshot + stale-snapshot tests mapped in the report.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
+const { spawn } = require('node:child_process');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-cbvs4-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
 const verifyService = require('../server/verifyService');
-const exchange = require('../server/exchange');
-const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const { writeSetting } = require('../server/settings');
+const { signToken } = require('../server/auth');
+const {
+  seedBase, makeIngest, makeCall, getUser,
+} = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
+const ingest = makeIngest(liveStore);
 const fakeRealPayload = ({ matchId, state, status, t1 = 'Abu Dhabi Knight Riders', t2 = 'MI Emirates' }) => ({
   topMatches: {
     [String(matchId)]: {
@@ -68,20 +58,9 @@ let base;
 let adminToken;
 let token;
 let bettorId;
-const call = async (method, p, body, auth, extraHeaders) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(auth ? { Authorization: auth } : {}),
-      ...(extraHeaders || {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 const offer = (body, headers) => call('POST', '/exchange/offer', body, token, headers);
-const balanceOf = (email) => db.prepare('SELECT balance FROM users WHERE email = ?').get(email).balance;
+const balanceOf = async (email) => (await getUser(email)).balance;
 
 const sampleSnapshot = (overrides = {}) => ({
   source: 'wbhbhks5x3.xyz',
@@ -110,9 +89,10 @@ const postSnapshot = async (snap) => {
 
 const EV = 'cbz-990401';
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
-  ingest(fakeRealPayload({ matchId: 990401, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990401, state: 'Preview', status: 'Match starts soon' }));
   const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
   assert.equal(adminLogin.status, 200);
   adminToken = adminLogin.data.accessToken;
@@ -212,16 +192,16 @@ test('Slice 4 fail-closed: verifyOffer throws 409 for no/stale/suspended snapsho
   assert.ok(ev, 'event exists in the store');
   // No snapshot at all.
   liveStore.clearSnapshots();
-  assert.throws(
-    () => verifyService.verifyOffer(db, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
+  await assert.rejects(
+    verifyService.verifyOffer(null, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
     (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
     'no snapshot -> RATE_UNAVAILABLE');
   // Stale snapshot (>60s).
   await postSnapshot(sampleSnapshot());
   const old = new Date(Date.now() - 120 * 1000).toISOString();
   assert.ok(liveStore._setReceivedAt('abu-dhabi-knight-riders-vs-mi-emirates', old));
-  assert.throws(
-    () => verifyService.verifyOffer(db, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
+  await assert.rejects(
+    verifyService.verifyOffer(null, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
     (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
     'stale snapshot -> RATE_UNAVAILABLE');
   // Suspended selection.
@@ -234,14 +214,14 @@ test('Slice 4 fail-closed: verifyOffer throws 409 for no/stale/suspended snapsho
       ],
     },
   }));
-  assert.throws(
-    () => verifyService.verifyOffer(db, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
+  await assert.rejects(
+    verifyService.verifyOffer(null, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
     (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
     'suspended selection -> RATE_UNAVAILABLE');
   // Snapshot-level ballRunning flag also fails closed.
   await postSnapshot(sampleSnapshot({ ballRunning: true }));
-  assert.throws(
-    () => verifyService.verifyOffer(db, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
+  await assert.rejects(
+    verifyService.verifyOffer(null, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
     (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
     'ball-running snapshot -> RATE_UNAVAILABLE');
   await postSnapshot(sampleSnapshot());
@@ -249,53 +229,113 @@ test('Slice 4 fail-closed: verifyOffer throws 409 for no/stale/suspended snapsho
 
 // --- admin pause switch, code-level only (no endpoint calls) --------------
 test('Slice 4 pause: admin_settings verify_paused=1 -> 409 VERIFICATION_PAUSED; 0 restores betting', async () => {
-  const setPaused = (v) => db.prepare("UPDATE admin_settings SET value = ? WHERE key = 'verify_paused'").run(String(v));
+  const setPaused = (v) => writeSetting('verify_paused', String(v));
   try {
-    assert.equal(verifyService.verifyPaused(db), false, 'starts unpaused');
-    setPaused(1);
-    assert.equal(verifyService.verifyPaused(db), true, 'flag reads as paused');
+    assert.equal(await verifyService.verifyPaused(), false, 'starts unpaused');
+    await setPaused(1);
+    assert.equal(await verifyService.verifyPaused(), true, 'flag reads as paused');
     const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
     assert.equal(r.status, 409);
     assert.equal(r.data.code, 'VERIFICATION_PAUSED');
   } finally {
-    setPaused(0);
+    await setPaused(0);
   }
-  assert.equal(verifyService.verifyPaused(db), false, 'flag restored to unpaused');
+  assert.equal(await verifyService.verifyPaused(), false, 'flag restored to unpaused');
   const ok = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(ok.status, 201, JSON.stringify(ok.data));
 });
 
 // --- DB failure mid-offer -> 500, never a false success --------------------
-test('Slice 4 DB failure: escrow write fails -> 500, no escrow, no offer, retry works', async () => {
+// The old test monkeypatched db.prepare to simulate the outage. There is
+// no db.prepare any more: the outage is simulated for real — a child
+// server process whose Firestore host points at a dead port
+// (FIRESTORE_EMULATOR_HOST=127.0.0.1:9). The child boots (no Firestore
+// use at boot), the live feed keeps serving, and offers fail closed
+// with 500 instead of a false success. A second child on the real
+// Firestore proves the path comes back: login works and an offer with
+// no snapshot reaches verification (409 RATE_UNAVAILABLE).
+// (An earlier draft pointed the second child at a local emulator on
+// 127.0.0.1:8081 — reverted: no emulator runs on this VM, the sandbox
+// blocks its gRPC transport (other_tcp: Deny), so that child could
+// never log in. The real project is the restore proof here.)
+async function startChildServer(extraEnv) {
+  const childEnv = { ...process.env, ...extraEnv };
+  if (!extraEnv.FIRESTORE_EMULATOR_HOST) delete childEnv.FIRESTORE_EMULATOR_HOST;
+  else delete childEnv.GOOGLE_APPLICATION_CREDENTIALS;
+  const child = spawn(process.execPath, ['-e',
+    `const { server } = require(${JSON.stringify(require.resolve('../server/index'))});` +
+    `server.listen(0, () => console.log('READY ' + server.address().port));`,
+  ], { cwd: __dirname, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr += d; });
+  const port = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`child never became ready; stderr: ${stderr.slice(-2000)}`)), 30000);
+    let out = '';
+    child.stdout.on('data', (d) => {
+      out += d;
+      const m = out.match(/READY (\d+)/);
+      if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+    });
+    child.on('exit', (code) => {
+      clearTimeout(timer);
+      reject(new Error(`child exited (${code}) before ready; stderr: ${stderr.slice(-2000)}`));
+    });
+  });
+  return { child, base: `http://127.0.0.1:${port}` };
+}
+const childCall = (childBase) => async (method, p, body, auth, extraHeaders) => {
+  const res = await fetch(childBase + p, {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(auth ? { Authorization: auth } : {}),
+      ...(extraHeaders || {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, data: await res.json().catch(() => ({})) };
+};
+
+test('Slice 4 DB failure: Firestore down -> offer 500s fail-closed, live feed still 200s; restore brings the path back', async () => {
   await postSnapshot(sampleSnapshot());
-  const beforeBal = balanceOf('bettor4@example.com');
-  const openBefore = db.prepare("SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ? AND status = 'open'").get(bettorId).c;
-  const originalPrepare = db.prepare.bind(db);
-  const failingPrepare = (sql, ...rest) => {
-    if (typeof sql === 'string' && /UPDATE users SET balance|INSERT INTO transactions|INSERT INTO exchange_offers/i.test(sql)) {
-      throw new Error('simulated DB failure (slice 4 test)');
-    }
-    return originalPrepare(sql, ...rest);
-  };
+  const beforeBal = await balanceOf('bettor4@example.com');
   const body = { eventId: EV, selection: 'MI Emirates', side: 'back', odds: 1.35, stake: 100 };
-  let r;
-  db.prepare = failingPrepare;
+  // Token signed locally (same default JWT secret as the child) for the
+  // seeded bettor — the child cannot log in while Firestore is down.
+  const childToken = signToken({ id: bettorId, email: 'bettor4@example.com', role: 'user' });
+
+  const down = await startChildServer({ FIRESTORE_EMULATOR_HOST: '127.0.0.1:9' });
   try {
-    r = await offer(body);
+    const downCall = childCall(down.base);
+    // Live feed keeps working with Firestore unavailable.
+    const live = await downCall('GET', '/sports/events');
+    assert.equal(live.status, 200, `live feed during outage: ${JSON.stringify(live.data)}`);
+    // The offer fails closed — 500 from the global handler, never a
+    // false 201, because the user lookup cannot reach Firestore.
+    const r = await downCall('POST', '/exchange/offer', body, childToken);
+    assert.equal(r.status, 500, JSON.stringify(r.data));
+    assert.match(r.data.error || '', /Server error/, 'global handler returns the 500');
   } finally {
-    db.prepare = originalPrepare;
+    down.child.kill();
   }
-  assert.equal(r.status, 500, JSON.stringify(r.data));
-  assert.match(r.data.error, /Server error/, 'global handler returns the 500');
-  assert.equal(balanceOf('bettor4@example.com'), beforeBal, 'no escrow taken on DB failure');
-  const openAfter = db.prepare("SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ? AND status = 'open'").get(bettorId).c;
-  assert.equal(openAfter, openBefore, 'no offer created on DB failure');
-  const verifiedRows = db.prepare(
-    "SELECT COUNT(*) c FROM verification_log WHERE user_id = ? AND result = 'VERIFIED' AND selection = ? AND odds = ? AND created_at >= datetime('now', '-5 minutes')"
-  ).get(bettorId, 'MI Emirates', 1.35).c;
-  assert.equal(verifiedRows, 0, 'no false VERIFIED audit row for the failed attempt');
-  // The failure was transient: the same request succeeds once the DB is back.
-  const retry = await offer(body);
-  assert.equal(retry.status, 201, JSON.stringify(retry.data));
-  assert.equal(balanceOf('bettor4@example.com'), beforeBal - 100, 'retry takes escrow exactly once');
+  // Nothing was taken or created while Firestore was down.
+  assert.equal(await balanceOf('bettor4@example.com'), beforeBal, 'no escrow taken on DB failure');
+
+  // Restore: a child on the real Firestore. Login works again (proves
+  // Firestore is reachable) and the offer path runs: the fresh child has
+  // no events in its liveStore, so validation 404s — which itself proves
+  // the request got PAST the Firestore-backed auth (a still-down
+  // Firestore would 500 in getUser before validation runs).
+  const up = await startChildServer({});
+  try {
+    const upCall = childCall(up.base);
+    const login = await upCall('POST', '/auth/login', { email: 'bettor4@example.com', password: 'secret123' });
+    assert.equal(login.status, 200, JSON.stringify(login.data));
+    const retry = await upCall('POST', '/exchange/offer', body, login.data.accessToken);
+    assert.equal(retry.status, 404, JSON.stringify(retry.data));
+    assert.match(retry.data.error || '', /event not found/);
+  } finally {
+    up.child.kill();
+  }
+  assert.equal(await balanceOf('bettor4@example.com'), beforeBal, 'restore attempt took no escrow');
 });

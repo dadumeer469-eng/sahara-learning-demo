@@ -4,26 +4,15 @@
 // scoping, below-zero guard, audit + wallet rows) and POST
 // /admin/users/:id/role (promote player->agent, promote to master_admin,
 // demote guards, audit). Same harness style as tests/admin.test.js:
-// temp SAHARA_DB, server on an ephemeral port.
+// Firestore (seedBase), server on an ephemeral port.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-payments-')), 'test.db');
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
+const { updateDoc } = require('../server/firestore');
+const { seedBase, makeCall } = require('./helpers');
 
 let base; let adminToken; let agentToken; let agentId; let agentPlayerId; let plainPlayerId;
-const call = async (method, p, body, auth) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 const loginAs = async (email, password) => {
   const r = await call('POST', '/auth/login', { email, password });
   assert.equal(r.status, 200, `login failed for ${email}: ${JSON.stringify(r.data)}`);
@@ -42,6 +31,7 @@ const auditActions = async () => {
 };
 
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
   adminToken = await loginAs('admin@sahara.local', 'admin1234');
@@ -150,14 +140,14 @@ test('role: commission above the ceiling, above the parent, and bad credit limit
     { role: 'agent', commissionPct: 60, creditLimit: 1000 }, adminToken)).status, 400);
   // Above the parent's commission but below the ceiling: lower the
   // master rate in the test DB to 30, then 40 must be refused.
-  db.prepare("UPDATE users SET commission_pct = 30 WHERE id = 'user-admin'").run();
+  await updateDoc('users', 'user-admin', { commission_pct: 30 });
   try {
     assert.equal((await call('POST', `/admin/users/${player.id}/role`,
       { role: 'agent', commissionPct: 40, creditLimit: 1000 }, adminToken)).status, 400);
     assert.equal((await call('POST', `/admin/users/${player.id}/role`,
       { role: 'agent', commissionPct: 30, creditLimit: 1000 }, adminToken)).status, 200);
   } finally {
-    db.prepare("UPDATE users SET commission_pct = 50 WHERE id = 'user-admin'").run();
+    await updateDoc('users', 'user-admin', { commission_pct: 50 });
   }
   // Bad credit limits.
   const player2 = await makePlayer('promotee3@example.com', 0, adminToken);

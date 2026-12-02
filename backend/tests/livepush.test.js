@@ -6,12 +6,8 @@
 //  - REST endpoints keep working exactly as before.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const WebSocket = require('ws');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-livepush-test-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, livePush } = require('../server/index');
 

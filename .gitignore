@@ -3,3 +3,15 @@ backend/sahara-demo.db
 node_modules/
 scraper/failed-pushes.log*
 scraper/.pptr-profile/
+
+# Firebase service-account keys — NEVER commit (Phase 3). Keys are loaded
+# only via GOOGLE_APPLICATION_CREDENTIALS pointing outside the repo.
+*-firebase-adminsdk-*.json
+**/service-account*.json
+.firebase/
+firebase-debug.log
+
+# Local environment files — NEVER commit (may hold keys/secrets).
+.env
+.env.*
+!.env.example

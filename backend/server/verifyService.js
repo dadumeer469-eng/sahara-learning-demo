@@ -1,89 +1,42 @@
 'use strict';
 // ===========================================================================
 // CENTRAL BET VERIFICATION SERVICE (CBVS) — server/verifyService.js
-//
-// ONE controlled verification service for every bet the exchange accepts.
-// Every offer — user, agent or liquidity bot — is verified here, against
-// the FRESH scraped snapshot from the reference site, before any escrow
-// moves. Verification is SYNCHRONOUS and memory-only: the snapshot
-// comes from the in-memory live store, never from a DB round-trip, so
-// verification adds no latency to the 1-second placement rule and can
-// never be widened into a TOCTOU hole by an async fetch.
-//
-// What CBVS guarantees (owner 1 Dec 2026 — loss protection):
-//   * a bet is accepted ONLY when the reference site is accepting bets
-//     (mirror market open AND snapshot flags clear);
-//   * the offered price matches the fresh scraped rate EXACTLY
-//     (float noise 1e-9 only — the old one-tick tolerance is gone);
-//   * a stale, missing, suspended, ball-running or market-closed
-//     snapshot is a REJECTION (409), never a success;
-//   * a settled fancy row is a rejection with its own code;
-//   * when the master suspends verification, ALL offers are rejected
-//     with VERIFICATION_PAUSED (fail-closed maintenance);
-//   * a verification result is an audit record (verification_log), and
-//     the offer/pair rows carry the receipt (verified_snapshot_at /
-//     verified_at) so any bet can be traced to the snapshot that
-//     authorised it.
-//
-// States (prompt §4): PENDING_VERIFICATION -> VERIFIED / REJECTED ->
-// PROCESSING -> COMPLETED. The transient PENDING state is the
-// verification call itself; VERIFIED is the receipt on the offer row;
-// REJECTED is a 409 with no escrow taken; PROCESSING is escrow locked
-// + matching; COMPLETED is matched/settled. A verification result alone
-// never implies an external wager was executed — virtual credits only, no real-money wagering anywhere.
-//
-// This module has NO local requires (it is required BY exchange.js,
-// liveStore.js and index.js) so there is no import cycle. The scraped
-// read helpers moved here from exchange.js so the route layer, the
-// matching layer and the live store all read snapshots through exactly
-// one implementation.
+// Firestore port (Phase 3). The verification RULES are unchanged
+// (exact price equality, 60 s freshness, F/B/P gate, phantom/overlay
+// fancy rows dropped); only the durable parts moved:
+//   * verifyPaused() reads admin_settings/config directly (uncached —
+//     the fail-closed bet gate; a test writes verify_paused directly
+//     and expects the next offer to refuse at once).
+//   * verification_log is a Firestore collection; the idempotency claim
+//     doc ID is `${userId}_${idempotencyKey}` (Firestore has no UNIQUE
+//     constraints — tx.create enforces it atomically).
+//   * verifyOffer() is async now (one Firestore read for the paused
+//     flag); the pure check is verifyOfferCore() so the exchange
+//     transaction can re-verify with a paused value read inside the
+//     transaction (reads-before-writes).
+// Everything else here is synchronous and memory-only, exactly as before.
 // ===========================================================================
 const crypto = require('node:crypto');
+const {
+  getConfigDoc, getDoc, addDoc, updateDoc, deleteDoc, runTx, txGet,
+  newId, nowIso, createdDateFor, col, Timestamp,
+} = require('./firestore');
 
-const id = (p) => `${p}-${crypto.randomUUID().slice(0, 8)}`;
-const nowIso = () => new Date().toISOString();
+const id = (p) => newId(p);
+const SCRAPED_FRESH_MAX_AGE_SEC = 60;
+const scrapedPriceTolerance = (scraped) => Math.max(0.02, 0.01 * scraped);
 
 class HttpError extends Error {
-  // `code` is an optional machine-readable error code (e.g. the
-  // fail-closed scraped-rate codes RATE_MISMATCH / RATE_UNAVAILABLE);
-  // the HTTP layer includes it in the JSON response when present.
   constructor(status, message, code) { super(message); this.status = status; if (code) this.code = code; }
 }
 
 // ------------------------------------------------------- scraped-rate reads
-// Freshness: ageSec <= 60 (seconds since received_at) — the same value
-// as the frontend display rule SCRAPED_FRESH_MAX_AGE_SEC in
-// src/scraped.ts. The scraper pushes on change (<= every 2s), so a
-// healthy snapshot is a few seconds old; anything older means the feed
-// is dead and betting on that match must pause.
-const SCRAPED_FRESH_MAX_AGE_SEC = 60;
-const scrapedPriceTolerance = (scraped) => Math.max(0.02, 0.01 * scraped);
-
-// Port of the frontend's matching logic (src/scraped.ts:
-// normaliseTeamName / matchKeyFor / findSnapshotForEvent) — same
-// normalisation, same two match rules (matchKey slug, or team names in
-// either order), so backend and frontend agree on which snapshot
-// belongs to an event.
+// (unchanged — memory-only, from the in-memory live store)
 const normaliseTeamName = (name) => String(name || '')
   .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim().replace(/\s+/g, ' ');
 const slugTeam = (name) => normaliseTeamName(name).replace(/ /g, '-');
 const matchKeyFor = (home, away) => `${slugTeam(home)}-vs-${slugTeam(away)}`;
 
-// Team-name canonicalisation (1 Dec 2026 — F/B/P flag join + snapshot
-// lookup): the reference site and Crex spell the SAME team differently,
-// so exact normalised equality misses real matches and the flags never
-// land on the event:
-//   * a lone "w" is "women" ("Renegades W" = "Renegades Women",
-//     "U19-W" = "U19-Women"); "warriorz" is "warriors" (Crex spells
-//     Sharjah "Warriorz", the reference site "Warriors");
-//   * full-name aliases for teams whose names genuinely differ:
-//     "england lions" IS England A (reference "South Africa A v
-//     England Lions" = Crex "South Africa A v England A");
-//   * token order does not matter ("england w u19" = "england u19
-//     women") — comparison is on the sorted canonical token list.
-// "South Africa A" still differs from "South Africa" (the lone "a"
-// token is kept), so no false joins. Only team names go through this
-// — fancy row / market names keep exact normalised equality.
 const TEAM_TOKEN_ALIASES = { w: 'women', warriorz: 'warriors' };
 const TEAM_NAME_ALIASES = { 'england lions': 'england a' };
 function canonicalTeamTokens(name) {
@@ -96,16 +49,10 @@ function canonicalTeamTokens(name) {
 const canonicalTeamName = (name) => canonicalTeamTokens(name).join(' ');
 const teamsEqual = (a, b) => canonicalTeamName(a) === canonicalTeamName(b);
 
-// Scraped snapshots live ONLY in the in-memory live store
-// (server/liveStore.js) — NEVER in Turso (owner's rule, 1 Dec 2026:
-// live data goes straight to the site, a Turso round-trip is too
-// slow). Every helper below takes the live store, not `db`.
 function findScrapedRowForEvent(liveStore, home, away) {
   return liveStore.findRowForEvent(home, away);
 }
 
-// The parsed snapshot for an event, or null when there is no row or the
-// stored JSON is unparseable. `ageSec` is measured from received_at.
 function scrapedSnapshotForEvent(liveStore, home, away) {
   return liveStore.snapshotForEvent(home, away);
 }
@@ -113,9 +60,6 @@ const isFreshSnapshot = (snap) => !!snap
   && Number.isFinite(snap.ageSec) && snap.ageSec >= 0
   && snap.ageSec <= SCRAPED_FRESH_MAX_AGE_SEC;
 
-// Match Odds price for one selection from a FRESH snapshot: null when
-// there is no fresh snapshot, the selection is missing, suspended or
-// ball-running, or the side's price is null. `side` is 'back' | 'lay'.
 function scrapedMatchOddsPrice(liveStore, ev, selection, side) {
   const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
   if (!isFreshSnapshot(snap)) return null;
@@ -130,20 +74,6 @@ function scrapedMatchOddsPrice(liveStore, ev, selection, side) {
   return ref;
 }
 
-// One fancy row from a FRESH snapshot, or null when there is no fresh
-// snapshot / no fancy array / no such row. The caller checks `settled`
-// (result !== null) and `ballRunning` itself so it can report the right
-// reason. `side` is 'no' | 'yes'; `price` is that side's scraped price
-// (null when the row shows "—" for that side).
-//
-// A row whose NAME is an overlay/state text ("Ball Running", "Suspend",
-// "Suspended") is NOT a market — the scraper mis-read the reference
-// site's overlay as the row name (live NZ vs India: all 9 rows were
-// named exactly "Ball Running" while carrying distinct live No/Yes
-// prices). Such a row can never be bet on: it returns null here, so
-// both the taker validator and the resting re-validation refuse it as
-// unavailable. The prices stay in the snapshot for display; only
-// verification treats the row as absent.
 function scrapedFancyRow(liveStore, ev, rowName, side) {
   const snap = scrapedSnapshotForEvent(liveStore, ev.home, ev.away);
   if (!isFreshSnapshot(snap)) return null;
@@ -163,11 +93,6 @@ function scrapedFancyRow(liveStore, ev, rowName, side) {
   };
 }
 
-// The Match Winner market of an event, or null unless it is exactly
-// 'open'. Markets arrive as an array from the in-memory live store, or
-// as a JSON string from a legacy DB row — both shapes are accepted.
-// Only an exactly-'open' market takes new offers: a 'suspended' (or
-// 'settled') Match Winner blocks offers and bot liquidity.
 function matchWinnerMarket(ev) {
   if (!ev) return null;
   let markets;
@@ -178,22 +103,8 @@ function matchWinnerMarket(ev) {
 }
 
 // ------------------------------------------------------- market flags (Slice 2)
-// F/B/P gate (owner, FINAL 1 Dec 2026): a match runs on the site ONLY
-// when the reference site's Highlights list shows BOTH the Fancy (F)
-// and Bookmaker (B) icons for it. Premium (P) is optional. A match
-// with no observed flags is unflagged, never assumed qualified.
-//
-// The scraper reports flags two ways (same shape both times):
-//   * on the snapshot push (POST /api/scraped-rates, top-level
-//     `marketFlags`), and
-//   * on the lightweight heartbeat (POST /api/scraped-flags).
-// `observed` is true only when the scraper actually saw the
-// Highlights list for this match; false/absent means "not observed".
 const MARKET_FLAG_KEYS = ['fancy', 'bookmaker', 'premium', 'observed'];
 
-// Normalise a flags object to {fancy, bookmaker, premium, observed}
-// booleans (missing keys default false). Returns null for a non-object
-// (no flags recorded at all) — callers expose that as marketFlags null.
 function normaliseMarketFlags(flags) {
   if (!flags || typeof flags !== 'object' || Array.isArray(flags)) return null;
   const out = {};
@@ -201,8 +112,6 @@ function normaliseMarketFlags(flags) {
   return out;
 }
 
-// Validation error for a marketFlags value, or null when it is usable.
-// Known keys must be booleans when present; unknown keys are ignored.
 function marketFlagsError(flags) {
   if (!flags || typeof flags !== 'object' || Array.isArray(flags)) {
     return 'marketFlags must be an object';
@@ -215,30 +124,18 @@ function marketFlagsError(flags) {
   return null;
 }
 
-// THE qualification rule: observed AND fancy AND bookmaker. P optional.
 function fbpQualified(flags) {
   const f = normaliseMarketFlags(flags);
   return !!f && f.observed && f.fancy && f.bookmaker;
 }
 
 // ------------------------------------------------------- phantom fancy names
-// Mirror of the frontend guard (src/scraped.ts isTimeOrDateName,
-// commit 1bfd1e6): a fancy "name" that is really a time, a date, or a
-// fixture label is never a market. The parser bug (v1.2.8 fixes it at
-// the source) let "13:30" pass every name check and become a row
-// carrying the next real row's prices — a phantom market that could
-// take real escrow. CBVS drops such rows at ingest (defence in depth);
-// the frontend guard stays as the display layer.
 function isPhantomFancyName(name) {
   const n = String(name || '').trim().toLowerCase();
   if (!n) return false;
-  // Pure time, with optional seconds / am-pm: "13:30", "13:30:00", "1:30 pm".
   if (/^\d{1,2}:\d{2}(:\d{2})?(\s*[ap]\.?m\.?)?$/.test(n)) return true;
-  // Day word first: "tomorrow 13:45", "today 09:30", "yesterday".
   if (/^(today|tomorrow|yesterday)\b/.test(n)) return true;
-  // Time first: "13:30 Karachi Region Blues" is a fixture label, not a market.
   if (/^\d{1,2}:\d{2}\b/.test(n)) return true;
-  // Dates: "01 dec", "dec 1", "01/12/2026", "2026-12-01".
   if (/^\d{1,2}\s+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\b/.test(n)) return true;
   if (/^(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\s+\d{1,2}\b/.test(n)) return true;
   if (/^\d{1,2}\/\d{1,2}(\/\d{2,4})?$/.test(n)) return true;
@@ -246,15 +143,11 @@ function isPhantomFancyName(name) {
   return false;
 }
 
-// Overlay/state text mis-parsed as a row name (see scrapedFancyRow).
 function isOverlayFancyName(name) {
   const n = String(name || '').trim().toLowerCase();
   return n === 'ball running' || n === 'suspend' || n === 'suspended';
 }
 
-// Drop phantom-named fancy rows from an ingested snapshot body.
-// Returns { rows, dropped } — the caller stores `rows` and reports
-// `dropped` in the ingest response + the health counters.
 function filterPhantomFancyRows(fancy) {
   if (!Array.isArray(fancy)) return { rows: fancy, dropped: 0 };
   let dropped = 0;
@@ -277,19 +170,28 @@ const verificationPausedError = () => new HttpError(409,
   'Bet verification is paused for maintenance — no offers are being accepted',
   'VERIFICATION_PAUSED');
 
-// Exact price equality (float-noise only): a one-tick difference is a
-// different price and must be refused, not tolerated (owner 1 Dec 2026,
-// 05:45 — loss protection).
 const pricesEqual = (a, b) => Math.abs(a - b) < 1e-9;
 
-// Maintenance switch (admin_settings.verify_paused, 1 = paused).
-// A settings-read failure defaults to NOT paused — verification itself
-// still runs; a dead DB fails the offer later at the escrow debit,
-// never as a false verification success.
-function verifyPaused(db) {
+// Maintenance switch — DIRECT config-doc read, never the 5 s cache.
+// A read failure defaults to NOT paused (verification still runs; a
+// dead Firestore fails the offer later at the escrow debit, never as
+// a false verification success).
+async function verifyPaused() {
   try {
-    const row = db.prepare('SELECT value FROM admin_settings WHERE key = ?').get('verify_paused');
-    return !!row && Number(row.value) === 1;
+    const doc = await getConfigDoc();
+    if (!doc) return false;
+    const v = doc.verify_paused;
+    return v === true || v === 1 || v === '1';
+  } catch { return false; }
+}
+
+// Same, but reading through an open transaction (exchange txn path).
+async function verifyPausedTx(tx) {
+  try {
+    const doc = await txGet(tx, 'admin_settings', 'config');
+    if (!doc) return false;
+    const v = doc.verify_paused;
+    return v === true || v === 1 || v === '1';
   } catch { return false; }
 }
 
@@ -298,32 +200,11 @@ function isVerificationCode(code) {
     || code === 'FANCY_SETTLED' || code === 'VERIFICATION_PAUSED';
 }
 
-// THE verification entry point. Throws HttpError 409 (VERIFICATION_PAUSED /
-// RATE_UNAVAILABLE / RATE_MISMATCH / FANCY_SETTLED) unless the requested
-// price EXACTLY matches the fresh scraped rate for this selection —
-// back offers against the scraped BACK price, lay against LAY, fancy
-// 'no'/'yes' against the row's No/Yes price. On success returns the
-// verification receipt: the snapshot identity that authorised the bet
-// (stored on the offer/pair rows as verified_snapshot_at / verified_at).
-//
-// Checks, in order (each fail-closed):
-//   1. verification not paused by the master admin;
-//   2. event is live/upcoming and, for Match Winner, the mirror market
-//      is exactly 'open' (admin suspend blocks offers by itself —
-//      finding #11 of the audit);
-//   3. snapshot market flags clear (suspended / ballRunning /
-//      marketClosed — rain/dimmed overlay on the reference site);
-//   4. a FRESH snapshot exists and the selection/row exists with a
-//      non-null price for the requested side;
-//   5. fancy: row not settled, row not ball-running;
-//   6. exact price equality.
-//
-// Synchronous and memory-only: no DB read except the paused flag (one
-// indexed settings lookup, same as the maintenance_mode check the bet
-// path already does) and no async work — nothing can move between
-// this check and the escrow debit that follows it in createOffer.
-function verifyOffer(db, liveStore, ev, market, selection, side, odds) {
-  if (verifyPaused(db)) throw verificationPausedError();
+// Pure verification core: `paused` is supplied by the caller (read
+// outside or inside a transaction). Throws HttpError 409 unless the
+// requested price EXACTLY matches the fresh scraped rate.
+function verifyOfferCore(liveStore, ev, market, selection, side, odds, paused) {
+  if (paused) throw verificationPausedError();
   if (!ev) throw new HttpError(404, 'event not found');
   if (ev.status !== 'upcoming' && ev.status !== 'live') throw rateUnavailable();
   const isFancy = market === 'Fancy';
@@ -359,10 +240,15 @@ function verifyOffer(db, liveStore, ev, market, selection, side, odds) {
   };
 }
 
-// Resting-offer re-validation (moved from exchange.js, same rule): a
-// resting offer fills only while its price still matches the fresh
-// scraped rate EXACTLY. A stale, suspended, ball-running, settled or
-// missing price is skipped, never filled at the old price.
+// THE verification entry point (async: one direct config-doc read).
+// The first argument is kept for call-site compatibility (old callers
+// passed `db`); it is ignored — the paused flag comes from Firestore.
+async function verifyOffer(_db, liveStore, ev, market, selection, side, odds) {
+  const paused = await verifyPaused();
+  return verifyOfferCore(liveStore, ev, market, selection, side, odds, paused);
+}
+
+// Resting-offer re-validation (memory-only, unchanged).
 function restingPriceIsFresh(liveStore, ev, offer) {
   if (!ev) return false;
   if ((offer.market || 'Match Winner') === 'Fancy') {
@@ -377,20 +263,17 @@ function restingPriceIsFresh(liveStore, ev, offer) {
 }
 
 // ------------------------------------------------------- audit + metrics
-// In-memory counters (since boot) for GET /admin/verify/health. The
-// durable record is verification_log (below); the counters are the
-// live view and cost no DB read on the health endpoint.
 const metrics = {
   totalRequests: 0,
   totalVerified: 0,
   totalRejected: 0,
-  byReason: {}, // reason_code -> count (REJECTED only)
+  byReason: {},
   lastVerifiedAt: null,
   lastVerified: null,
   lastRejection: null,
   lastRejectedAt: null,
-  recentRejections: [], // ring buffer, last 10 rejections
-  latencies: [], // ring buffer, last 500 verification latencies (ms)
+  recentRejections: [],
+  latencies: [],
   phantomRowsDropped: 0,
 };
 
@@ -430,7 +313,6 @@ function getMetrics() {
   const lat = [...metrics.latencies].sort((a, b) => a - b);
   return {
     totalRequests: metrics.totalRequests,
-    // Short names are the ones the admin health endpoint serves.
     verified: metrics.totalVerified,
     rejected: metrics.totalRejected,
     totalVerified: metrics.totalVerified,
@@ -448,92 +330,108 @@ function getMetrics() {
   };
 }
 
-// Durable audit record. BEST-EFFORT by design: a logging failure must
-// never fail (or fake) a verification — it returns false and the caller
-// carries on. The verification decision itself never depends on this
-// write. `entry.result` is 'VERIFIED' | 'REJECTED' | 'PENDING'
-// (PENDING = idempotency claim, updated to the final result).
-function recordVerification(db, entry) {
+// Durable audit record. BEST-EFFORT: a logging failure never fails (or
+// fakes) a verification — returns false and the caller carries on.
+async function recordVerification(_db, entry) {
   try {
-    db.prepare(`INSERT INTO verification_log
-      (id, idempotency_key, user_id, event_id, market, selection, side, odds,
-       snapshot_match_key, snapshot_received_at, result, reason_code, latency_ms,
-       request_fingerprint, response_status, response_json, created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(
-        entry.id || id('ver'),
-        entry.idempotencyKey || null,
-        entry.userId, entry.eventId, entry.market, entry.selection, entry.side,
-        entry.odds, entry.snapshotMatchKey || null, entry.snapshotReceivedAt || null,
-        entry.result, entry.reasonCode || null,
-        typeof entry.latencyMs === 'number' ? entry.latencyMs : null,
-        entry.requestFingerprint || null,
-        entry.responseStatus != null ? entry.responseStatus : null,
-        entry.responseJson != null ? entry.responseJson : null,
-        entry.createdAt || nowIso(),
-      );
+    await addDoc('verification_log', {
+      idempotency_key: entry.idempotencyKey || null,
+      user_id: entry.userId,
+      event_id: entry.eventId,
+      market: entry.market,
+      selection: entry.selection,
+      side: entry.side,
+      odds: entry.odds,
+      snapshot_match_key: entry.snapshotMatchKey || null,
+      snapshot_received_at: entry.snapshotReceivedAt || null,
+      result: entry.result,
+      reason_code: entry.reasonCode || null,
+      latency_ms: typeof entry.latencyMs === 'number' ? entry.latencyMs : null,
+      request_fingerprint: entry.requestFingerprint || null,
+      response_status: entry.responseStatus != null ? entry.responseStatus : null,
+      response_json: entry.responseJson != null ? entry.responseJson : null,
+      created_at: entry.createdAt || nowIso(),
+      // createdDate (PKT YYYY-MM-DD) — the admin log filters query on
+      // this field. Stored as Firestore field `createdDate` (docFromRow
+      // passes the camelCase key through unchanged).
+      createdDate: createdDateFor(entry.createdAt || nowIso()),
+    });
     return true;
   } catch { return false; }
 }
 
-function updateVerificationOutcome(db, rowId, result, reasonCode, latencyMs, responseStatus, responseJson) {
+async function updateVerificationOutcome(_db, rowId, result, reasonCode, latencyMs, responseStatus, responseJson) {
   try {
-    db.prepare(`UPDATE verification_log
-      SET result = ?, reason_code = ?, latency_ms = ?, response_status = ?, response_json = ?
-      WHERE id = ?`)
-      .run(result, reasonCode || null,
-        typeof latencyMs === 'number' ? latencyMs : null,
-        responseStatus != null ? responseStatus : null,
-        responseJson != null ? responseJson : null, rowId);
+    await updateDoc('verification_log', rowId, {
+      result,
+      reason_code: reasonCode || null,
+      latency_ms: typeof latencyMs === 'number' ? latencyMs : null,
+      response_status: responseStatus != null ? responseStatus : null,
+      response_json: responseJson != null ? responseJson : null,
+    });
     return true;
   } catch { return false; }
 }
 
-// Idempotency: one key per user. The claim row is inserted BEFORE the
-// offer is placed (result 'PENDING'); the outcome update fills it in.
-// A second request with the same key replays the stored response
-// (same key + same request fingerprint) or is refused as a conflict
-// (same key, different request). A claim with no response yet means a
-// duplicate is in flight.
-function claimIdempotencyKey(db, userId, key, fingerprint, entry) {
+// Idempotency: claim doc ID `${userId}_${key}` (key URL-encoded so a
+// client-supplied `/` can never break the doc path). tx.create fails
+// atomically if the doc already exists -> {conflict:true}. Any OTHER
+// failure returns null (proceed without a claim — a broken Firestore
+// must never block a bet).
+function claimDocId(userId, key) {
+  return `${userId}_${encodeURIComponent(key)}`;
+}
+
+async function claimIdempotencyKey(_db, userId, key, fingerprint, entry) {
   if (!key) return null;
+  const docId = claimDocId(userId, key);
   try {
-    const rowId = id('ver');
-    db.prepare(`INSERT INTO verification_log
-      (id, idempotency_key, user_id, event_id, market, selection, side, odds,
-       snapshot_match_key, snapshot_received_at, result, reason_code, latency_ms,
-       request_fingerprint, response_status, response_json, created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(rowId, key, userId, entry.eventId, entry.market, entry.selection,
-        entry.side, entry.odds, null, null, 'PENDING', null, null,
-        fingerprint, null, null, nowIso());
-    return rowId;
+    await runTx(async (tx) => {
+      tx.create(col('verification_log').doc(docId), {
+        idempotencyKey: key,
+        userId,
+        eventId: entry.eventId,
+        market: entry.market,
+        selection: entry.selection,
+        side: entry.side,
+        odds: entry.odds,
+        snapshotMatchKey: null,
+        snapshotReceivedAt: null,
+        result: 'PENDING',
+        reasonCode: null,
+        latencyMs: null,
+        requestFingerprint: fingerprint,
+        responseStatus: null,
+        responseJson: null,
+        createdAt: Timestamp.now(),
+        // createdDate (PKT YYYY-MM-DD) — the admin log filters query on
+        // this field; the raw tx.create below stores camelCase as-is.
+        createdDate: createdDateFor(nowIso()),
+      });
+    });
+    return docId;
   } catch (err) {
-    // UNIQUE(user_id, idempotency_key) violated: a row already exists
-    // for this key — the caller must replay / report in-flight.
-    // Any OTHER failure (DB down, etc.) is NOT a conflict: return null
-    // so the caller proceeds without a claim (the audit still logs
-    // best-effort); a broken DB must never block a bet.
     const msg = String((err && err.message) || '');
     const code = String((err && err.code) || '');
-    if (code.includes('CONSTRAINT') || msg.includes('UNIQUE constraint')) {
+    if (code === '6' || code.includes('ALREADY_EXISTS') || msg.includes('ALREADY_EXISTS') || msg.includes('already exists')) {
       return { conflict: true };
     }
     return null;
   }
 }
 
-function findReplay(db, userId, key) {
+async function findReplay(_db, userId, key) {
   if (!key) return null;
   try {
-    return db.prepare(`SELECT * FROM verification_log
-      WHERE user_id = ? AND idempotency_key = ?
-      ORDER BY created_at DESC LIMIT 1`).get(userId, key) || null;
+    return await getDoc('verification_log', claimDocId(userId, key));
   } catch { return null; }
 }
 
-// Stable fingerprint of an offer request, so a reused idempotency key
-// with a DIFFERENT request is a conflict, not a replay.
+// Delete a claim row (500 path — releases the key for a retry).
+async function deleteVerificationRow(_db, rowId) {
+  try { await deleteDoc('verification_log', rowId); return true; } catch { return false; }
+}
+
 function requestFingerprint(userId, body) {
   const b = body || {};
   const raw = [
@@ -543,12 +441,6 @@ function requestFingerprint(userId, body) {
   return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
 }
 
-// Per-match feed status for GET /admin/verify/scraper: snapshot
-// freshness, last push, parser version and seq when the scraper sends
-// them (Slice 2 adds version/seq to pushes; until then they are null,
-// never invented). Seq state is tracked by the live store (per
-// matchKey {instanceId, lastSeq, prevSeq}); the snapshot body is only
-// a fallback for pushes that predate Slice 2.
 function verifyScraperFeed(liveStore) {
   const snaps = liveStore.latestSnapshots();
   const matches = snaps.map((snap) => {
@@ -604,10 +496,11 @@ module.exports = {
   pricesEqual, rateUnavailable, rateMismatch, verificationPausedError,
   isPhantomFancyName, isOverlayFancyName, filterPhantomFancyRows,
   normaliseMarketFlags, marketFlagsError, fbpQualified,
-  isVerificationCode, verifyPaused,
-  verifyOffer, restingPriceIsFresh,
+  isVerificationCode, verifyPaused, verifyPausedTx,
+  verifyOffer, verifyOfferCore, restingPriceIsFresh,
   noteOutcome, notePhantomRowsDropped, getMetrics,
   recordVerification, updateVerificationOutcome,
-  claimIdempotencyKey, findReplay, requestFingerprint,
+  claimIdempotencyKey, findReplay, deleteVerificationRow, claimDocId,
+  requestFingerprint,
   verifyScraperFeed,
 };

@@ -7,26 +7,14 @@
 // supplies match labels. Virtual credits only.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const crypto = require('node:crypto');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-test-')), 'test.db');
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const { setDoc } = require('../server/firestore');
 const adminReports = require('../server/adminReports');
+const { seedBase, makeIngest, makeCall } = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
+const ingest = makeIngest(liveStore);
 
 const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real Beta' }) => ({
   topMatches: {
@@ -53,21 +41,13 @@ const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real
 
 let base; let adminToken; let p1; let p2;
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
 after(() => server.close());
 
-const call = async (method, p, body, auth, key) => {
-  const headers = { 'Content-Type': 'application/json' };
-  if (auth) headers.Authorization = `Bearer ${auth}`;
-  if (key) headers['X-Scraper-Key'] = key;
-  const res = await fetch(base + p, {
-    method, headers, body: (body === undefined || body === null) ? undefined : JSON.stringify(body),
-  });
-  const data = await res.json().catch(() => ({}));
-  return { status: res.status, data };
-};
+const call = makeCall(() => base);
 
 const seedScraped = async () => {
   const r = await call('POST', '/api/scraped-rates', {
@@ -84,7 +64,7 @@ const seedScraped = async () => {
     fancy: [
       { name: '20 Over Real Alpha', no: { price: 156, amount: 100 }, yes: { price: 157, amount: 100 } },
     ],
-  }, null, 'sahara-demo-scraper-key');
+  }, null, { 'X-Scraper-Key': 'sahara-demo-scraper-key' });
   assert.equal(r.status, 200, `seed scraped: ${JSON.stringify(r.data)}`);
 };
 
@@ -105,7 +85,7 @@ test('setup: admin login + two players + live match + fresh scraped rates', asyn
   adminToken = adminLogin.data.accessToken;
   p1 = await makePlayer('report-p1@example.com');
   p2 = await makePlayer('report-p2@example.com');
-  ingest(fakeRealPayload({ matchId: 770001, state: 'In Progress', status: 'Real Alpha innings in progress' }));
+  await ingest(fakeRealPayload({ matchId: 770001, state: 'In Progress', status: 'Real Alpha innings in progress' }));
   await seedScraped();
 });
 
@@ -119,8 +99,8 @@ test('match report: two players match each other — admin nets 0, winner/loser 
   const f1 = await offer(p1.token, { eventId: 'cbz-770001', market: 'Fancy', selection: '20 Over Real Alpha', side: 'yes', odds: 157, stake: 500 });
   assert.equal(f1.status, 201, JSON.stringify(f1.data));
   // Settle: Real Alpha wins.
-  ingest(fakeRealPayload({ matchId: 770001, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
-  const rep = adminReports.matchReport(db, liveStore, 'cbz-770001', null);
+  await ingest(fakeRealPayload({ matchId: 770001, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
+  const rep = await adminReports.matchReport(liveStore, 'cbz-770001', null);
   assert.equal(rep.label, 'Real Alpha vs Real Beta');
   // Players matched each other: the house nets zero (commission-free).
   assert.equal(rep.adminNet, 0);
@@ -153,13 +133,14 @@ test('legacy house bet: a lost legacy bet is admin profit, a won one is admin lo
   // shared path by re-ingesting the Complete payload is a no-op
   // (locked), so settle the bet directly through settleEvent on a
   // fresh event instead.
-  ingest(fakeRealPayload({ matchId: 770002, state: 'In Progress', status: 'Real Alpha innings in progress', t1: 'Real Alpha', t2: 'Real Beta' }));
+  await ingest(fakeRealPayload({ matchId: 770002, state: 'In Progress', status: 'Real Alpha innings in progress', t1: 'Real Alpha', t2: 'Real Beta' }));
   const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
-  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(betId, p2.id, 'cbz-770002', 'Match Winner', 'Real Beta', 2.0, 1000, 2000, 'open', new Date().toISOString());
-  ingest(fakeRealPayload({ matchId: 770002, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
-  const rep = adminReports.matchReport(db, liveStore, 'cbz-770002', null);
+  await setDoc('bets', betId, {
+    user_id: p2.id, event_id: 'cbz-770002', market: 'Match Winner', selection: 'Real Beta',
+    odds: 2.0, stake: 1000, potential_return: 2000, status: 'open', created_at: new Date().toISOString(),
+  });
+  await ingest(fakeRealPayload({ matchId: 770002, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
+  const rep = await adminReports.matchReport(liveStore, 'cbz-770002', null);
   // Real Beta lost: the house keeps the 1000 stake.
   assert.equal(rep.adminProfit, 1000);
   assert.equal(rep.adminLoss, 0);
@@ -168,14 +149,14 @@ test('legacy house bet: a lost legacy bet is admin profit, a won one is admin lo
 });
 
 test('per-user per-match P/L + unified history (user detail)', async () => {
-  const pl = adminReports.userMatchPL(db, liveStore, p1.id);
+  const pl = await adminReports.userMatchPL(liveStore, p1.id);
   const row = pl.matches.find((m) => m.eventId === 'cbz-770001');
   assert.ok(row, 'p1 match row missing');
   assert.equal(row.net, 1000);
   assert.equal(row.staked, 1000, 'pair stake only — the resting fancy offer is openStake, not staked');
   assert.equal(row.openStake, 0, 'resting fancy offer escrow refunded when the match settled');
   assert.equal(pl.totals.net, 1000);
-  const hist = adminReports.unifiedHistoryForUser(db, liveStore, p1.id);
+  const hist = await adminReports.unifiedHistoryForUser(liveStore, p1.id);
   assert.ok(hist.some((h) => h.kind === 'pair' && h.odds === 2.0 && h.realised === 1000));
   assert.ok(hist.some((h) => h.kind === 'offer' && h.market === 'Fancy' && h.odds === 157));
   assert.ok(hist.every((h) => h.createdAt), 'every history row needs time + date');
@@ -217,7 +198,7 @@ const loginAs = async (email, password) => {
 };
 
 test('Slice 0a: demo result route requires master admin', async () => {
-  ingest(fakeRealPayload({ matchId: 770003, state: 'In Progress', status: 'Real Alpha innings in progress' }));
+  await ingest(fakeRealPayload({ matchId: 770003, state: 'In Progress', status: 'Real Alpha innings in progress' }));
   const body = { homeScore: 150, awayScore: 120 };
   const noAuth = await call('POST', '/demo/events/cbz-770003/result', body, null);
   assert.equal(noAuth.status, 401, 'unauthenticated demo settle must be refused');
@@ -245,7 +226,7 @@ test('Slice 0b: agent match report hides house figures + bot rows, keeps own dow
   // Fresh snapshot (the suite may have run past the 60 s freshness
   // window since setup) + a fresh live event for this test.
   await seedScraped();
-  ingest(fakeRealPayload({ matchId: 770004, state: 'In Progress', status: 'Real Alpha innings in progress' }));
+  await ingest(fakeRealPayload({ matchId: 770004, state: 'In Progress', status: 'Real Alpha innings in progress' }));
   // ap1 (agent's player) backs Real Alpha; p2 (outside the downline)
   // lays — a matched player-vs-player pair.
   const b1 = await offer(ap1.token, { eventId: 'cbz-770004', selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 1000 });
@@ -254,20 +235,19 @@ test('Slice 0b: agent match report hides house figures + bot rows, keeps own dow
   assert.equal(b2.status, 201, JSON.stringify(b2.data));
   assert.equal(b2.data.matchedPairs, 1, 'the lay must fill the resting back');
   // Settle: Real Alpha wins → ap1 +1000, p2 −1000 on the player pair.
-  ingest(fakeRealPayload({ matchId: 770004, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
+  await ingest(fakeRealPayload({ matchId: 770004, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
   // House-bot pairs, inserted directly (bots never log in): bot-1
   // backs vs ap1 (bot wins the 500 liability), bot-2 lays vs p2
   // (bot wins the 700 stake). House net on this match: +1200.
   const now = new Date().toISOString();
-  const insertPair = (id, backerId, layerId, odds, stake, liability, winner) => {
-    db.prepare(`INSERT INTO exchange_pairs (id, event_id, market, selection, backer_offer_id, layer_offer_id,
-      backer_id, layer_id, odds, stake, liability, status, winner, created_at, settled_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-      .run(id, 'cbz-770004', 'Match Winner', 'Real Alpha', `off-${id}-b`, `off-${id}-l`,
-        backerId, layerId, odds, stake, liability, 'settled', winner, now, now);
-  };
-  insertPair(`pair-${crypto.randomUUID().slice(0, 8)}`, 'user-bot-1', ap1.id, 2.0, 500, 500, 'backer');
-  insertPair(`pair-${crypto.randomUUID().slice(0, 8)}`, p2.id, 'user-bot-2', 2.0, 700, 700, 'layer');
+  const insertPair = (id, backerId, layerId, odds, stake, liability, winner) => setDoc('exchange_pairs', id, {
+    event_id: 'cbz-770004', market: 'Match Winner', selection: 'Real Alpha',
+    backer_offer_id: `off-${id}-b`, layer_offer_id: `off-${id}-l`,
+    backer_id: backerId, layer_id: layerId, odds, stake, liability,
+    status: 'settled', winner, created_at: now, settled_at: now,
+  });
+  await insertPair(`pair-${crypto.randomUUID().slice(0, 8)}`, 'user-bot-1', ap1.id, 2.0, 500, 500, 'backer');
+  await insertPair(`pair-${crypto.randomUUID().slice(0, 8)}`, p2.id, 'user-bot-2', 2.0, 700, 700, 'layer');
 
   // ---- Agent view (HTTP, the real path) ----
   const rep = await call('GET', '/admin/matches/cbz-770004', null, agentToken);

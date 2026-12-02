@@ -8,26 +8,11 @@
 // Same 2h lazy prune as GET /api/scraped-rates.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
-
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-live-all-test-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const { makeIngest, makeCall } = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload });
+const ingest = makeIngest(liveStore);
 // Fabricated Crex payload (same shape as tests/realdata.test.js).
 const fakePayload = ({ matchId, state, status, t1 = 'New Zealand', t2 = 'India', ti = Date.now() }) => ({
   topMatches: {
@@ -59,17 +44,7 @@ before(async () => {
 });
 after(() => server.close());
 
-const call = async (method, p, body, key) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(key ? { 'X-Scraper-Key': key } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 
 const sampleSnapshot = (overrides = {}) => ({
   source: 'wbhbhks5x3.xyz',
@@ -93,14 +68,14 @@ const sampleSnapshot = (overrides = {}) => ({
 });
 
 const post = async (snap) => {
-  const r = await call('POST', '/api/scraped-rates', snap, 'test-scraper-key');
+  const r = await call('POST', '/api/scraped-rates', snap, null, { 'X-Scraper-Key': 'test-scraper-key' });
   assert.equal(r.status, 200, `POST failed for ${snap.matchKey}: ${JSON.stringify(r.data)}`);
   return r;
 };
 
 test('GET /sports/live-all returns rows with all required fields (cricket only)', async () => {
   // The row appears only because the matching Crex match is live.
-  ingest(fakePayload({ matchId: 880001, state: 'In Progress', status: 'New Zealand innings in progress' }));
+  await ingest(fakePayload({ matchId: 880001, state: 'In Progress', status: 'New Zealand innings in progress' }));
   await post(sampleSnapshot());
   const r = await call('GET', '/sports/live-all');
   assert.equal(r.status, 200);
@@ -147,7 +122,7 @@ test('non-cricket snapshots are dropped (cricket only, B-10)', async () => {
 
 test('feed is sorted freshest first', async () => {
   // A second live cricket match, posted after NZ-India, must sort first.
-  ingest(fakePayload({ matchId: 880002, state: 'In Progress', status: 'Real Alpha innings in progress',
+  await ingest(fakePayload({ matchId: 880002, state: 'In Progress', status: 'Real Alpha innings in progress',
     t1: 'Real Alpha', t2: 'Real Beta' }));
   await post(sampleSnapshot({
     matchKey: 'real-alpha-vs-real-beta', home: 'Real Alpha', away: 'Real Beta',
@@ -162,7 +137,7 @@ test('feed is sorted freshest first', async () => {
 });
 
 test('drops rows whose Crex match is not live', async () => {
-  ingest(fakePayload({ matchId: 880003, state: 'Preview', status: 'Match starts soon',
+  await ingest(fakePayload({ matchId: 880003, state: 'Preview', status: 'Match starts soon',
     t1: 'Preview Alpha', t2: 'Preview Beta' }));
   await post(sampleSnapshot({
     matchKey: 'preview-alpha-vs-preview-beta', home: 'Preview Alpha', away: 'Preview Beta',
@@ -174,7 +149,7 @@ test('drops rows whose Crex match is not live', async () => {
 });
 
 test('keeps rows whose Crex match is live even when it started on an earlier date (owner 2026-12-01)', async () => {
-  ingest(fakePayload({ matchId: 880004, state: 'In Progress', status: 'Old Alpha innings in progress',
+  await ingest(fakePayload({ matchId: 880004, state: 'In Progress', status: 'Old Alpha innings in progress',
     t1: 'Old Alpha', t2: 'Old Beta', ti: Date.now() - 86400000 }));
   await post(sampleSnapshot({
     matchKey: 'old-alpha-vs-old-beta', home: 'Old Alpha', away: 'Old Beta',
@@ -195,7 +170,7 @@ test('GET /sports/events: live match listed regardless of start date, old upcomi
   assert.ok(liveOld, 'live match started yesterday missing from /sports/events');
   assert.equal(liveOld.status, 'live');
   // An upcoming match that started yesterday must stay out.
-  ingest(fakePayload({ matchId: 880005, state: 'Preview', status: 'Starts soon',
+  await ingest(fakePayload({ matchId: 880005, state: 'Preview', status: 'Starts soon',
     t1: 'Old Preview Alpha', t2: 'Old Preview Beta', ti: Date.now() - 86400000 }));
   const r2 = await call('GET', '/sports/events');
   assert.equal(r2.status, 200);

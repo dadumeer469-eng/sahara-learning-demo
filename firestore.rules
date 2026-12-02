@@ -1,0 +1,71 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Default deny: anything not matched below is denied.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Users: a signed-in user may read ONLY their own doc. No client writes.
+    // Assumes doc ID = Firebase Auth UID (see model spec §2.1 DECISION). If the
+    // implementer keeps doc ID = legacy SQLite id, this rule must instead check
+    // get(/databases/$(database)/documents/users/$(request.auth.uid)).data.authUid == resource.id
+    // — do NOT ship the rule above with mismatched IDs; it would silently deny everyone.
+    // NOTE (Phase 3): no user is migrated yet and the backend is the only
+    // reader/writer (Admin SDK bypasses rules). This rule is the second
+    // layer for the future client login, not the current path.
+    match /users/{userId} {
+      allow read: if request.auth != null && request.auth.uid == userId;
+      allow write: if false;
+
+      // Favourites subcollection: same ownership, read-only from the client
+      // (writes go through POST /dashboard/favoriteSet on the backend).
+      match /favorites/{gameId} {
+        allow read: if request.auth != null && request.auth.uid == userId;
+        allow write: if false;
+      }
+    }
+
+    // --- Money and matching state: NO client access at all (read or write).
+    // All access via backend Admin SDK only.
+    match /transactions/{docId} {
+      allow read, write: if false;
+    }
+    match /exchange_offers/{docId} {
+      allow read, write: if false;
+    }
+    match /exchange_pairs/{docId} {
+      allow read, write: if false;
+    }
+    match /verification_log/{docId} {
+      allow read, write: if false;
+    }
+    match /commission_entries/{docId} {
+      allow read, write: if false;
+    }
+    match /settlements/{docId} {
+      allow read, write: if false;
+    }
+
+    // --- Everything else: NO client access at all. Backend Admin SDK only.
+    match /bets/{docId} {
+      allow read, write: if false;
+    }
+    match /admin_settings/{docId} {
+      allow read, write: if false;
+    }
+    match /admin_audit_log/{docId} {
+      allow read, write: if false;
+    }
+    match /topup_requests/{docId} {
+      allow read, write: if false;
+    }
+    match /promotions/{docId} {
+      allow read, write: if false;
+    }
+    match /promo_grants/{docId} {
+      allow read, write: if false;
+    }
+  }
+}

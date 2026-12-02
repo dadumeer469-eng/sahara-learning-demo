@@ -2,84 +2,23 @@
 // End-to-end smoke tests for the learning demo backend (virtual credits only).
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-test-')), 'test.db');
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
-const crypto = require('node:crypto');
+const {
+  seedBase, insertBet, makeIngest, fakeRealPayload, makeCall, getUser,
+} = require('./helpers');
 
-// Real matches enter the system ONLY through the Crex ingest path.
-// Tests drive that path with fabricated payloads (no network).
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload });
-// Fabricated Crex-shaped payload (same `state`/`status` options as before:
-// Preview / Complete, with `status` the result text for finished matches).
-const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real Beta' }) => ({
-  topMatches: {
-    [String(matchId)]: {
-      b: 'T1', c: 'T2', d: state === 'Complete' ? 2 : 1, e: '1', f: 0, fo: 'T20',
-      g: '', h: '', i: '', j: null, k: null, l: null, m: null,
-      n: state === 'Preview' ? 0 : state === 'In Progress' ? 4 : 8,
-      n1: 0, oi: '1', or: 0, q: 'S1',
-      res: state === 'Complete' ? status : null,
-      a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: Date.now(), v: 'V1',
-    },
-  },
-  mapping: {
-    t: [
-      { f_key: 'T1', n: t1, sn: 'RAL' },
-      { f_key: 'T2', n: t2, sn: 'RBE' },
-    ],
-    s: [{ f_key: 'S1', n: 'Fabricated Series (test)', sn: 'FAB' }],
-    v: [{ f_key: 'V1', n: 'Test Oval, Testville' }],
-    p: [], u: [],
-  },
-});
+const ingest = makeIngest(liveStore);
 
 let base; let token; let adminToken;
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
 });
 after(() => server.close());
 
-const call = async (method, p, body, auth, key) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(auth ? { Authorization: auth } : {}),
-      ...(key ? { 'X-Scraper-Key': key } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
-// POST /bets is deleted (rebuild B-1): tests that need a bets-table row
-// insert it directly (the row + the stake debit), which is what the old
-// route did before returning. Exchange offers are placed over HTTP.
-const insertBet = (userId, eventId, market, selection, odds, stake) => {
-  const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
-  const potentialReturn = Math.round(stake * odds * 100) / 100;
-  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(betId, userId, eventId, market, selection, odds, stake, potentialReturn, 'open', new Date().toISOString());
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  changeBalance(user, -stake, 'bet_stake', `Bet ${betId} on ${eventId} (${selection})`);
-  return betId;
-};
+const call = makeCall(() => base);
 const seedScraped = async (aBack, aLay, bBack, bLay) => {
   const r = await call('POST', '/api/scraped-rates', {
     source: 'wbhbhks5x3.xyz',
@@ -93,7 +32,7 @@ const seedScraped = async (aBack, aLay, bBack, bLay) => {
         { team: 'Real Beta', back: { price: bBack, amount: null }, lay: { price: bLay, amount: null }, suspended: false },
       ],
     },
-  }, null, 'sahara-demo-scraper-key');
+  }, null, { 'X-Scraper-Key': 'sahara-demo-scraper-key' });
   assert.equal(r.status, 200, `seed scraped: ${JSON.stringify(r.data)}`);
 };
 
@@ -148,7 +87,7 @@ test('user self top-up endpoints are removed', async () => {
 });
 
 test('events list exposes only REAL matches (ingested via the feed path)', async () => {
-  ingest(fakeRealPayload({ matchId: 880001, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 880001, state: 'Preview', status: 'Match starts soon' }));
   const r = await call('GET', '/sports/events');
   assert.equal(r.status, 200);
   assert.ok(r.data.length >= 1);
@@ -181,7 +120,7 @@ test('exchange offer locks escrow; a matched pair settles the win on a real Comp
   assert.equal(lay.status, 201);
   assert.equal(lay.data.matchedPairs, 1);
   // The feed reports the match Complete with Alpha the winner -> settle.
-  ingest(fakeRealPayload({ matchId: 880001, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
+  await ingest(fakeRealPayload({ matchId: 880001, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
   const mine = (await call('GET', '/exchange/my-offers', null, token)).data;
   assert.equal(mine[0].status, 'settled');
   const wallet = await call('GET', '/wallet', null, token);
@@ -196,14 +135,14 @@ test('POST /bets is removed (404); GET /bets history still works', async () => {
   const gone = await call('POST', '/bets',
     { eventId: 'cbz-880001', market: 'Match Winner', selection: 'Real Alpha', stake: 10 }, token);
   assert.equal(gone.status, 404);
-  const learner = db.prepare('SELECT id FROM users WHERE email = ?').get('learner@example.com');
-  const betId = insertBet(learner.id, 'cbz-880001', 'Match Winner', 'Real Alpha', 1.9, 100);
+  const learner = await getUser('learner@example.com');
+  const betId = await insertBet(learner.id, 'cbz-880001', 'Match Winner', 'Real Alpha', 1.9, 100);
   const bets = await call('GET', '/bets', null, token);
   assert.ok(bets.data.some((b) => b.id === betId && b.status === 'open'));
 });
 
 test('offer above balance is rejected', async () => {
-  ingest(fakeRealPayload({ matchId: 880002, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 880002, state: 'Preview', status: 'Match starts soon' }));
   const events = (await call('GET', '/sports/events')).data;
   const ev = events.find((e) => e.status === 'upcoming');
   const r = await call('POST', '/exchange/offer', {
@@ -348,18 +287,18 @@ test('admin deduct subtracts credits and refuses overdrafts, admin and bots', as
 });
 
 test('delete refuses a user with open bets, and deletes a clean user', async () => {
-  ingest(fakeRealPayload({ matchId: 880003, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 880003, state: 'Preview', status: 'Match starts soon' }));
   const created = await call('POST', '/admin/users',
     { email: 'bettor@example.com', password: 'secret123', initialBalance: 5000 }, adminToken);
   const uid = created.data.user.id;
   const login = await call('POST', '/auth/login', { email: 'bettor@example.com', password: 'secret123' });
   const ev = (await call('GET', '/sports/events')).data.find((e) => e.id === 'cbz-880003');
-  const betId = insertBet(uid, ev.id, ev.markets[0].name,
+  const betId = await insertBet(uid, ev.id, ev.markets[0].name,
     ev.markets[0].selections[0].name, ev.markets[0].selections[0].odds, 100);
   const refused = await call('DELETE', `/admin/users/${uid}`, null, adminToken);
   assert.equal(refused.status, 400);
   // Settle the bet by reporting the match Complete, then deletion works.
-  ingest(fakeRealPayload({ matchId: 880003, state: 'Complete', status: 'Real Alpha won by 10 runs' }));
+  await ingest(fakeRealPayload({ matchId: 880003, state: 'Complete', status: 'Real Alpha won by 10 runs' }));
   // Hierarchy rule: delete needs a zero balance too — deduct the
   // remaining credits first (the bettor still holds 5000 - 100 + winnings).
   const detail = await call('GET', `/admin/users/${uid}`, null, adminToken);

@@ -5,52 +5,17 @@
 // 403 for players on ALL /admin/* routes, kill-switch (blocked agent
 // freezes its downline's betting), credit caps on agent-created
 // players, agent callers restricted to players, and GET /admin/tree.
-// Same harness style as tests/agent.test.js: temp SAHARA_DB, server on
-// an ephemeral port, real matches enter via the Crex ingest path with
-// fabricated payloads (no network).
+// Same harness style as tests/agent.test.js: Firestore (seedBase),
+// server on an ephemeral port, real matches enter via the Crex ingest
+// path with fabricated payloads (no network).
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
-
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-role-routing-')), 'test.db');
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const {
+  seedBase, insertBet, makeIngest, fakeRealPayload, makeCall,
+} = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload });
-const fakeRealPayload = ({ matchId, state, status, t1 = 'Real Alpha', t2 = 'Real Beta' }) => ({
-  topMatches: {
-    [String(matchId)]: {
-      b: 'T1', c: 'T2', d: state === 'Complete' ? 2 : 1, e: '1', f: 0, fo: 'T20',
-      g: '', h: '', i: '', j: null, k: null, l: null, m: null,
-      n: state === 'Preview' ? 0 : state === 'In Progress' ? 4 : 8,
-      n1: 0, oi: '1', or: 0, q: 'S1',
-      res: state === 'Complete' ? status : null,
-      a: state === 'Complete' ? '' : '&21test',
-      t: 'T20', ti: Date.now(), v: 'V1',
-    },
-  },
-  mapping: {
-    t: [
-      { f_key: 'T1', n: t1, sn: 'RAL' },
-      { f_key: 'T2', n: t2, sn: 'RBE' },
-    ],
-    s: [{ f_key: 'S1', n: 'Fabricated Series (test)', sn: 'FAB' }],
-    v: [{ f_key: 'V1', n: 'Test Oval, Testville' }],
-    p: [], u: [],
-  },
-});
+const ingest = makeIngest(liveStore);
 
 let base; let adminToken; let agentAToken; let agentBToken; let agentDToken; let playerAToken;
 let agentAId; let agentBId; let agentDId; let playerAId; let playerBId; let masterPlayerId;
@@ -62,29 +27,9 @@ const playerAEmail = 'roleplayer@example.com';
 const playerBEmail = 'roleplayerB@example.com';
 const masterPlayerEmail = 'rolemasterplayer@example.com';
 
-const call = async (method, p, body, auth, raw, key) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(auth ? { Authorization: auth } : {}),
-      ...(key ? { 'X-Scraper-Key': key } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  if (raw) return { status: res.status, text: await res.text(), headers: res.headers };
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
-const insertBet = (userId, eventId, market, selection, odds, stake) => {
-  const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
-  const potentialReturn = Math.round(stake * odds * 100) / 100;
-  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(betId, userId, eventId, market, selection, odds, stake, potentialReturn, 'open', new Date().toISOString());
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  changeBalance(user, -stake, 'bet_stake', `Bet ${betId} on ${eventId} (${selection})`);
-  return betId;
-};
+const call = makeCall(() => base);
+// POST /bets is deleted (rebuild B-1): tests that need a bets-table row
+// insert it directly (the row + the stake debit) — see helpers.insertBet.
 const seedScraped = async () => {
   const r = await call('POST', '/api/scraped-rates', {
     source: 'wbhbhks5x3.xyz',
@@ -98,14 +43,14 @@ const seedScraped = async () => {
         { team: 'Real Beta', back: { price: 2.0, amount: null }, lay: { price: 2.0, amount: null }, suspended: false },
       ],
     },
-  }, null, false, 'sahara-demo-scraper-key');
+  }, null, { 'X-Scraper-Key': 'sahara-demo-scraper-key' });
   assert.equal(r.status, 200, `seed scraped: ${JSON.stringify(r.data)}`);
 };
 const placeOffer = async (eventId, token, stake) => call('POST', '/exchange/offer',
   { eventId, selection: 'Real Alpha', side: 'back', odds: 2.0, stake }, token);
 const openEvent = async () => {
   eventSeq += 1;
-  ingest(fakeRealPayload({ matchId: eventSeq, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: eventSeq, state: 'Preview', status: 'Match starts soon' }));
   const events = (await call('GET', '/sports/events')).data;
   return events.find((e) => e.id === `cbz-${eventSeq}`);
 };
@@ -116,6 +61,7 @@ const loginAs = async (email, password) => {
 };
 
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
   adminToken = await loginAs('admin@sahara.local', 'admin1234');
@@ -149,16 +95,16 @@ before(async () => {
   assert.ok(ev, 'openEvent must return an event');
   const market = ev.markets[0].name;
   const sel = ev.markets[0].selections[0].name;
-  betVoidId = insertBet(playerAId, ev.id, market, sel, 2.0, 100);
-  betSettleId = insertBet(playerAId, ev.id, market, sel, 2.0, 100);
-  betCorrectId = insertBet(playerAId, ev.id, market, sel, 2.0, 100);
+  betVoidId = await insertBet(playerAId, ev.id, market, sel, 2.0, 100);
+  betSettleId = await insertBet(playerAId, ev.id, market, sel, 2.0, 100);
+  betCorrectId = await insertBet(playerAId, ev.id, market, sel, 2.0, 100);
   const settled = await call('POST', `/admin/bets/${betCorrectId}/settle`, { result: 'won' }, adminToken);
   assert.equal(settled.status, 200, `settle fixture bet: ${JSON.stringify(settled.data)}`);
   // Scoping fixtures: one bet on an event for agent A's player, one on
   // a different event for agent B's player — same market shape, distinct
   // selection names so a leak is unambiguous.
-  betOwnId = insertBet(playerAId, 'evt-own-branch', 'Match Winner', 'OwnSelection', 2.0, 100);
-  betOtherId = insertBet(playerBId, 'evt-other-branch', 'Match Winner', 'OtherSelection', 2.0, 100);
+  betOwnId = await insertBet(playerAId, 'evt-own-branch', 'Match Winner', 'OwnSelection', 2.0, 100);
+  betOtherId = await insertBet(playerBId, 'evt-other-branch', 'Match Winner', 'OtherSelection', 2.0, 100);
 });
 after(() => server.close());
 

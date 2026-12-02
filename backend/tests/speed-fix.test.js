@@ -2,7 +2,7 @@
 // Tests for the 1 Dec 2026 speed fixes — the admin panel stuck on
 // "loading" because every request paid many synchronous Turso
 // round-trips through the event-loop-blocking DB facade:
-//   * settings cache (server/settings.js): one bulk SELECT per 30s
+//   * settings cache (server/settings.js): one bulk load per 5 s
 //     instead of 10 sequential queries per getSettings() call.
 //   * adminReports bulk load: 4 queries per report response instead
 //     of ~10 per event (N+1). The bundled path must return EXACTLY the
@@ -10,71 +10,67 @@
 //   * bot refresh skip (covered in tests/exchange.test.js): a second
 //     refresh at unchanged prices posts/cancels nothing.
 // Everything is virtual play credits; no real money anywhere.
-const { test } = require('node:test');
+const { test, before } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-speed-')), 'test.db');
 const { liveStore } = require('../server/index');
-const { db } = require('../server/db');
+const { setDoc } = require('../server/firestore');
 const adminReports = require('../server/adminReports');
 const { getSetting, getSettings, invalidateSettingsCache } = require('../server/settings');
+const { seedBase, getCounters, resetCounters } = require('./helpers');
 
-test('settings cache: one bulk load serves repeated reads; invalidate reloads', () => {
-  let loads = 0;
-  const fakeDb = {
-    prepare: () => ({
-      all: () => {
-        loads += 1;
-        return [{ key: 'min_stake', value: '25' }, { key: 'announcement', value: 'hi' }];
-      },
-    }),
-  };
+before(async () => { await seedBase(); });
+
+test('settings cache: one bulk load serves repeated reads; invalidate reloads', async () => {
   invalidateSettingsCache();
-  assert.equal(getSetting(fakeDb, 'min_stake'), 25);
-  assert.equal(getSetting(fakeDb, 'min_stake'), 25);
-  assert.equal(getSetting(fakeDb, 'announcement'), 'hi');
-  assert.equal(getSettings(fakeDb).minStake, 25);
-  assert.equal(getSettings(fakeDb).maxStake, 100000); // default for a missing key
-  assert.equal(loads, 1, 'all reads above must share one bulk SELECT');
+  resetCounters();
+  assert.equal(await getSetting('min_stake'), 10); // seeded default
+  assert.equal(await getSetting('min_stake'), 10);
+  assert.equal(await getSetting('announcement'), '');
+  assert.equal((await getSettings()).minStake, 10);
+  assert.equal((await getSettings()).maxStake, 100000); // default for a missing key
+  assert.equal(getCounters().reads, 1, 'all reads above must share one bulk load');
   invalidateSettingsCache();
-  assert.equal(getSetting(fakeDb, 'min_stake'), 25);
-  assert.equal(loads, 2, 'invalidate forces a fresh bulk load');
+  assert.equal(await getSetting('min_stake'), 10);
+  assert.equal(getCounters().reads, 2, 'invalidate forces a fresh bulk load');
   invalidateSettingsCache();
 });
 
 // Seed one event with a settled legacy bet, an open offer and a
 // settled pair, then prove the bulk-loaded reports are identical to
 // the per-call path.
-function seedReportData() {
+async function seedReportData() {
   const now = new Date().toISOString();
-  const user = (id, email, isBot) => db.prepare(
-    `INSERT INTO users (id, email, username, password_hash, balance, role, is_bot, created_at)
-     VALUES (?, ?, ?, 'x:y', 5000, 'user', ?, ?)`,
-  ).run(id, email, email, isBot ? 1 : 0, now);
-  user('u-p1', 'speed-p1@example.com', false);
-  user('u-p2', 'speed-p2@example.com', false);
-  user('u-bot1', 'speed-bot1@example.com', true);
-  user('u-bot2', 'speed-bot2@example.com', true);
-  db.prepare(
-    `INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at, settled_at)
-     VALUES ('bet-1', 'u-p1', 'cbz-speed1', 'Match Winner', 'Real Alpha', 2.0, 1000, 2000, 'won', ?, ?)`,
-  ).run(now, now);
-  db.prepare(
-    `INSERT INTO exchange_offers (id, user_id, event_id, market, selection, side, odds, stake, escrow_locked, escrow_held, matched_stake, status, created_at, updated_at)
-     VALUES ('off-1', 'u-p1', 'cbz-speed1', 'Match Winner', 'Real Alpha', 'back', 2.0, 500, 500, 500, 0, 'open', ?, ?)`,
-  ).run(now, now);
-  db.prepare(
-    `INSERT INTO exchange_pairs (id, backer_id, layer_id, backer_offer_id, layer_offer_id, event_id, market, selection, odds, stake, liability, status, winner, created_at, settled_at)
-     VALUES ('pair-1', 'u-p1', 'u-p2', 'off-1', 'off-2', 'cbz-speed1', 'Match Winner', 'Real Alpha', 2.0, 1000, 1000, 'settled', 'backer', ?, ?)`,
-  ).run(now, now);
+  const user = (id, email, isBot) => setDoc('users', id, {
+    email, username: email, password_hash: 'x:y', balance: 5000,
+    role: 'user', is_bot: isBot, created_at: now,
+  });
+  await user('u-p1', 'speed-p1@example.com', false);
+  await user('u-p2', 'speed-p2@example.com', false);
+  await user('u-bot1', 'speed-bot1@example.com', true);
+  await user('u-bot2', 'speed-bot2@example.com', true);
+  await setDoc('bets', 'bet-1', {
+    user_id: 'u-p1', event_id: 'cbz-speed1', market: 'Match Winner',
+    selection: 'Real Alpha', odds: 2.0, stake: 1000, potential_return: 2000,
+    status: 'won', created_at: now, settled_at: now,
+  });
+  await setDoc('exchange_offers', 'off-1', {
+    user_id: 'u-p1', event_id: 'cbz-speed1', market: 'Match Winner',
+    selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 500,
+    escrow_locked: 500, escrow_held: 500, matched_stake: 0, status: 'open',
+    created_at: now, updated_at: now,
+  });
+  await setDoc('exchange_pairs', 'pair-1', {
+    backer_id: 'u-p1', layer_id: 'u-p2', backer_offer_id: 'off-1', layer_offer_id: 'off-2',
+    event_id: 'cbz-speed1', market: 'Match Winner', selection: 'Real Alpha',
+    odds: 2.0, stake: 1000, liability: 1000, status: 'settled', winner: 'backer',
+    created_at: now, settled_at: now,
+  });
 }
 
-test('adminReports: bulk-loaded bundle returns exactly the same reports', () => {
-  seedReportData();
-  const data = adminReports.loadReportData(db);
+test('adminReports: bulk-loaded bundle returns exactly the same reports', async () => {
+  await seedReportData();
+  const data = await adminReports.loadReportData();
   assert.equal(data.bets.length, 1);
   assert.equal(data.offers.length, 1);
   assert.equal(data.pairs.length, 1);
@@ -82,29 +78,29 @@ test('adminReports: bulk-loaded bundle returns exactly the same reports', () => 
   assert.equal(data.users.size, 7);
   for (const id of ['u-p1', 'u-p2', 'u-bot1', 'u-bot2']) assert.ok(data.users.has(id));
   assert.deepEqual(
-    adminReports.matchSummaries(db, liveStore, null, data),
-    adminReports.matchSummaries(db, liveStore, null),
+    await adminReports.matchSummaries(liveStore, null, data),
+    await adminReports.matchSummaries(liveStore, null),
     'matchSummaries with bundle must equal the per-call path',
   );
   assert.deepEqual(
-    adminReports.matchReport(db, liveStore, 'cbz-speed1', null, data),
-    adminReports.matchReport(db, liveStore, 'cbz-speed1', null),
+    await adminReports.matchReport(liveStore, 'cbz-speed1', null, data),
+    await adminReports.matchReport(liveStore, 'cbz-speed1', null),
     'matchReport with bundle must equal the per-call path',
   );
   assert.deepEqual(
-    adminReports.listBetsForEvent(db, liveStore, 'cbz-speed1', null, data),
-    adminReports.listBetsForEvent(db, liveStore, 'cbz-speed1', null),
+    await adminReports.listBetsForEvent(liveStore, 'cbz-speed1', null, data),
+    await adminReports.listBetsForEvent(liveStore, 'cbz-speed1', null),
     'listBetsForEvent with bundle must equal the per-call path',
   );
   assert.deepEqual(
-    adminReports.perUserForEvent(db, 'cbz-speed1', null, data),
-    adminReports.perUserForEvent(db, 'cbz-speed1', null),
+    await adminReports.perUserForEvent('cbz-speed1', null, data),
+    await adminReports.perUserForEvent('cbz-speed1', null),
     'perUserForEvent with bundle must equal the per-call path',
   );
   // The user-detail helpers use the bundle internally too.
-  const pl = adminReports.userMatchPL(db, liveStore, 'u-p1');
+  const pl = await adminReports.userMatchPL(liveStore, 'u-p1');
   assert.equal(pl.matches.length, 1);
   assert.equal(pl.matches[0].eventId, 'cbz-speed1');
-  const hist = adminReports.unifiedHistoryForUser(db, liveStore, 'u-p1');
+  const hist = await adminReports.unifiedHistoryForUser(liveStore, 'u-p1');
   assert.ok(hist.length >= 2, 'bet + offer + pair rows for the user');
 });

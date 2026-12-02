@@ -10,26 +10,19 @@
 //   - a second chunked call while one is running is skipped.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-chunk-')), 'test.db');
 process.env.SAHARA_BALL_MS = '60000';
 const { server } = require('../server/index');
-const { db } = require('../server/db');
+const { setDoc, queryRows, wipeAllCollections } = require('../server/firestore');
 const { createLiveStore } = require('../server/liveStore');
 const exchange = require('../server/exchange');
-
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
+const { changeBalance } = require('./helpers');
 
 before(async () => {
+  // Wipe ONLY — no seedBase: planBotRefresh takes the first two
+  // isBot users by email, so the two seeded bots would be planned
+  // instead of this test's own bots.
+  await wipeAllCollections();
   await new Promise((r) => server.listen(0, r));
 });
 after(() => server.close());
@@ -40,8 +33,10 @@ test('chunked bot refresh: returns at once, same end state as sync', async () =>
   const liveStore = createLiveStore();
   const now = new Date().toISOString();
   for (const [id, email] of [['bot-layer', 'layer@sahara.local'], ['bot-backer', 'backer@sahara.local']]) {
-    db.prepare(`INSERT INTO users (id, email, username, password_hash, balance, is_bot, created_at)
-      VALUES (?,?,?,?,?,?,?)`).run(id, email, email.split('@')[0], 'x', 1000000, 1, now);
+    await setDoc('users', id, {
+      email, username: email.split('@')[0], password_hash: 'x', balance: 1000000,
+      is_bot: true, created_at: now,
+    });
   }
   const ev = { id: 'cbz-991001', home: 'Alpha XI', away: 'Beta XI' };
   liveStore.upsertEvent({
@@ -65,45 +60,48 @@ test('chunked bot refresh: returns at once, same end state as sync', async () =>
     ['bot-layer', 'lay', 1.72, ev.home], ['bot-backer', 'back', 1.70, ev.home],
     ['bot-layer', 'lay', 2.02, ev.away], ['bot-backer', 'back', 2.00, ev.away],
   ]) {
-    db.prepare(`INSERT INTO exchange_offers
-      (id, user_id, event_id, market, selection, side, odds, stake, escrow_locked, escrow_held, matched_stake, status, created_at, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
-      `offer-${ev.id}-${botId}-${side}-${sel.replace(/ /g, '')}`, botId, ev.id, 'Match Winner', sel, side, price, 100, 100, 100, 0, 'open', now, now);
+    await setDoc('exchange_offers', `offer-${ev.id}-${botId}-${side}-${sel.replace(/ /g, '')}`, {
+      user_id: botId, event_id: ev.id, market: 'Match Winner', selection: sel, side,
+      odds: price, stake: 100, escrow_locked: 100, escrow_held: 100, matched_stake: 0,
+      status: 'open', created_at: now, updated_at: now,
+    });
   }
-  const resting = () => db.prepare(
-    "SELECT * FROM exchange_offers WHERE event_id = ? AND status IN ('open','partially_matched') ORDER BY selection, side",
-  ).all(ev.id);
+  const resting = async () => (await queryRows('exchange_offers', {
+    filters: [['eventId', '==', ev.id]],
+  })).filter((o) => o.status === 'open' || o.status === 'partially_matched')
+    .sort((a, b) => String(a.selection).localeCompare(String(b.selection))
+      || String(a.side).localeCompare(String(b.side)));
 
-  // The chunked call returns at once (planning only — a few SELECTs).
+  // The chunked call returns at once (planning only — a few reads).
   const t0 = Date.now();
-  const planned = exchange.refreshBotLiquidityChunked(db, liveStore, changeBalance);
+  const planned = await exchange.refreshBotLiquidityChunked(null, liveStore, changeBalance);
   const returnMs = Date.now() - t0;
   assert.equal(planned.chunked, true);
   assert.equal(planned.refreshed, 4, '4 cancels planned');
   assert.equal(planned.posted, 4, '4 creates planned');
   assert.ok(returnMs < 2000, `chunked call should return fast, took ${returnMs}ms`);
   // Nothing has moved yet at return time — the work drains in the background.
-  assert.equal(resting().filter((o) => o.odds === 1.70 || o.odds === 1.72).length, 2,
+  assert.equal((await resting()).filter((o) => o.odds === 1.70 || o.odds === 1.72).length, 2,
     'old-price offers still resting at return time');
 
   // A second call while the first drains is skipped, not queued.
-  const skipped = exchange.refreshBotLiquidityChunked(db, liveStore, changeBalance);
+  const skipped = await exchange.refreshBotLiquidityChunked(null, liveStore, changeBalance);
   assert.equal(skipped.skipped, true);
 
   // Wait for the background work (generous timeout for slow CI).
   const deadline = Date.now() + 15000;
   let done = false;
   while (Date.now() < deadline) {
-    const rows = resting();
+    const rows = await resting();
     if (rows.length === 4 && rows.every((o) => [1.8, 1.82, 2.1, 2.12].includes(o.odds))) { done = true; break; }
     await sleep(100);
   }
   assert.ok(done, 'chunked refresh did not finish with the new prices in 15s');
-  const rows = resting();
+  const rows = await resting();
   assert.deepEqual(rows.map((o) => o.odds).sort(), [1.8, 1.82, 2.1, 2.12]);
   // Same end state as the synchronous refresh: one more sync refresh at
   // unchanged prices does nothing (all offers already at the fresh price).
-  const again = exchange.refreshBotLiquidity(db, liveStore, changeBalance);
+  const again = await exchange.refreshBotLiquidity(null, liveStore, changeBalance);
   assert.equal(again.posted, 0, 'sync refresh after chunked: no re-posts');
   assert.equal(again.refreshed, 0, 'sync refresh after chunked: no cancels');
 });

@@ -7,25 +7,15 @@
 // Everything is virtual play credits.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-positions-')), 'test.db');
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const { setDoc, queryRows } = require('../server/firestore');
+const {
+  seedBase, insertBet, makeIngest, makeCall, getUser,
+} = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
+const ingest = makeIngest(liveStore);
+
 // Fabricated Crex payload (same shape as tests/realdata.test.js).
 const fakePayload = ({ matchId, state, status, format = 'T20', t1 = 'Real Alpha', t2 = 'Real Beta' }) => {
   const nBase = format === 'ODI' ? 1 : format === 'TEST' ? 2 : 0;
@@ -57,18 +47,7 @@ let base;
 let adminToken;
 const tokens = {};
 let eventSeq = 992000;
-const call = async (method, p, body, auth, key) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(auth ? { Authorization: auth } : {}),
-      ...(key ? { 'X-Scraper-Key': key } : {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 const seedScraped = async (home, away, aBack, aLay, bBack, bLay, fancy) => {
   const r = await call('POST', '/api/scraped-rates', {
     source: 'wbhbhks5x3.xyz',
@@ -82,12 +61,12 @@ const seedScraped = async (home, away, aBack, aLay, bBack, bLay, fancy) => {
       ],
     },
     ...(fancy ? { fancy } : {}),
-  }, null, 'sahara-demo-scraper-key');
+  }, null, { 'X-Scraper-Key': 'sahara-demo-scraper-key' });
   assert.equal(r.status, 200, `seed scraped: ${JSON.stringify(r.data)}`);
 };
 const openEvent = async (format, t1, t2, prices = [2.0, 2.0, 2.0, 2.0], fancy) => {
   eventSeq += 1;
-  ingest(fakePayload({ matchId: eventSeq, state: 'Preview', status: 'Match starts soon', format, t1, t2 }));
+  await ingest(fakePayload({ matchId: eventSeq, state: 'Preview', status: 'Match starts soon', format, t1, t2 }));
   await seedScraped(t1, t2, ...prices, fancy);
   const events = (await call('GET', '/sports/events')).data;
   return events.find((e) => e.id === `cbz-${eventSeq}`);
@@ -98,21 +77,10 @@ const positions = (tok, eventId) =>
 const groupFor = (pos, eventId, market = 'Match Winner') =>
   pos.data.positions.find((p) => p.eventId === eventId && p.market === market);
 const ifWins = (group, name) => group.selections.find((s) => s.name === name).ifWins;
-// POST /bets is deleted (B-1): a bookmaker bet fixture is inserted
-// directly (the row + the stake debit), which is what the old route did.
-const insertBet = (userId, eventId, market, selection, odds, stake) => {
-  const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
-  const potentialReturn = Math.round(stake * odds * 100) / 100;
-  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(betId, userId, eventId, market, selection, odds, stake, potentialReturn, 'open', new Date().toISOString());
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  changeBalance(user, -stake, 'bet_stake', `Bet ${betId} on ${eventId} (${selection})`);
-  return betId;
-};
-const userIdOf = (email) => db.prepare('SELECT id FROM users WHERE email = ?').get(email).id;
+const userIdOf = async (email) => (await getUser(email)).id;
 
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
   const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
@@ -136,7 +104,7 @@ test('unmatched back offer: all ifWins zero, escrow reported separately', async 
   assert.equal(r.status, 201);
   const pos = await positions(tokens.a, ev.id);
   assert.equal(pos.status, 200);
-  assert.equal(pos.data.userId, userIdOf('a@example.com'));
+  assert.equal(pos.data.userId, await userIdOf('a@example.com'));
   assert.equal(pos.data.currency, 'DEMO');
   assert.equal(pos.data.virtual, true);
   assert.equal(pos.data.positions.length, 1);
@@ -183,7 +151,8 @@ test('matched at improved odds uses the PAIR odds, not the taker odds', async ()
     { eventId: ev.id, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 300 });
   assert.equal(lay.status, 201);
   assert.equal(lay.data.matchedPairs, 1);
-  const pair = db.prepare('SELECT * FROM exchange_pairs WHERE event_id = ?').get(ev.id);
+  const pairs = await queryRows('exchange_pairs', { filters: [['eventId', '==', ev.id]] });
+  const pair = pairs[0];
   assert.equal(pair.odds, 1.8);
   assert.equal(pair.liability, 240);
   const posA = await positions(tokens.a, ev.id);
@@ -203,21 +172,26 @@ test('Draw pair on a Test match: all three selections priced', async () => {
   // snapshot carries no Draw price, so fail-closed validation 409s it.
   // The pair is seeded directly to prove the 3-way P/L maths.
   const now = new Date().toISOString();
-  const backId = `off-${crypto.randomUUID().slice(0, 8)}`;
-  const layId = `off-${crypto.randomUUID().slice(0, 8)}`;
-  db.prepare(`INSERT INTO exchange_offers (id, user_id, event_id, market, selection, side, odds, stake,
-              escrow_locked, escrow_held, matched_stake, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(backId, userIdOf('a@example.com'), ev.id, 'Match Winner', 'Draw', 'back', 3.0, 100, 100, 0, 100, 'matched', now);
-  db.prepare(`INSERT INTO exchange_offers (id, user_id, event_id, market, selection, side, odds, stake,
-              escrow_locked, escrow_held, matched_stake, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(layId, userIdOf('b@example.com'), ev.id, 'Match Winner', 'Draw', 'lay', 3.0, 100, 200, 0, 100, 'matched', now);
-  db.prepare(`INSERT INTO exchange_pairs (id, event_id, market, selection, backer_offer_id, layer_offer_id,
-              backer_id, layer_id, odds, stake, liability, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(`pair-${crypto.randomUUID().slice(0, 8)}`, ev.id, 'Match Winner', 'Draw', backId, layId,
-      userIdOf('a@example.com'), userIdOf('b@example.com'), 3.0, 100, 200, 'open', now);
+  const aId = await userIdOf('a@example.com');
+  const bId = await userIdOf('b@example.com');
+  const backId = `off-${require('node:crypto').randomUUID()}`;
+  const layId = `off-${require('node:crypto').randomUUID()}`;
+  await setDoc('exchange_offers', backId, {
+    user_id: aId, event_id: ev.id, market: 'Match Winner', selection: 'Draw', side: 'back',
+    odds: 3.0, stake: 100, escrow_locked: 100, escrow_held: 0, matched_stake: 100,
+    status: 'matched', created_at: now,
+  });
+  await setDoc('exchange_offers', layId, {
+    user_id: bId, event_id: ev.id, market: 'Match Winner', selection: 'Draw', side: 'lay',
+    odds: 3.0, stake: 100, escrow_locked: 200, escrow_held: 0, matched_stake: 100,
+    status: 'matched', created_at: now,
+  });
+  await setDoc('exchange_pairs', `pair-${require('node:crypto').randomUUID()}`, {
+    event_id: ev.id, market: 'Match Winner', selection: 'Draw',
+    backer_offer_id: backId, layer_offer_id: layId,
+    backer_id: aId, layer_id: bId, odds: 3.0, stake: 100, liability: 200,
+    status: 'open', created_at: now,
+  });
   const posA = await positions(tokens.a, ev.id);
   const gA = groupFor(posA, ev.id);
   assert.equal(ifWins(gA, 'Draw'), 200);
@@ -232,7 +206,7 @@ test('Draw pair on a Test match: all three selections priced', async () => {
 
 test('open bookmaker bet prices every selection from locked odds', async () => {
   const ev = await openEvent('T20', 'Real Alpha', 'Real Beta');
-  insertBet(userIdOf('c@example.com'), ev.id, 'Match Winner', 'Real Alpha', 1.9, 200);
+  await insertBet(await userIdOf('c@example.com'), ev.id, 'Match Winner', 'Real Alpha', 1.9, 200);
   const pos = await positions(tokens.c, ev.id);
   const g = groupFor(pos, ev.id);
   assert.equal(ifWins(g, 'Real Alpha'), 180); // 200 * 1.9 - 200
@@ -286,7 +260,7 @@ test('settled history: a finished match moves the pair out of open positions', a
   const lay = await offer(tokens.b,
     { eventId: ev.id, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 500 });
   assert.equal(lay.status, 201);
-  ingest(fakePayload({ matchId: eventSeq, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
+  await ingest(fakePayload({ matchId: eventSeq, state: 'Complete', status: 'Real Alpha won by 30 runs' }));
   const posA = await positions(tokens.a, ev.id);
   assert.equal(posA.data.positions.length, 0, 'no open position after settlement');
   const settledA = posA.data.settled.find((s) => s.kind === 'pair' && s.eventId === ev.id);

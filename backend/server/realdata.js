@@ -118,8 +118,8 @@ const FEED_URL = TOP_MATCHES_URL;
 // feed's SV3 detail updates ball-by-ball, so the old "feed refreshes on
 // roughly a 30 s cadence" assumption was wrong. A full poll is cheap —
 // 1 top-matches POST + 1 SV3 GET per live match + mapping only for
-// uncached keys; ingest writes in-memory only, Turso only on settlement
-// — so 10 s costs ~3x the requests of 30 s and no extra Turso writes.
+// uncached keys; ingest writes in-memory only, Firestore only on settlement
+// — so 10 s costs ~3x the requests of 30 s and no extra Firestore writes.
 // Floor 5 s: faster than that would only re-read the same SV3 payload
 // between balls (a ball takes ~25-40 s in any format).
 const POLL_MS = Math.max(5000, Number(process.env.SAHARA_REAL_POLL_MS || 10000));
@@ -840,7 +840,7 @@ const SESSION_OVERS = [5, 10];
 // `settle` = { settleLineBets } (optional — without it, markets are still
 // generated, just never settled). Returns { fancy, markets } where fancy
 // is persisted into the event's real_state blob for the next poll.
-function advanceFancy({ db, changeBalance, settleLineBets }, evId, m, prevFancy, finished) {
+async function advanceFancy({ db, changeBalance, settleLineBets }, evId, m, prevFancy, finished) {
   const winnerMarket = marketsForReal(m)[0];
   if (isTestMatch(m.matchFormat) || m.status === 'upcoming') {
     return { fancy: null, markets: [winnerMarket] };
@@ -877,44 +877,44 @@ function advanceFancy({ db, changeBalance, settleLineBets }, evId, m, prevFancy,
     });
     while (settledEntries.length > 6) settledEntries.shift();
   };
-  const settleOver = (overNo, actual) => {
+  const settleOver = async (overNo, actual) => {
     const names = [`Current Over Runs (Over ${overNo})`, `Next Over Runs (Over ${overNo})`];
-    if (settleLineBets) settleLineBets(db, changeBalance, { id: evId }, names, actual);
+    if (settleLineBets) await settleLineBets(db, changeBalance, { id: evId }, names, actual);
     const line = F.lastLines[names[0]] ?? F.lastLines[names[1]];
     if (line !== undefined) recordSettled(names[0], 'currentOver', line, actual);
   };
-  const settleInningsTotal = (inn, actual) => {
+  const settleInningsTotal = async (inn, actual) => {
     const name = `Innings Total (${inn.team})`;
-    if (settleLineBets) settleLineBets(db, changeBalance, { id: evId }, [name], actual);
+    if (settleLineBets) await settleLineBets(db, changeBalance, { id: evId }, [name], actual);
     const line = F.lastLines[name];
     if (line !== undefined) recordSettled(name, 'inningsTotal', line, actual);
   };
-  const settleFallOfWicket = (inn, actual) => {
+  const settleFallOfWicket = async (inn, actual) => {
     // Guarded by fonwOpen: a wicket that also ends the innings reaches
     // this helper twice (wicket transition + innings close) — settle once.
     if (!F.fonwOpen) return;
     F.fonwOpen = false;
     const name = `Fall of Next Wicket (${inn.team})`;
-    if (settleLineBets) settleLineBets(db, changeBalance, { id: evId }, [name], actual);
+    if (settleLineBets) await settleLineBets(db, changeBalance, { id: evId }, [name], actual);
     const line = F.lastLines[name];
     if (line !== undefined) recordSettled(name, 'fallOfNextWicket', line, actual);
   };
-  const settleSession = (inn, sessionOvers, actual) => {
+  const settleSession = async (inn, sessionOvers, actual) => {
     if (F.sessionsSettled.includes(sessionOvers)) return;
     F.sessionsSettled.push(sessionOvers);
     const name = `Session Runs — First ${sessionOvers} Overs (${inn.team})`;
-    if (settleLineBets) settleLineBets(db, changeBalance, { id: evId }, [name], actual);
+    if (settleLineBets) await settleLineBets(db, changeBalance, { id: evId }, [name], actual);
     const line = F.lastLines[name];
     if (line !== undefined) recordSettled(name, 'session', line, actual);
   };
-  const settleSessionsAtInningsEnd = (inn) => {
+  const settleSessionsAtInningsEnd = async (inn) => {
     // A session the innings outlasted settles on its crossing value
     // (handled by the crossing check); one the innings truncated settles
     // on the final total — the runs actually scored inside the session.
     const balls = oversToBalls(inn.overs);
     for (const s of SESSION_OVERS) {
       if (F.sessionsSettled.includes(s)) continue;
-      settleSession(inn, s, balls >= s * 6 ? runsAtBall(F.obs, s * 6) : inn.runs);
+      await settleSession(inn, s, balls >= s * 6 ? runsAtBall(F.obs, s * 6) : inn.runs);
     }
   };
 
@@ -926,10 +926,10 @@ function advanceFancy({ db, changeBalance, settleLineBets }, evId, m, prevFancy,
     // innings was already closed during the innings break (F.closed).
     const prevInn = inns[F.inningsIndex];
     if (!F.closed) {
-      settleOver(F.overNo, prevInn.runs - runsAtBall(F.obs, (F.overNo - 1) * 6));
-      settleInningsTotal(prevInn, prevInn.runs);
-      settleSessionsAtInningsEnd(prevInn);
-      settleFallOfWicket(prevInn, prevInn.wickets >= 10 ? prevInn.runs : null);
+      await settleOver(F.overNo, prevInn.runs - runsAtBall(F.obs, (F.overNo - 1) * 6));
+      await settleInningsTotal(prevInn, prevInn.runs);
+      await settleSessionsAtInningsEnd(prevInn);
+      await settleFallOfWicket(prevInn, prevInn.wickets >= 10 ? prevInn.runs : null);
     }
     F = {
       inningsIndex: curIdx, team: cur.team, obs: [], overNo: overInProgress(fmt, cur),
@@ -946,28 +946,28 @@ function advanceFancy({ db, changeBalance, settleLineBets }, evId, m, prevFancy,
   }
   // Wicket fell since the last poll (same innings)?
   if (cur.wickets > F.wickets) {
-    settleFallOfWicket(cur, cur.runs); // approx: runs at first sighting
+    await settleFallOfWicket(cur, cur.runs); // approx: runs at first sighting
     F.wickets = cur.wickets;
   }
   // Session boundary crossed since the last poll (same innings)?
   for (const s of SESSION_OVERS) {
     if (!F.sessionsSettled.includes(s) && curBalls >= s * 6) {
-      settleSession(cur, s, runsAtBall(F.obs, s * 6));
+      await settleSession(cur, s, runsAtBall(F.obs, s * 6));
     }
   }
   // Over completed since the last poll (same innings)?
   const nowOver = overInProgress(fmt, cur);
   if (nowOver > F.overNo) {
-    settleOver(F.overNo, runsAtBall(F.obs, F.overNo * 6) - runsAtBall(F.obs, (F.overNo - 1) * 6));
+    await settleOver(F.overNo, runsAtBall(F.obs, F.overNo * 6) - runsAtBall(F.obs, (F.overNo - 1) * 6));
     F.overNo = nowOver;
   }
   // Innings (and possibly the match) is over: close everything left.
   const inningsDone = finished || cur.wickets >= 10 || curBalls >= fmt.balls;
   if (inningsDone && !F.closed) {
-    settleOver(F.overNo, cur.runs - runsAtBall(F.obs, (F.overNo - 1) * 6));
-    settleInningsTotal(cur, cur.runs);
-    settleSessionsAtInningsEnd(cur);
-    settleFallOfWicket(cur, cur.wickets >= 10 ? cur.runs : null);
+    await settleOver(F.overNo, cur.runs - runsAtBall(F.obs, (F.overNo - 1) * 6));
+    await settleInningsTotal(cur, cur.runs);
+    await settleSessionsAtInningsEnd(cur);
+    await settleFallOfWicket(cur, cur.wickets >= 10 ? cur.runs : null);
     F.closed = true;
   }
   F.settled = settledEntries;
@@ -1046,17 +1046,17 @@ function applyTrends(markets, prevMarketsJson) {
 // ------------------------------------------------------------------ ingest
 // Upsert parsed matches into the IN-MEMORY events mirror (liveStore)
 // and settle finished ones. Returns counts. Pure live-data work — no
-// Turso writes anywhere in this path (owner's rule, 1 Dec 2026:
+// Firestore writes anywhere in this path (owner's rule, 1 Dec 2026:
 // SAVE-ONLY-ON-BET — no background polling writes; live data lives in
 // memory only and is rebuilt from the Crex feed on every boot/poll).
 // Settlement IS a bet-lifecycle write (bets/pairs/transactions in
-// Turso) and stays — a finished match settles exactly once, the first
+// Firestore) and stays — a finished match settles exactly once, the first
 // time the feed reports it complete; afterwards the mirror entry is
 // locked as finished and skipped.
 // `db` is only forwarded to the settle functions (which need it for
 // the bet tables); it is never used for events here. Tests drive this
 // with fabricated payloads through the exact production path.
-function ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets }) {
+async function ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets }) {
   const matches = parseCrexTopMatches(payload);
   let upserted = 0;
   let settled = 0;
@@ -1066,7 +1066,7 @@ function ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventV
     // Fancy-market state rides in the mirror entry between polls (was
     // the live_state blob in the events table).
     const isFinished = m.status === 'finished';
-    const advanced = advanceFancy(
+    const advanced = await advanceFancy(
       { db, changeBalance, settleLineBets }, m.id, m,
       existing ? liveStore._fancyFor(m.id) : null, isFinished);
     const markets = applyTrends(advanced.markets,
@@ -1107,11 +1107,14 @@ function ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventV
     const resultBase = { real: true, score: m.score, statusText: m.statusText };
     const stored = liveStore.getEvent(m.id);
     if (outcome.type === 'winner') {
-      settled += settleEvent(db, changeBalance, stored, outcome.winner,
+      // Awaited: the Firestore settle commits BEFORE markFinished
+      // locks the mirror entry, so a failed settle retries next tick
+      // (and the per-bet status guard makes the retry idempotent).
+      settled += await settleEvent(db, changeBalance, stored, outcome.winner,
         { ...resultBase, winner: outcome.winner });
       liveStore.markFinished(m.id, { ...resultBase, winner: outcome.winner });
     } else if (outcome.type === 'void') {
-      settled += settleEventVoid(db, changeBalance, stored,
+      settled += await settleEventVoid(db, changeBalance, stored,
         { ...resultBase, winner: null, void: true, reason: outcome.reason });
       liveStore.markFinished(m.id, { ...resultBase, winner: null, void: true, reason: outcome.reason });
     } else {
@@ -1207,7 +1210,7 @@ function sv3PlayerKeys(raw) {
   return keys;
 }
 
-// NOTE (live/Turso split, 1 Dec 2026): the old pruneLegacyEvents()
+// NOTE (live/Firestore split, 1 Dec 2026): the old pruneLegacyEvents()
 // (DELETE from the events table) is gone — events live in the
 // in-memory mirror now, which prunes itself by age (liveStore).
 // Matches that drop out of the Crex top-20 simply stop being refreshed
@@ -1218,6 +1221,7 @@ function createRealDataPoller({ db, liveStore, changeBalance, settleEvent, settl
   const doFetch = fetchImpl || globalThis.fetch;
   let timer = null;
   let running = false;
+  let inFlight = false;
   let lastOkAt = null;
   let lastError = null;
   let lastCounts = null;
@@ -1247,6 +1251,14 @@ function scorePayload(ev) {
 }
 
   async function pollOnce() {
+    // OVERLAP GUARD: pollOnce is async now (a slow Firestore settle
+    // can outlast the 10 s tick) but setInterval fires regardless — a
+    // second tick must never run while the previous one is still in
+    // flight, or two polls would ingest/settle the same feed snapshot
+    // concurrently. Skipped ticks return ok:false + skipped:true.
+    if (inFlight) return { ok: false, skipped: true, error: 'poll already in flight' };
+    inFlight = true;
+    try {
     try {
       const top = await fetchTopMatches(doFetch);
       const entries = Array.isArray(top)
@@ -1334,7 +1346,7 @@ function scorePayload(ev) {
       for (const ev of liveStore.allEvents()) {
         if (ev.status === 'live' || ev.status === 'finished') beforeScores.set(ev.id, scoreSignature(ev));
       }
-      lastCounts = ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid,
+      lastCounts = await ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid,
         payload: { topMatches: top, mapping, liveDetail }, settleLineBets });
       lastOkAt = nowIso();
       lastError = null;
@@ -1367,6 +1379,9 @@ function scorePayload(ev) {
       lastError = String((err && err.message) || err);
       console.error('[realdata] poll failed:', lastError);
       return { ok: false, error: lastError };
+    }
+    } finally {
+      inFlight = false;
     }
   }
 

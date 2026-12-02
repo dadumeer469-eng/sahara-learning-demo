@@ -10,27 +10,13 @@
 //   - pollMs default is 10000 (floor 5000).
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
-
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-ball-')), 'test.db');
 process.env.SAHARA_BALL_MS = '60000';
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
 const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
 const {
   createRealDataPoller, TOP_MATCHES_URL, MAPPING_URL, SV3_URL,
 } = require('../server/realdata');
-
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
+const { changeBalance } = require('./helpers');
 
 before(async () => {
   await new Promise((r) => server.listen(0, r));
@@ -79,7 +65,7 @@ function makeFetch(headline, balls) {
 test('ball lag: live-score changes broadcast on change, silent when unchanged', async () => {
   const calls = [];
   const poller = createRealDataPoller({
-    db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+    db: null, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
     fetchImpl: makeFetch('1/0(1.3', ['1', '0', '0']),
     onLiveScore: (updates) => calls.push(...updates),
   });
@@ -101,7 +87,7 @@ test('ball lag: live-score changes broadcast on change, silent when unchanged', 
   // (The poller captures its fetch at build time, so a second poller
   // instance carries the new stub.)
   const poller2 = createRealDataPoller({
-    db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+    db: null, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
     fetchImpl: makeFetch('2/0(2.1', ['1', '0', '0', '0']),
     onLiveScore: (updates) => calls.push(...updates),
   });
@@ -149,7 +135,7 @@ test('ball lag: finished match broadcasts once on finishing, then stays silent',
     };
   };
   const poller = createRealDataPoller({
-    db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+    db: null, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
     fetchImpl: finFetch('2/0(2.1', ['1', '0', '0', '0'], false),
     onLiveScore: (updates) => calls.push(...updates),
   });
@@ -161,7 +147,7 @@ test('ball lag: finished match broadcasts once on finishing, then stays silent',
 
   // The match finishes (same score, result set): exactly one broadcast.
   const pollerFin = createRealDataPoller({
-    db, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
+    db: null, liveStore, changeBalance, settleEvent, settleEventVoid, settleLineBets,
     fetchImpl: finFetch('2/0(2.1', ['1', '0', '0', '0'], true),
     onLiveScore: (updates) => calls.push(...updates),
   });

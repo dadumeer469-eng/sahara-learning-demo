@@ -4,11 +4,7 @@
 // See SCRAPED_MARKET_SHAPE.md for the exact JSON shape.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-scraped-test-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, liveStore } = require('../server/index');
 
@@ -145,7 +141,6 @@ test('GET an unknown match key is 404', async () => {
 });
 
 test('GET list prunes snapshots older than ~2h (finished matches drop off)', async () => {
-  const { db } = require('../server/db');
   const stale = sampleSnapshot({
     matchKey: 'stale-match-vs-team', home: 'Stale Match', away: 'Team',
     title: 'Stale Match vs Team',

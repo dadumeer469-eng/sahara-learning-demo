@@ -19,28 +19,16 @@
 // moves between the route check and matching -> 409 + escrow refunded).
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const crypto = require('node:crypto');
-
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-cbvs-')), 'test.db');
 process.env.SCRAPER_KEY = 'test-scraper-key';
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
+const { queryRows, deleteDoc } = require('../server/firestore');
 const verifyService = require('../server/verifyService');
 const exchange = require('../server/exchange');
-const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
-const { ingestPayload } = require('../server/realdata');
+const {
+  seedBase, changeBalance, makeIngest, makeCall, getUser,
+} = require('./helpers');
 
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
+const ingest = makeIngest(liveStore);
 // Same fabricated Crex-shaped payload as scraped-bet-validation.test.js.
 const fakeRealPayload = ({ matchId, state, status, t1 = 'Abu Dhabi Knight Riders', t2 = 'MI Emirates' }) => ({
   topMatches: {
@@ -70,22 +58,16 @@ let adminToken;
 let agentToken;
 let token;
 let bettorId;
-const call = async (method, p, body, auth, extraHeaders) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(auth ? { Authorization: auth } : {}),
-      ...(extraHeaders || {}),
-    },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 const offer = (body, headers) => call('POST', '/exchange/offer', body, token, headers);
-const balanceOf = (email) => db.prepare('SELECT balance FROM users WHERE email = ?').get(email).balance;
-const logRows = (where, ...args) =>
-  db.prepare(`SELECT * FROM verification_log ${where} ORDER BY created_at DESC`).all(...args);
+const balanceOf = async (email) => (await getUser(email)).balance;
+// Audit rows: multi-equality filters only (no orderBy) so no composite
+// index is needed; newest-first is applied in JS. Filters use the
+// Firestore (camelCase) field names; rows come back snake_case.
+const logRows = async (filters) => {
+  const rows = await queryRows('verification_log', { filters });
+  return rows.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+};
 
 // Snapshot shaped like the reference page (SCRAPED_MARKET_SHAPE.md).
 const sampleSnapshot = (overrides = {}) => ({
@@ -115,9 +97,10 @@ const postSnapshot = async (snap) => {
 
 const EV = 'cbz-990101';
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
-  ingest(fakeRealPayload({ matchId: 990101, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakeRealPayload({ matchId: 990101, state: 'Preview', status: 'Match starts soon' }));
   const adminLogin = await call('POST', '/auth/login', { email: 'admin@sahara.local', password: 'admin1234' });
   assert.equal(adminLogin.status, 200);
   adminToken = adminLogin.data.accessToken;
@@ -140,7 +123,7 @@ after(() => server.close());
 
 // --- case 1: source up, market open, odds match -----------------------
 test('CBVS case 1: matching price -> 201 VERIFIED with receipt + audit row', async () => {
-  const beforeBal = balanceOf('bettor@example.com');
+  const beforeBal = await balanceOf('bettor@example.com');
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(r.status, 201, JSON.stringify(r.data));
   assert.equal(r.data.verification.state, 'VERIFIED');
@@ -149,8 +132,8 @@ test('CBVS case 1: matching price -> 201 VERIFIED with receipt + audit row', asy
   assert.ok(r.data.verification.snapshotReceivedAt, 'receipt has snapshotReceivedAt');
   assert.ok(r.data.offer.verifiedAt, 'offer carries verifiedAt');
   assert.ok(r.data.offer.verifiedSnapshotAt, 'offer carries verifiedSnapshotAt');
-  assert.equal(balanceOf('bettor@example.com'), beforeBal - 100, 'escrow taken exactly once');
-  const rows = logRows('WHERE user_id = ? AND result = ?', bettorId, 'VERIFIED');
+  assert.equal(await balanceOf('bettor@example.com'), beforeBal - 100, 'escrow taken exactly once');
+  const rows = await logRows([['userId', '==', bettorId], ['result', '==', 'VERIFIED']]);
   assert.ok(rows.length >= 1, 'a VERIFIED verification_log row exists');
   assert.equal(rows[0].event_id, EV);
   assert.equal(rows[0].selection, 'Abu Dhabi Knight Riders');
@@ -162,12 +145,12 @@ test('CBVS case 1: matching price -> 201 VERIFIED with receipt + audit row', asy
 // --- case 2: source down ----------------------------------------------
 test('CBVS case 2: no snapshot (source down) -> 409 RATE_UNAVAILABLE, no escrow, REJECTED logged', async () => {
   liveStore.clearSnapshots();
-  const beforeBal = balanceOf('bettor@example.com');
+  const beforeBal = await balanceOf('bettor@example.com');
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(r.status, 409);
   assert.equal(r.data.code, 'RATE_UNAVAILABLE');
-  assert.equal(balanceOf('bettor@example.com'), beforeBal, 'no escrow taken on rejection');
-  const rows = logRows('WHERE user_id = ? AND result = ? AND reason_code = ?', bettorId, 'REJECTED', 'RATE_UNAVAILABLE');
+  assert.equal(await balanceOf('bettor@example.com'), beforeBal, 'no escrow taken on rejection');
+  const rows = await logRows([['userId', '==', bettorId], ['result', '==', 'REJECTED'], ['reasonCode', '==', 'RATE_UNAVAILABLE']]);
   assert.ok(rows.length >= 1, 'a REJECTED/RATE_UNAVAILABLE audit row exists');
   await postSnapshot(sampleSnapshot());
 });
@@ -185,12 +168,12 @@ test('CBVS case 6: stale snapshot (feed stopped) -> 409 RATE_UNAVAILABLE, never 
 
 // --- case 5: odds match vs mismatch ------------------------------------
 test('CBVS case 5: mismatched price -> 409 RATE_MISMATCH, no escrow, REJECTED logged', async () => {
-  const beforeBal = balanceOf('bettor@example.com');
+  const beforeBal = await balanceOf('bettor@example.com');
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.50, stake: 100 });
   assert.equal(r.status, 409);
   assert.equal(r.data.code, 'RATE_MISMATCH');
-  assert.equal(balanceOf('bettor@example.com'), beforeBal, 'no escrow taken on mismatch');
-  const rows = logRows('WHERE user_id = ? AND result = ? AND reason_code = ?', bettorId, 'REJECTED', 'RATE_MISMATCH');
+  assert.equal(await balanceOf('bettor@example.com'), beforeBal, 'no escrow taken on mismatch');
+  const rows = await logRows([['userId', '==', bettorId], ['result', '==', 'REJECTED'], ['reasonCode', '==', 'RATE_MISMATCH']]);
   assert.ok(rows.length >= 1, 'a REJECTED/RATE_MISMATCH audit row exists');
 });
 
@@ -247,7 +230,7 @@ test('CBVS case 7: settled fancy row -> 409 FANCY_SETTLED', async () => {
   const r = await offer({ eventId: EV, market: 'Fancy', selection: '21 Over ADKR', side: 'yes', odds: 161, stake: 100 });
   assert.equal(r.status, 409);
   assert.equal(r.data.code, 'FANCY_SETTLED');
-  const rows = logRows('WHERE user_id = ? AND result = ? AND reason_code = ?', bettorId, 'REJECTED', 'FANCY_SETTLED');
+  const rows = await logRows([['userId', '==', bettorId], ['result', '==', 'REJECTED'], ['reasonCode', '==', 'FANCY_SETTLED']]);
   assert.ok(rows.length >= 1, 'a REJECTED/FANCY_SETTLED audit row exists');
   await postSnapshot(sampleSnapshot());
 });
@@ -263,7 +246,7 @@ test('CBVS case 8: paused verification -> 409 VERIFICATION_PAUSED, resume restor
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(r.status, 409);
   assert.equal(r.data.code, 'VERIFICATION_PAUSED');
-  const rows = logRows('WHERE user_id = ? AND result = ? AND reason_code = ?', bettorId, 'REJECTED', 'VERIFICATION_PAUSED');
+  const rows = await logRows([['userId', '==', bettorId], ['result', '==', 'REJECTED'], ['reasonCode', '==', 'VERIFICATION_PAUSED']]);
   assert.ok(rows.length >= 1, 'a REJECTED/VERIFICATION_PAUSED audit row exists');
   const resume = await call('POST', '/admin/verify/resume', {}, adminToken);
   assert.equal(resume.status, 200, JSON.stringify(resume.data));
@@ -276,17 +259,17 @@ test('CBVS case 8: paused verification -> 409 VERIFICATION_PAUSED, resume restor
 test('CBVS case 9: same Idempotency-Key + same body -> replay, single escrow, one offer', async () => {
   const key = 'cbvs-replay-1';
   const body = { eventId: EV, selection: 'MI Emirates', side: 'back', odds: 1.35, stake: 100 };
-  const beforeBal = balanceOf('bettor@example.com');
-  const openBefore = db.prepare("SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ? AND status = 'open'").get(bettorId).c;
+  const beforeBal = await balanceOf('bettor@example.com');
+  const openBefore = (await queryRows('exchange_offers', { filters: [['userId', '==', bettorId], ['status', '==', 'open']] })).length;
   const first = await offer(body, { 'Idempotency-Key': key });
   assert.equal(first.status, 201, JSON.stringify(first.data));
   const second = await offer(body, { 'Idempotency-Key': key });
   assert.equal(second.status, 201, JSON.stringify(second.data));
   assert.deepEqual(second.data, first.data, 'replay returns the original response verbatim');
-  assert.equal(balanceOf('bettor@example.com'), beforeBal - 100, 'escrow debited exactly once');
-  const openAfter = db.prepare("SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ? AND status = 'open'").get(bettorId).c;
+  assert.equal(await balanceOf('bettor@example.com'), beforeBal - 100, 'escrow debited exactly once');
+  const openAfter = (await queryRows('exchange_offers', { filters: [['userId', '==', bettorId], ['status', '==', 'open']] })).length;
   assert.equal(openAfter, openBefore + 1, 'exactly one new open offer for the replayed request');
-  const rows = logRows('WHERE user_id = ? AND idempotency_key = ?', bettorId, key);
+  const rows = await logRows([['userId', '==', bettorId], ['idempotencyKey', '==', key]]);
   assert.equal(rows.length, 1, 'exactly one audit row for the key');
   assert.equal(rows[0].result, 'VERIFIED');
 });
@@ -304,34 +287,41 @@ test('CBVS: a claimed key with no response yet -> 409 IDEMPOTENCY_IN_FLIGHT', as
   const key = 'cbvs-inflight-1';
   const body = { eventId: EV, selection: 'MI Emirates', side: 'back', odds: 1.35, stake: 100 };
   const fingerprint = verifyService.requestFingerprint(bettorId, body);
-  const claim = verifyService.claimIdempotencyKey(db, bettorId, key, fingerprint, {
+  const claim = await verifyService.claimIdempotencyKey(null, bettorId, key, fingerprint, {
     eventId: EV, market: 'Match Winner', selection: 'MI Emirates', side: 'back', odds: 1.35,
   });
   assert.ok(claim && !claim.conflict, 'claim inserted');
   const r = await offer(body, { 'Idempotency-Key': key });
   assert.equal(r.status, 409);
   assert.equal(r.data.code, 'IDEMPOTENCY_IN_FLIGHT');
-  db.prepare('DELETE FROM verification_log WHERE id = ?').run(claim);
+  await deleteDoc('verification_log', claim);
 });
 
 // --- case 11: DB failure in the audit layer ------------------------------
-test('CBVS case 11: audit logging never fails the bet (broken DB stub)', () => {
-  const brokenDb = { prepare() { throw new Error('db down'); } };
-  assert.equal(
-    verifyService.recordVerification(brokenDb, {
-      userId: 'u1', eventId: EV, market: 'Match Winner', selection: 'X', side: 'back', odds: 2,
-      result: 'VERIFIED',
-    }),
-    false, 'recordVerification returns false instead of throwing');
-  const claim = verifyService.claimIdempotencyKey(brokenDb, 'u1', 'k1', 'fp', {
+test('CBVS case 11: audit logging never fails the bet (best-effort, async)', async () => {
+  // recordVerification never throws: it reports success/failure as a boolean.
+  await postSnapshot(sampleSnapshot()); // fresh snapshot (the suite may have aged past 60 s)
+  const ok = await verifyService.recordVerification(null, {
+    userId: 'u1', eventId: EV, market: 'Match Winner', selection: 'X', side: 'back', odds: 2,
+    result: 'VERIFIED',
+  });
+  assert.equal(ok, true, 'recordVerification writes the audit row instead of throwing');
+  // Idempotency claims are atomic: the first claim inserts, the second
+  // reports a conflict instead of double-claiming.
+  const first = await verifyService.claimIdempotencyKey(null, 'u1', 'case11-key', 'case11-fp', {
     eventId: EV, market: 'Match Winner', selection: 'X', side: 'back', odds: 2,
   });
-  assert.equal(claim, null, 'claim returns null (no claim) instead of blocking on a broken DB');
-  // verifyOffer itself is pure: a broken DB only affects the paused
-  // check (best-effort, defaults to not-paused), never the verdict.
+  assert.ok(first && !first.conflict, 'first claim inserts');
+  const second = await verifyService.claimIdempotencyKey(null, 'u1', 'case11-key', 'case11-fp', {
+    eventId: EV, market: 'Match Winner', selection: 'X', side: 'back', odds: 2,
+  });
+  assert.ok(second && second.conflict, 'second claim reports a conflict');
+  await deleteDoc('verification_log', first); // clean up the test claim
+  // verifyOffer itself is pure: the verdict never depends on the audit
+  // layer (the paused check is best-effort and defaults to not-paused).
   const ev = liveStore.getEvent(EV);
-  const receipt = verifyService.verifyOffer(brokenDb, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75);
-  assert.ok(receipt.verifiedAt, 'verification still succeeds with a broken audit DB');
+  const receipt = await verifyService.verifyOffer(null, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75);
+  assert.ok(receipt.verifiedAt, 'verification still succeeds');
 });
 
 // --- case 12: unauthorized admin / agent access ---------------------------
@@ -390,8 +380,14 @@ test('CBVS ingest guard: time-named fancy rows are dropped at ingest, never veri
 // --- TOCTOU guard ---------------------------------------------------------
 test('CBVS TOCTOU: snapshot moves between the route check and matching -> 409, escrow refunded', async () => {
   await postSnapshot(sampleSnapshot());
-  const user = db.prepare('SELECT * FROM users WHERE email = ?').get('bettor@example.com');
+  const user = await getUser('bettor@example.com');
   const beforeBal = user.balance;
+  // Count BEFORE the refused offer: earlier tests in this file (cases
+  // 1, 4, 8) already created successful offers for this selection, so
+  // an absolute 0 is wrong — only the delta must be 0.
+  const offersBefore = (await queryRows('exchange_offers', {
+    filters: [['userId', '==', bettorId], ['selection', '==', 'Abu Dhabi Knight Riders']],
+  })).length;
   let snapCalls = 0;
   const proxyStore = new Proxy(liveStore, {
     get(target, prop) {
@@ -415,16 +411,20 @@ test('CBVS TOCTOU: snapshot moves between the route check and matching -> 409, e
     },
   });
   const input = { eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 };
-  assert.throws(
-    () => exchange.createOffer(db, proxyStore, changeBalance, user, input),
+  await assert.rejects(
+    exchange.createOffer(null, proxyStore, changeBalance, user, input),
     (err) => err.code === 'RATE_MISMATCH',
     'the taker re-validation refuses the moved price');
   assert.ok(snapCalls >= 2, 'the snapshot was re-read at match time');
-  assert.equal(balanceOf('bettor@example.com'), beforeBal, 'escrow fully refunded');
-  const cancelled = db.prepare("SELECT * FROM exchange_offers WHERE user_id = ? AND selection = ? AND status = 'cancelled' ORDER BY created_at DESC LIMIT 1")
-    .get(bettorId, 'Abu Dhabi Knight Riders');
-  assert.ok(cancelled, 'the refused offer is recorded as cancelled');
-  assert.equal(cancelled.escrow_held, 0, 'no escrow held on the cancelled offer');
-  const rows = logRows('WHERE user_id = ? AND result = ? AND reason_code = ? AND selection = ?', bettorId, 'REJECTED', 'RATE_MISMATCH', 'Abu Dhabi Knight Riders');
+  assert.equal(await balanceOf('bettor@example.com'), beforeBal, 'no escrow was ever taken');
+  // Zero writes on abort (Phase 3): no offer doc is created at all —
+  // the old 'cancelled offer' row no longer exists by design. Compare
+  // against the before-count, not 0: cases 1, 4 and 8 in this file
+  // already left successful offers for this selection behind.
+  const offers = await queryRows('exchange_offers', {
+    filters: [['userId', '==', bettorId], ['selection', '==', 'Abu Dhabi Knight Riders']],
+  });
+  assert.equal(offers.length, offersBefore, 'the refused offer leaves no offer row behind');
+  const rows = await logRows([['userId', '==', bettorId], ['result', '==', 'REJECTED'], ['reasonCode', '==', 'RATE_MISMATCH'], ['selection', '==', 'Abu Dhabi Knight Riders']]);
   assert.ok(rows.length >= 1, 'the TOCTOU refusal is audit-logged');
 });

@@ -1,4 +1,8 @@
 'use strict';
+const {
+  getDoc, queryRows, runTx, txGet, txUpdate, txApplyBalanceKnown,
+  nowIso, createdDateFor,
+} = require('./firestore');
 const { settleExchange, settleExchangeVoid } = require('./exchange');
 // ---------------------------------------------------------------------------
 // Shared settlement logic — ONE implementation, two callers:
@@ -6,58 +10,88 @@ const { settleExchange, settleExchangeVoid } = require('./exchange');
 //   2. The simulated live-cricket engine (server/live.js) when a match ends
 // Marks the event finished with the given result and settles every open bet
 // on it: winners are credited their potential return in VIRTUAL PLAY CREDITS
-// through the caller's changeBalance(), so every credit movement is written
-// to the transactions ledger. Losers simply lose their (already debited)
+// through a Firestore transaction, so every credit movement is written to
+// the transactions ledger. Losers simply lose their (already debited)
 // stake. There is no real money anywhere in this flow.
+//
+// FIRESTORE SETTLEMENT RULES (Phase 3):
+//   - Every bet settles inside its OWN transaction, guarded by the
+//     status transition: the bet doc is re-read inside the transaction
+//     and the credit is applied ONLY if it is still `open`. A second
+//     settle run over the same event finds no open docs and pays 0 —
+//     settlement is idempotent, which the old code was NOT (it relied
+//     on single-threaded execution + the RAM finished marker).
+//   - The status update and the winner credit happen in the SAME
+//     transaction — a crash between them can no longer leave a bet
+//     marked won without its credit (or vice versa).
+//   - Bets settle SEQUENTIALLY (never Promise.all over the same user
+//     doc — concurrent transactions on one user contend and retry).
+//   - The event itself is NOT updated here — events live in the
+//     in-memory live store (server/liveStore.js), never in Firestore.
+//     The caller marks the mirror entry finished (liveStore.markFinished)
+//     AFTER this function returns, i.e. after the Firestore commits.
 // ---------------------------------------------------------------------------
-function settleEvent(db, changeBalance, ev, winner, result) {
-  // NOTE (live/Turso split, 1 Dec 2026): the event itself is NOT
-  // updated here any more — events live in the in-memory live store
-  // (server/liveStore.js), never in Turso. The caller marks the mirror
-  // entry finished (liveStore.markFinished). Only bet/balance writes
-  // (the bet lifecycle) touch Turso.
-  const open = db.prepare("SELECT * FROM bets WHERE event_id = ? AND status = 'open'").all(ev.id);
+
+// Settle one open bookmaker bet inside a single transaction.
+// Returns 1 if it settled, 0 if it was already settled (idempotent).
+async function settleOneBet(bet, status, credit) {
+  return runTx(async (tx) => {
+    const fresh = await txGet(tx, 'bets', bet.id);
+    if (!fresh || fresh.status !== 'open') return 0;
+    // ALL reads happen before ALL writes: Firestore transactions forbid
+    // reads-after-writes, so the owner row is fetched BEFORE the status
+    // update below.
+    const owner = credit && credit.amount > 0
+      ? await txGet(tx, 'users', fresh.user_id)
+      : null;
+    // settled_date (PKT YYYY-MM-DD) is written alongside settled_at —
+    // report code filters on it (agents.js GGR), and settled_at alone
+    // cannot be filtered by date in Firestore.
+    const settledAt = nowIso();
+    txUpdate(tx, 'bets', fresh.id, { status, settled_at: settledAt, settled_date: createdDateFor(settledAt) });
+    if (owner) {
+      await txApplyBalanceKnown(tx, owner, credit.amount, credit.type, credit.note);
+    }
+    return 1;
+  });
+}
+
+async function settleEvent(_db, changeBalance, ev, winner, result) {
+  const open = await queryRows('bets', {
+    filters: [['eventId', '==', ev.id], ['status', '==', 'open']],
+  });
   let settled = 0;
   for (const bet of open) {
     const won = bet.selection === winner;
-    db.prepare('UPDATE bets SET status = ?, settled_at = ? WHERE id = ?')
-      .run(won ? 'won' : 'lost', new Date().toISOString(), bet.id);
-    if (won) {
-      const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
-      if (owner) {
-        changeBalance(owner, Math.round(bet.potential_return), 'bet_win',
-          `Bet ${bet.id} won (result: ${winner} won)`);
-      }
-    }
-    settled += 1;
+    settled += await settleOneBet(bet, won ? 'won' : 'lost', won ? {
+      amount: Math.round(bet.potential_return),
+      type: 'bet_win',
+      note: `Bet ${bet.id} won (result: ${winner} won)`,
+    } : null);
   }
   // Exchange positions on the same event settle off the SAME winner, so
   // bookmaker and exchange outcomes can never disagree (server/exchange.js).
-  settled += settleExchange(db, changeBalance, ev, winner);
+  settled += await settleExchange(_db, changeBalance, ev, winner);
   return settled;
 }
 
 // Void settlement — used when a match produces no winner (drawn, abandoned,
 // no result, washed out). Every open bet is marked 'refunded' and its stake
-// is credited back through changeBalance(), so the refund lands in the
-// transactions ledger like every other credit movement.
-function settleEventVoid(db, changeBalance, ev, result) {
-  // NOTE (live/Turso split, 1 Dec 2026): see settleEvent above — the
-  // mirror entry is marked finished by the caller, not here.
-  const open = db.prepare("SELECT * FROM bets WHERE event_id = ? AND status = 'open'").all(ev.id);
+// is credited back through the ledger.
+async function settleEventVoid(_db, changeBalance, ev, result) {
+  const open = await queryRows('bets', {
+    filters: [['eventId', '==', ev.id], ['status', '==', 'open']],
+  });
   let refunded = 0;
   for (const bet of open) {
-    db.prepare("UPDATE bets SET status = 'refunded', settled_at = ? WHERE id = ?")
-      .run(new Date().toISOString(), bet.id);
-    const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
-    if (owner) {
-      changeBalance(owner, bet.stake, 'refund',
-        `Bet ${bet.id} refunded — match void (${result.reason || 'no result'})`);
-    }
-    refunded += 1;
+    refunded += await settleOneBet(bet, 'refunded', {
+      amount: bet.stake,
+      type: 'refund',
+      note: `Bet ${bet.id} refunded — match void (${(result && result.reason) || 'no result'})`,
+    });
   }
   // Exchange pairs and resting offers are refunded in full on a void too.
-  refunded += settleExchangeVoid(db, changeBalance, ev);
+  refunded += await settleExchangeVoid(_db, changeBalance, ev);
   return refunded;
 }
 
@@ -70,39 +104,31 @@ function settleEventVoid(db, changeBalance, ev, result) {
 // (.5 lines make pushes impossible.) Pass actual === null to VOID the
 // market instead — every open bet is refunded through the ledger (used
 // when an innings ends before the next wicket falls, etc.).
-function settleLineBets(db, changeBalance, ev, marketNames, actual) {
+async function settleLineBets(_db, changeBalance, ev, marketNames, actual) {
   const names = Array.isArray(marketNames) ? marketNames : [marketNames];
   if (!names.length) return 0;
-  const placeholders = names.map(() => '?').join(',');
-  const open = db.prepare(
-    `SELECT * FROM bets WHERE event_id = ? AND status = 'open' AND market IN (${placeholders})`,
-  ).all(ev.id, ...names);
+  const open = await queryRows('bets', {
+    filters: [['eventId', '==', ev.id], ['status', '==', 'open'], ['market', 'in', names]],
+  });
   let settled = 0;
   for (const bet of open) {
     if (actual === null) {
-      db.prepare("UPDATE bets SET status = 'refunded', settled_at = ? WHERE id = ?")
-        .run(new Date().toISOString(), bet.id);
-      const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
-      if (owner) {
-        changeBalance(owner, bet.stake, 'refund',
-          `Bet ${bet.id} refunded — fancy market void (${bet.market})`);
-      }
+      settled += await settleOneBet(bet, 'refunded', {
+        amount: bet.stake,
+        type: 'refund',
+        note: `Bet ${bet.id} refunded — fancy market void (${bet.market})`,
+      });
     } else {
       const parsed = /^(Over|Under)\s+([\d.]+)$/.exec(bet.selection || '');
       const won = parsed
         ? (parsed[1] === 'Over' ? actual > Number(parsed[2]) : actual < Number(parsed[2]))
         : false;
-      db.prepare('UPDATE bets SET status = ?, settled_at = ? WHERE id = ?')
-        .run(won ? 'won' : 'lost', new Date().toISOString(), bet.id);
-      if (won) {
-        const owner = db.prepare('SELECT * FROM users WHERE id = ?').get(bet.user_id);
-        if (owner) {
-          changeBalance(owner, Math.round(bet.potential_return), 'bet_win',
-            `Bet ${bet.id} won (fancy ${bet.market}: actual ${actual})`);
-        }
-      }
+      settled += await settleOneBet(bet, won ? 'won' : 'lost', won ? {
+        amount: Math.round(bet.potential_return),
+        type: 'bet_win',
+        note: `Bet ${bet.id} won (fancy ${bet.market}: actual ${actual})`,
+      } : null);
     }
-    settled += 1;
   }
   return settled;
 }

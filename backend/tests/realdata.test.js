@@ -5,54 +5,26 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
-const crypto = require('node:crypto');
 
-process.env.SAHARA_DB = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'sahara-real-')), 'test.db');
 process.env.SAHARA_BALL_MS = '60000'; // live engine is never started here
 const { server, liveStore } = require('../server/index');
-const { db } = require('../server/db');
-const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
 const {
-  parseCrexTopMatches, classifyOutcome, ingestPayload, oversToBalls, marketsForReal,
+  parseCrexTopMatches, classifyOutcome, oversToBalls, marketsForReal,
 } = require('../server/realdata');
+const {
+  seedBase, insertBet, makeIngest, makeCall, getUser,
+} = require('./helpers');
 
-// Same ledger-writing balance helper the server uses (index.js keeps its
-// own copy; settlement only depends on this behaviour).
-function changeBalance(user, amount, type, note) {
-  const balanceAfter = user.balance + amount;
-  db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(balanceAfter, user.id);
-  db.prepare('INSERT INTO transactions (id, user_id, type, amount, balance_after, note, created_at) VALUES (?,?,?,?,?,?,?)')
-    .run(`txn-${crypto.randomUUID().slice(0, 8)}`, user.id, type, amount, balanceAfter, note, new Date().toISOString());
-  return balanceAfter;
-}
-const ingest = (payload) => ingestPayload({ liveStore, db, changeBalance, settleEvent, settleEventVoid, payload, settleLineBets });
+const ingest = makeIngest(liveStore);
 const { parseCrexTopMatches: parseHome, marketsForReal: mktsFor } = require('../server/realdata');
 // POST /bets is deleted (rebuild B-1): tests that need a bets-table row
 // insert it directly (the row + the stake debit), which is what the old
-// route did before returning.
-const insertBet = (userId, eventId, market, selection, odds, stake) => {
-  const betId = `bet-${crypto.randomUUID().slice(0, 8)}`;
-  const potentialReturn = Math.round(stake * odds * 100) / 100;
-  db.prepare(`INSERT INTO bets (id, user_id, event_id, market, selection, odds, stake, potential_return, status, created_at)
-              VALUES (?,?,?,?,?,?,?,?,?,?)`)
-    .run(betId, userId, eventId, market, selection, odds, stake, potentialReturn, 'open', new Date().toISOString());
-  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  changeBalance(user, -stake, 'bet_stake', `Bet ${betId} on ${eventId} (${selection})`);
-  return betId;
-};
-const userIdOf = (email) => db.prepare('SELECT id FROM users WHERE email = ?').get(email).id;
+// route did before returning — see helpers.insertBet.
+const userIdOf = async (email) => (await getUser(email)).id;
 
 let base; let token; let adminToken;
-const call = async (method, p, body, auth) => {
-  const res = await fetch(base + p, {
-    method,
-    headers: { 'Content-Type': 'application/json', ...(auth ? { Authorization: auth } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  });
-  return { status: res.status, data: await res.json().catch(() => ({})) };
-};
+const call = makeCall(() => base);
 // Public registration is disabled — test users are created by the admin
 // with 5,000 initial play credits, then logged in.
 const adminCreateToken = async (email) => {
@@ -69,6 +41,7 @@ const adminCreateToken = async (email) => {
   return login.data.accessToken;
 };
 before(async () => {
+  await seedBase();
   await new Promise((r) => server.listen(0, r));
   base = `http://127.0.0.1:${server.address().port}`;
   token = await adminCreateToken('real@example.com'); // starts with 5000 play credits
@@ -148,7 +121,7 @@ test('parser: saved real Crex sample parses into real matches', () => {
 });
 
 test('flag keys: ingest round-trip — /sports/events/:id carries homeFlagKey/awayFlagKey', async () => {
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990050, state: 'In Progress', status: 'Alpha XI innings in progress',
     score: { team1Score: { inngs1: { inningsId: 1, runs: 120, wickets: 2, overs: 15.0 } } },
   }));
@@ -194,7 +167,7 @@ test('markets: upcoming real T20 is near-even 1.90/1.90; Test has a Draw', () =>
 
 // ------------------------------------------------- integration via ingest
 test('ingest: real upcoming match is listed with real:true and takes a bet', async () => {
-  ingest(fakePayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakePayload({ matchId: 990001, state: 'Preview', status: 'Match starts soon' }));
   const events = (await call('GET', '/sports/events')).data;
   const ev = events.find((e) => e.id === 'cbz-990001');
   assert.ok(ev, 'real event listed');
@@ -204,7 +177,7 @@ test('ingest: real upcoming match is listed with real:true and takes a bet', asy
   assert.equal(ev.status, 'upcoming');
   assert.deepEqual(ev.markets[0].selections.map((s) => s.odds), [1.9, 1.9]);
 
-  const betId = insertBet(userIdOf('real@example.com'), ev.id,
+  const betId = await insertBet(await userIdOf('real@example.com'), ev.id,
     'Match Winner', 'Alpha XI', 1.9, 200);
   assert.ok(betId);
   assert.equal((await call('GET', '/wallet', null, token)).data.balance, 4800);
@@ -215,7 +188,7 @@ test('settlement (test): fabricated Complete payload pays the winner bet', async
     team1Score: { inngs1: { inningsId: 1, runs: 180, wickets: 6, overs: 20 } },
     team2Score: { inngs1: { inningsId: 2, runs: 150, wickets: 9, overs: 20 } },
   };
-  const out = ingest(fakePayload({
+  const out = await ingest(fakePayload({
     matchId: 990001, state: 'Complete', status: 'Alpha XI won by 30 runs', score,
   }));
   assert.equal(out.settled, 1);
@@ -229,7 +202,7 @@ test('settlement (test): fabricated Complete payload pays the winner bet', async
   assert.equal(ev.result.winner, 'Alpha XI');
   assert.equal(ev.result.real, true);
   // Re-ingesting the same Complete payload must NOT settle twice.
-  const again = ingest(fakePayload({
+  const again = await ingest(fakePayload({
     matchId: 990001, state: 'Complete', status: 'Alpha XI won by 30 runs', score,
   }));
   assert.equal(again.settled, 0);
@@ -237,12 +210,12 @@ test('settlement (test): fabricated Complete payload pays the winner bet', async
 });
 
 test('settlement (test): drawn real match VOIDS and refunds the stake', async () => {
-  ingest(fakePayload({ matchId: 990002, state: 'Preview', status: 'Match starts soon' }));
+  await ingest(fakePayload({ matchId: 990002, state: 'Preview', status: 'Match starts soon' }));
   const before = (await call('GET', '/wallet', null, token)).data.balance;
-  const betId = insertBet(userIdOf('real@example.com'), 'cbz-990002',
+  const betId = await insertBet(await userIdOf('real@example.com'), 'cbz-990002',
     'Match Winner', 'Beta XI', 1.9, 300);
   assert.equal((await call('GET', '/wallet', null, token)).data.balance, before - 300);
-  ingest(fakePayload({ matchId: 990002, state: 'Complete', status: 'Match drawn' }));
+  await ingest(fakePayload({ matchId: 990002, state: 'Complete', status: 'Match drawn' }));
   const bets = (await call('GET', '/bets', null, token)).data;
   const mine = bets.find((b) => b.id === betId);
   assert.equal(mine.status, 'refunded');
@@ -253,10 +226,10 @@ test('settlement (test): drawn real match VOIDS and refunds the stake', async ()
 });
 
 test('settlement (test): unparseable winner leaves the bet OPEN', async () => {
-  ingest(fakePayload({ matchId: 990003, state: 'Preview', status: 'Match starts soon' }));
-  const betId = insertBet(userIdOf('real@example.com'), 'cbz-990003',
+  await ingest(fakePayload({ matchId: 990003, state: 'Preview', status: 'Match starts soon' }));
+  const betId = await insertBet(await userIdOf('real@example.com'), 'cbz-990003',
     'Match Winner', 'Alpha XI', 1.9, 100);
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990003, state: 'Complete', status: 'A thriller at the Test Oval',
   }));
   const bets = (await call('GET', '/bets', null, token)).data;
@@ -275,7 +248,7 @@ test('fancy markets: live match offers over/session markets with model lines', a
   const score = {
     team1Score: { inngs1: { inningsId: 1, runs: 36, wickets: 1, overs: 4.0 } },
   };
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990010, state: 'In Progress', status: 'Alpha XI innings in progress', score,
   }));
   const ev = (await call('GET', '/sports/events/cbz-990010')).data;
@@ -295,25 +268,25 @@ test('fancy markets: live match offers over/session markets with model lines', a
 
 test('fancy settlement (test): current-over bet settles when the over ends', async () => {
   // Over 5 progresses: 41/1 after 4.3 overs -> line moves to 9.5.
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990010, state: 'In Progress', status: 'Alpha XI innings in progress',
     score: { team1Score: { inngs1: { inningsId: 1, runs: 41, wickets: 1, overs: 4.3 } } },
   }));
   let ev = (await call('GET', '/sports/events/cbz-990010')).data;
   const cur = ev.markets.find((mk) => mk.name === 'Current Over Runs (Over 5)');
   assert.equal(cur.line, 9.5);
-  const fancyId = userIdOf('fancy@example.com');
+  const fancyId = await userIdOf('fancy@example.com');
   const before = (await call('GET', '/wallet', null, fancyToken)).data.balance;
   const placedOdds = cur.selections.find((s) => s.name === 'Over 9.5').odds;
-  const betId = insertBet(fancyId, 'cbz-990010', cur.name, 'Over 9.5', placedOdds, 100);
+  const betId = await insertBet(fancyId, 'cbz-990010', cur.name, 'Over 9.5', placedOdds, 100);
   assert.equal((await call('GET', '/wallet', null, fancyToken)).data.balance, before - 100);
   // A next-over bet placed now must NOT settle when over 5 ends.
   const next = ev.markets.find((mk) => mk.name === 'Next Over Runs (Over 6)');
   const nextOdds = next.selections[0].odds;
-  const bet2Id = insertBet(fancyId, 'cbz-990010', next.name, next.selections[0].name, nextOdds, 50);
+  const bet2Id = await insertBet(fancyId, 'cbz-990010', next.name, next.selections[0].name, nextOdds, 50);
 
   // Over 5 completes at exactly 5.0 overs, 47/1 -> over total = 47-36 = 11.
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990010, state: 'In Progress', status: 'Alpha XI innings in progress',
     score: { team1Score: { inngs1: { inningsId: 1, runs: 47, wickets: 1, overs: 5.0 } } },
   }));
@@ -340,7 +313,7 @@ test('fancy settlement (test): current-over bet settles when the over ends', asy
 
   // Over 6 completes at 6.0 overs, 55/1 -> over total = 55-47 = 8.
   // The next-over line was 8.5 (Over) -> the Over bet LOSES.
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990010, state: 'In Progress', status: 'Alpha XI innings in progress',
     score: { team1Score: { inngs1: { inningsId: 1, runs: 55, wickets: 1, overs: 6.0 } } },
   }));
@@ -349,7 +322,7 @@ test('fancy settlement (test): current-over bet settles when the over ends', asy
 });
 
 test('fancy settlement (test): innings-total bet settles at innings end', async () => {
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990011, state: 'In Progress', status: 'Alpha XI innings in progress',
     score: { team1Score: { inngs1: { inningsId: 1, runs: 150, wickets: 6, overs: 18.0 } } },
   }));
@@ -358,11 +331,11 @@ test('fancy settlement (test): innings-total bet settles at innings end', async 
   assert.equal(total.line, 162.5); // 150 + 12 balls of projection
   const before = (await call('GET', '/wallet', null, fancyToken)).data.balance;
   const placedOdds = total.selections.find((s) => s.name === 'Under 162.5').odds;
-  const betId = insertBet(userIdOf('fancy@example.com'), 'cbz-990011',
+  const betId = await insertBet(await userIdOf('fancy@example.com'), 'cbz-990011',
     total.name, 'Under 162.5', placedOdds, 100);
 
   // Match completes: Alpha XI finish on 158 — under the line.
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990011, state: 'Complete', status: 'Alpha XI won by 10 runs',
     score: {
       team1Score: { inngs1: { inningsId: 1, runs: 158, wickets: 8, overs: 20 } },
@@ -385,7 +358,7 @@ test('live odds (test): a one-sided chase prices the chasing side short', async 
     team1Score: { inngs1: { inningsId: 1, runs: 100, wickets: 8, overs: 20 } },
     team2Score: { inngs1: { inningsId: 2, runs: 91, wickets: 1, overs: 15 } },
   };
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990004, state: 'In Progress', status: 'Beta XI need 10 runs in 30 balls', score,
   }));
   const ev = (await call('GET', '/sports/events/cbz-990004')).data;
@@ -395,7 +368,7 @@ test('live odds (test): a one-sided chase prices the chasing side short', async 
   assert.ok(sels['Beta XI'] < 1.3, `chasing side should be short, got ${sels['Beta XI']}`);
   assert.ok(sels['Alpha XI'] > 3, `defending side should be long, got ${sels['Alpha XI']}`);
   // And a bet can be placed on the LIVE real match, odds locked at placement.
-  const betId = insertBet(userIdOf('real@example.com'), 'cbz-990004',
+  const betId = await insertBet(await userIdOf('real@example.com'), 'cbz-990004',
     'Match Winner', 'Beta XI', sels['Beta XI'], 50);
   const mine = (await call('GET', '/bets', null, token)).data.find((b) => b.id === betId);
   assert.equal(mine.odds, sels['Beta XI']);
@@ -424,13 +397,13 @@ test('trend: selections carry prevOdds and direction across polls', async () => 
     team1Score: { inngs1: { inningsId: 1, runs: 180, wickets: 6, overs: 20 } },
     team2Score: { inngs1: { inningsId: 2, runs, wickets: wkts, overs } },
   });
-  ingest(fakePayload({ matchId: 990022, state: 'In Progress', status: 'Beta XI chase', score: score(100, 1, 10.0) }));
+  await ingest(fakePayload({ matchId: 990022, state: 'In Progress', status: 'Beta XI chase', score: score(100, 1, 10.0) }));
   const ev1 = (await call('GET', '/sports/events/cbz-990022')).data;
   const beta1 = ev1.markets[0].selections.find((s) => s.name === 'Beta XI');
   assert.equal(beta1.trend, 'same'); // first sighting: nothing to compare
   assert.equal(beta1.prevOdds, beta1.odds);
   // A wicket falls and the chase stalls -> Beta's price must drift UP.
-  ingest(fakePayload({ matchId: 990022, state: 'In Progress', status: 'Beta XI chase', score: score(101, 2, 10.1) }));
+  await ingest(fakePayload({ matchId: 990022, state: 'In Progress', status: 'Beta XI chase', score: score(101, 2, 10.1) }));
   const ev2 = (await call('GET', '/sports/events/cbz-990022')).data;
   const beta2 = ev2.markets[0].selections.find((s) => s.name === 'Beta XI');
   assert.equal(beta2.prevOdds, beta1.odds);
@@ -439,7 +412,7 @@ test('trend: selections carry prevOdds and direction across polls', async () => 
 });
 
 test('session fancy (test): 5-over session offered, settles at the crossing', async () => {
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990021, state: 'In Progress', status: 'Alpha XI innings in progress',
     score: { team1Score: { inngs1: { inningsId: 1, runs: 30, wickets: 0, overs: 3.0 } } },
   }));
@@ -451,11 +424,11 @@ test('session fancy (test): 5-over session offered, settles at the crossing', as
     '10-over session market offered');
   const before = (await call('GET', '/wallet', null, fancyToken)).data.balance;
   const placedOdds = s5.selections.find((s) => s.name === 'Over 50.5').odds;
-  const betId = insertBet(userIdOf('fancy@example.com'), 'cbz-990021',
+  const betId = await insertBet(await userIdOf('fancy@example.com'), 'cbz-990021',
     s5.name, 'Over 50.5', placedOdds, 100);
 
   // The 5-over mark is reached at 52/0 -> session actual 52 > 50.5, Over wins.
-  ingest(fakePayload({
+  await ingest(fakePayload({
     matchId: 990021, state: 'In Progress', status: 'Alpha XI innings in progress',
     score: { team1Score: { inngs1: { inningsId: 1, runs: 52, wickets: 0, overs: 5.0 } } },
   }));
@@ -515,7 +488,7 @@ test('score fields: audit values — 148/1 (62.2 ov) -> CRR 2.37, needs 270, ove
   });
   // Match started 4 PKT days ago -> Day 5.
   payload.topMatches['990030'].ti = Date.now() - 4 * 86400000;
-  ingest(payload);
+  await ingest(payload);
   const ev = (await call('GET', '/sports/events/cbz-990030')).data;
   assert.equal(ev.crr, 2.37); // 148 / 62.333 overs
   assert.equal(ev.target, 418);
@@ -717,7 +690,7 @@ test('ingest: liveDetail + innings persist; SV3 dayNumber overrides the computed
     bowler: null, balls: [], session: 1, oversLeftToday: '79.4', dayNumber: 2,
   };
   payload.liveDetail = new Map([['cbz-990033', detail]]);
-  ingest(payload);
+  await ingest(payload);
   const ev = (await call('GET', '/sports/events/cbz-990033')).data;
   assert.equal(ev.dayNumber, 2);
   assert.equal(ev.innings.length, 4);
