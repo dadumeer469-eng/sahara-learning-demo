@@ -22,6 +22,7 @@ const { createLiveStore } = require('./liveStore');
 const adminReports = require('./adminReports');
 const exchange = require('./exchange');
 const verifyService = require('./verifyService');
+const valuation = require('./valuation');
 const sourceHealth = require('./sourceHealth');
 const { attachLivePush } = require('./livePush');
 
@@ -2247,6 +2248,20 @@ route('GET', '/exchange/positions', (req, res) => {
   const user = requireUser(req, res); if (!user) return;
   const eventId = queryParams(req).get('eventId') || undefined;
   return send(res, 200, exchange.positionsForUser(db, user.id, eventId, liveStore));
+});
+
+// Real-time floating P/L valuation (worker C): mark-to-market value of
+// the logged-in user's open matched positions at the LATEST VERIFIED
+// snapshot prices. Recomputed on every read from liveStore — no timers,
+// no new tables, no WS changes. Floating (unrealised) P/L is kept
+// strictly separate from settled (realised) P/L; see the formulas in
+// server/valuation.js. Optional ?eventId= filters to one event.
+// Balances shown are admin-issued demo credits only (no deposits,
+// no payment gateway, no self-top-up — owner 2 Dec 2026).
+route('GET', '/exchange/valuation', (req, res) => {
+  const user = requireUser(req, res); if (!user) return;
+  const eventId = queryParams(req).get('eventId') || undefined;
+  return send(res, 200, valuation.recomputeValuation(db, liveStore, user.id, eventId));
 });
 
 route('GET', '/exchange/book/:eventId', (req, res, params) => {
