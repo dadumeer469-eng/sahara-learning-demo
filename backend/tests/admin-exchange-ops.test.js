@@ -5,15 +5,15 @@
 // market locks, manipulate settlements, or ISSUE demo credits.
 // OWNER RULE (2 Dec 2026, 07:50 PKT): demo money is issued ONLY by the
 // master admin — no user self-deposit, no payment gateway, no agent
-// deposits (overrides Module 14's "agent deposits" line). Positive
-// credit adds by an agent must be 403 with no state change. (Coordinator
-// merge, 2 Dec 2026: the stricter admin-only reading applies to money
-// movement in BOTH directions — an agent withdrawing from its own
-// downline player is also refused with 403. The owner's 07:50 rule
-// bans agent issuance; the coordinator extended it to withdrawals
-// because an agent draining a player's balance is money control too.
-// Owner can reverse the withdrawal half with a one-line change;
-// see the final report.) Same harness as
+// deposits (overrides Module 14's "agent deposits" line).
+// OWNER RULE (2 Dec 2026, 08:32 PKT — supersedes the 08:29
+// withdraw-only rule): an agent may ADD to and WITHDRAW from a player
+// in its own downline ONLY — an add is funded from the agent's OWN
+// balance (the agent never creates money), a withdrawal returns the
+// money to the agent's balance. Both are transfers, never issuance.
+// The pure-add endpoint POST /admin/topup stays master-only, and
+// creating a player with initial credits stays master-only. See
+// tests/agent-money.test.js for the full matrix. Same harness as
 // tests/betlock-integration.test.js: temp SAHARA_DB, server on an
 // ephemeral port, real HTTP (no stubs except the scraper push + Crex
 // ingestPayload fixture).
@@ -405,10 +405,21 @@ test('agent guard: agent cannot issue demo credits (403, no state change)', asyn
   assert.equal(balanceOf(playerPId), balBefore, 'no money moved');
   assert.equal(txnCount(), txnsBefore, 'no wallet row written');
 
-  // (b) POST /admin/users/:id/credit with a positive amount.
+  // (b) POST /admin/users/:id/credit with a positive amount — the
+  // agent has a ZERO balance in this fixture, so the add is refused
+  // with 400 (an agent cannot create demo money; its adds are funded
+  // from its own balance). An add to a player OUTSIDE the downline is
+  // 403 instead (see (b2)).
   const add = await call('POST', `/admin/users/${playerPId}/credit`, { amount: 500 }, agentToken);
-  assert.equal(add.status, 403, JSON.stringify(add.data));
+  assert.equal(add.status, 400, JSON.stringify(add.data));
+  assert.match(add.data.error, /exceeds your balance|cannot create/i);
   assert.equal(balanceOf(playerPId), balBefore, 'no money moved');
+  assert.equal(txnCount(), txnsBefore, 'no wallet row written');
+  // (b2) An add to a player outside the agent's downline is 403.
+  const userABefore = balanceOf(userAId);
+  const addOther = await call('POST', `/admin/users/${userAId}/credit`, { amount: 100 }, agentToken);
+  assert.equal(addOther.status, 403, JSON.stringify(addOther.data));
+  assert.equal(balanceOf(userAId), userABefore, 'no money moved');
   assert.equal(txnCount(), txnsBefore, 'no wallet row written');
 
   // (c) Creating a player with initial credits is issuing money too.
@@ -421,22 +432,22 @@ test('agent guard: agent cannot issue demo credits (403, no state change)', asyn
   assert.equal(db.prepare('SELECT COUNT(*) c FROM users WHERE email = ?').get('agent-funded@example.com').c, 0,
     'no account created');
 
-  // (d) Withdrawals are ALSO admin-only in the merged rule (coordinator
-  // merge, 2 Dec 2026 — see the header note): an agent pulling credits
-  // back from its own downline player is refused with 403 and no state
-  // change, the same as an add.
+  // (d) Withdrawals from the agent's OWN downline player are ALLOWED
+  // (owner rule 2 Dec 2026, 08:32 PKT — a transfer to the agent's own
+  // balance, not issuance). The balance drops by exactly the
+  // withdrawn amount.
   const down = await call('POST', `/admin/users/${playerPId}/credit`, { amount: -200 }, agentToken);
-  assert.equal(down.status, 403, JSON.stringify(down.data));
-  assert.equal(balanceOf(playerPId), balBefore, 'refused withdrawal moved nothing');
-  assert.equal(txnCount(), txnsBefore, 'no wallet row written');
+  assert.equal(down.status, 200, JSON.stringify(down.data));
+  assert.equal(balanceOf(playerPId), balBefore - 200, 'allowed withdrawal moves the balance');
 
   // (e) Control: the master admin can still issue on the same endpoints.
+  // (d) withdrew 200 first, so the master adds land on balBefore - 200.
   const masterTop = await call('POST', '/admin/topup', { userId: playerPId, amount: 100 }, adminToken);
   assert.equal(masterTop.status, 200);
-  assert.equal(masterTop.data.balance, balBefore + 100);
+  assert.equal(masterTop.data.balance, balBefore - 100);
   const masterAdd = await call('POST', `/admin/users/${playerPId}/credit`, { amount: 50 }, adminToken);
   assert.equal(masterAdd.status, 200);
-  assert.equal(masterAdd.data.balance, balBefore + 150);
+  assert.equal(masterAdd.data.balance, balBefore - 50);
 });
 
 // --- agent guard: market locks cannot be bypassed ------------------------------

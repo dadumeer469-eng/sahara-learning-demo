@@ -137,6 +137,53 @@ function rawChangeBalance(user, amount, type, note, txnId) {
 }
 const changeBalance = ledger.wrapChangeBalance(db, rawChangeBalance);
 
+// Agent <-> own-downline-player transfer (owner rule, 2 Dec 2026
+// 08:32 PKT): an agent moves demo credits with a player in its own
+// downline ONLY, funded from the agent's OWN balance — the agent
+// NEVER creates money. amount > 0: agent -> player (add);
+// amount < 0: player -> agent (withdraw). Both legs use type
+// 'agent_transfer' (NOT 'topup'/'deduct', so the issuance audit never
+// counts a transfer as new money) with a shared transfer id in the
+// notes and refType 'agent_transfer', so the two ledger entries audit
+// as one move. Order is fail-closed: the debit leg runs first, so a
+// crash between the legs can only destroy money, never create it; if
+// the credit leg throws, the debit is reversed best-effort and the
+// error propagates. Returns the PLAYER's new balance. Callers must
+// have already enforced scope (own downline player) and funding
+// (agent balance covers an add; player balance covers a withdraw).
+function agentTransfer(staff, target, amount, transferId) {
+  const opts = { actorId: staff.id, actorEmail: staff.email, refType: 'agent_transfer' };
+  if (amount > 0) {
+    // Add: debit the agent first, then credit the player.
+    changeBalance(staff, -amount, 'agent_transfer',
+      `Agent transfer ${transferId}: ${amount} to player ${target.email} (funded from agent balance)`, opts);
+    try {
+      return changeBalance(target, amount, 'agent_transfer',
+        `Agent transfer ${transferId}: ${amount} from agent ${staff.email}`, opts);
+    } catch (err) {
+      try {
+        changeBalance(staff, amount, 'agent_transfer',
+          `Agent transfer ${transferId}: reversal after failed player credit`, opts);
+      } catch { /* keep original error */ }
+      throw err;
+    }
+  }
+  // Withdraw: debit the player first, then credit the agent.
+  const playerBalance = changeBalance(target, amount, 'agent_transfer',
+    `Agent transfer ${transferId}: ${-amount} to agent ${staff.email} (withdrawal by agent)`, opts);
+  try {
+    changeBalance(staff, -amount, 'agent_transfer',
+      `Agent transfer ${transferId}: ${-amount} from player ${target.email}`, opts);
+  } catch (err) {
+    try {
+      changeBalance(target, -amount, 'agent_transfer',
+        `Agent transfer ${transferId}: reversal after failed agent credit`, opts);
+    } catch { /* keep original error */ }
+    throw err;
+  }
+  return playerBalance;
+}
+
 // ---- admin settings + audit log (see server/db.js) ----------------------
 // commission_pct is a stored setting only — the exchange stays
 // commission-free as documented; the frontend displays it.
@@ -707,11 +754,17 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
 
 // POST /admin/deduct — subtract credits from a user. Refuses
 // invalid amounts, missing users, admin/bot targets, and overdrafts.
-// ADMIN-ONLY (owner rule, 2 Dec 2026 07:50 PKT): the old agent branch
-// (deduct from own downline) is REMOVED — only the master admin moves
-// demo money in either direction.
+// OWNER RULE (2 Dec 2026, 08:32 PKT): the master admin deducts from
+// anyone (removal from the system). An agent may deduct ONLY from a
+// player in its own downline — and that is a TRANSFER, not a removal:
+// the amount lands in the agent's own balance (agentTransfer). The
+// old agent branch was removed at the Exchange Engine merge
+// (admin-only both directions) because it ran through requireAdmin
+// and 403'd before the downline check — this restores D's design and
+// extends it to the transfer model. Denied attempts are audit-logged
+// and move no money.
 route('POST', '/admin/deduct', async (req, res) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   const amount = b.amount;
   if (!Number.isInteger(amount) || amount <= 0) {
@@ -722,12 +775,26 @@ route('POST', '/admin/deduct', async (req, res) => {
   if (target.role === 'admin' || target.is_bot) {
     return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts' });
   }
+  // Agent scope: only a player ('user') in the caller's own downline.
+  // Self is in its own downline, so the role check is what refuses an
+  // agent deducting from itself or from another agent.
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
+    logAdmin(staff, 'deduct.denied', `${staff.email} tried to deduct ${amount} from ${target.email} — not a player in own downline`);
+    return send(res, 403, { error: 'you can only deduct from players in your own downline' });
+  }
   if (amount > target.balance) {
     return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
   }
-  const balance = changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits',
-    { actorId: admin.id, actorEmail: admin.email });
-  logAdmin(admin, 'deduct', `${target.email} -${amount}`);
+  if (!agents.isMaster(staff)) {
+    // Agent withdrawal: player -> agent transfer (agent balance grows).
+    const balance = agentTransfer(staff, target, -amount, id('xfer'));
+    const agentBalance = db.prepare('SELECT balance FROM users WHERE id = ?').get(staff.id).balance;
+    logAdmin(staff, 'deduct', `${target.email} -${amount}`);
+    return send(res, 200, { userId: target.id, email: target.email, balance, agentBalance, currency: 'DEMO', virtual: true });
+  }
+  const balance = changeBalance(target, -amount, 'deduct', `Deduction of play credits by ${staff.email}`,
+    { actorId: staff.id, actorEmail: staff.email });
+  logAdmin(staff, 'deduct', `${target.email} -${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -735,16 +802,26 @@ route('POST', '/admin/deduct', async (req, res) => {
 // endpoint (2026-12-01: user self top-up is gone, money moves ONLY
 // through the admin panel). Body {amount, reason?}: a positive amount
 // ADDS funds, a negative amount WITHDRAWS them.
-// ADMIN-ONLY (owner rule, 2 Dec 2026 07:50 PKT): the old agent branch
-// (adjust own downline players within remaining credit) is REMOVED —
-// only the master admin issues or withdraws demo money. Guards: a
-// withdrawal can never take a balance below 0; topping up an agent
-// can never exceed that agent's credit limit; the admin account and
-// internal bots are never targets. Every call writes a wallet
-// transaction row (via changeBalance), a balanced ledger entry with
-// the issuing admin, and an audit-log entry with before/after balances.
+// OWNER RULES: demo money is ISSUED only by the master admin (2 Dec
+// 2026, 07:50 PKT). An agent may add to / withdraw from a player in
+// its own downline ONLY (2 Dec 2026, 08:32 PKT) — not from another
+// agent's player, not from an unassigned player, not from another
+// agent, not from itself — and an agent's add is FUNDED FROM THE
+// AGENT'S OWN BALANCE (the admin funds the agent's balance first; the
+// agent never creates money). Agent moves are transfers
+// (agentTransfer, type 'agent_transfer'), never issuance. The agent
+// branch was removed at the Exchange Engine merge (requireAdmin 403'd
+// agents before the downline check); this restores D's design and
+// extends it to the transfer model. Denied attempts are audit-logged
+// and move no money. Guards: a withdrawal can never take a balance
+// below 0; an agent add can never exceed the agent's own balance;
+// topping up an agent can never exceed that agent's credit limit; the
+// admin account and internal bots are never targets. Every call writes
+// wallet transaction rows (via changeBalance), balanced ledger entries
+// with the acting staff member, and an audit-log entry with
+// before/after balances.
 route('POST', '/admin/users/:id/credit', async (req, res, params) => {
-  const admin = requireAdmin(req, res); if (!admin) return;
+  const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(params.id || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
@@ -756,7 +833,20 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
     return send(res, 400, { error: 'amount must be a non-zero integer -1000000..1000000 credits' });
   }
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
-  if (target.role === 'agent' && amount > 0) {
+  // Agent scope: only a player ('user') in the caller's own downline.
+  // Self is in its own downline, so the role check is what refuses an
+  // agent adjusting itself or another agent.
+  if (!agents.isMaster(staff) && (target.role !== 'user' || !agents.isInDownline(db, staff, target.id))) {
+    logAdmin(staff, amount > 0 ? 'user.credit.add.denied' : 'user.credit.withdraw.denied',
+      `${staff.email} tried to ${amount > 0 ? `add ${amount} to` : `withdraw ${-amount} from`} ${target.email} — not a player in own downline`);
+    return send(res, 403, { error: 'you can only adjust players in your own downline' });
+  }
+  // Agent adds are funded from the agent's OWN balance — an agent can
+  // never create demo money.
+  if (!agents.isMaster(staff) && amount > 0 && amount > staff.balance) {
+    return send(res, 400, { error: 'amount exceeds your balance — agents cannot create demo credits' });
+  }
+  if (agents.isMaster(staff) && target.role === 'agent' && amount > 0) {
     // Master topping up an agent: balance can never exceed the agent's
     // credit limit (same cap as POST /admin/agents/:id/credit).
     if (target.balance + amount > (target.credit_limit || 0)) {
@@ -767,12 +857,23 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
     return send(res, 400, { error: 'withdrawal exceeds the user balance — balance cannot go below 0' });
   }
   const before = target.balance;
-  const balance = changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
-    `Admin credit adjustment by ${admin.email}${reason ? `: ${reason}` : ''}`,
-    { actorId: admin.id, actorEmail: admin.email });
-  logAdmin(admin, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
+  let balance; let agentBalance;
+  if (!agents.isMaster(staff)) {
+    // Agent move: transfer between the agent's balance and the player.
+    balance = agentTransfer(staff, target, amount, id('xfer'));
+    agentBalance = db.prepare('SELECT balance FROM users WHERE id = ?').get(staff.id).balance;
+  } else {
+    balance = changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
+      `Admin credit adjustment by ${staff.email}${reason ? `: ${reason}` : ''}`,
+      { actorId: staff.id, actorEmail: staff.email });
+  }
+  logAdmin(staff, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
     `${target.email} ${amount > 0 ? '+' : ''}${amount} (balance ${before} -> ${balance})${reason ? ` — ${reason}` : ''}`);
-  return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
+  return send(res, 200, {
+    userId: target.id, email: target.email, balance,
+    ...(agentBalance !== undefined ? { agentBalance } : {}),
+    currency: 'DEMO', virtual: true,
+  });
 });
 
 // DELETE /admin/users/:id — delete a user. Refuses the admin account and

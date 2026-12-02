@@ -43,6 +43,11 @@
 // initialBalance on account creation by the master admin). Every
 // issuance ledger entry carries the issuing admin (actorId /
 // actorEmail) so the audit answers: which admin, to whom, how much.
+// AGENT TRANSFERS (owner rule, 2 Dec 2026 08:32 PKT) are NOT
+// issuance: an agent may add to / withdraw from a player in its own
+// downline ONLY, funded from the agent's OWN balance (the admin funds
+// the agent's balance first). Transfers use type 'agent_transfer'
+// (see accountsForType) so the issuance audit never counts them.
 // The old topup_requests flow stays as it is (master-only READ of a
 // normally-empty table; creation/approve/reject were deleted 1 Dec
 // 2026 — users cannot request money); it is reused, not rebuilt.
@@ -81,6 +86,21 @@ function accountsForType(type, amount, note) {
     case 'deduct':
       // Admin pulls demo credit back out of the system.
       return { debitAccount: 'available', creditAccount: 'deposit' };
+    case 'agent_transfer':
+      // Agent <-> own-downline-player transfer (owner rule, 2 Dec 2026
+      // 08:32 PKT): NOT issuance — no new money is created. The move
+      // is two ledger entries (one per user) sharing a transfer id in
+      // the note and refType 'agent_transfer': the player's leg and
+      // the agent's leg. Positive = money arrives in this user's
+      // available from the other party; negative = money leaves for
+      // the other party. The accounts mirror topup/deduct per user
+      // (there is no cross-user account in this per-user book); the
+      // TYPE is what keeps the issuance audit clean — 'agent_transfer'
+      // is not in ISSUANCE_TYPES, so a transfer is never counted as
+      // admin-issued money.
+      return out
+        ? { debitAccount: 'available', creditAccount: 'deposit' }
+        : { debitAccount: 'deposit', creditAccount: 'available' };
     case 'bet_stake':
       // Stake leaves 'available' for the reserve.
       return { debitAccount: 'available', creditAccount: 'reserved-stake' };

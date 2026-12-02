@@ -391,10 +391,15 @@ test('agent callers cannot act on agents: deduct / limits / delete / block', asy
   assert.equal((await call('DELETE', `/admin/users/${agentBId}`, null, agentAToken)).status, 403);
   // Block another agent (already refused by the role check — pin it).
   assert.equal((await call('PATCH', `/admin/users/${agentBId}/block`, { blocked: true }, agentAToken)).status, 403);
-  // Sanity: an agent CANNOT deduct from its own player any more
-  // (admin-only issuance, 2 Dec 2026) — but CAN still set limits on
-  // its own player (limits are not money movement).
-  assert.equal((await call('POST', '/admin/deduct', { userId: playerAId, amount: 1 }, agentAToken)).status, 403);
+  // Sanity: an agent CAN deduct from its own player (owner rule 2 Dec
+  // 2026, 08:32 PKT) — the amount is a transfer to the agent's own
+  // balance — but CAN still set limits on its own player (limits are
+  // not money movement).
+  const balBefore = db.prepare('SELECT balance FROM users WHERE id = ?').get(playerAId).balance;
+  const agentBalBefore = db.prepare('SELECT balance FROM users WHERE id = ?').get(agentAId).balance;
+  assert.equal((await call('POST', '/admin/deduct', { userId: playerAId, amount: 1 }, agentAToken)).status, 200);
+  assert.equal(db.prepare('SELECT balance FROM users WHERE id = ?').get(playerAId).balance, balBefore - 1);
+  assert.equal(db.prepare('SELECT balance FROM users WHERE id = ?').get(agentAId).balance, agentBalBefore + 1);
   assert.equal((await call('PATCH', `/admin/users/${playerAId}/limits`, { maxWin: null }, agentAToken)).status, 200);
 });
 
