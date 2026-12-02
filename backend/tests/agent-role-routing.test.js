@@ -353,15 +353,20 @@ test('(d) kill-switch: a player under a BLOCKED agent gets 403 on betting endpoi
   await call('POST', `/exchange/cancel/${again.data.offer.id}`, {}, playerAToken);
 });
 
-test('(e) caps: an agent creating a player above its remaining credit is refused', async () => {
-  // Agent A: limit 100000, downline already holds thousands in balances
-  // + open stakes, so remaining credit is well under 100000.
+test('(e) caps: an agent cannot fund a new player at all (owner rule 2 Dec 2026)', async () => {
+  // OWNER RULE (2 Dec 2026, 07:50 PKT): demo money is issued ONLY by
+  // the master admin. The old "above remaining credit is refused"
+  // cap is subsumed: ANY positive initialBalance from an agent is 403
+  // (issuance), not 400. Zero-balance creation still works.
   const over = await call('POST', '/admin/users',
     { email: 'rolewhale@example.com', password: 'secret123', initialBalance: 100000 }, agentAToken);
-  assert.equal(over.status, 400);
-  assert.match(over.data.error, /remaining credit/i);
-  const ok = await call('POST', '/admin/users',
+  assert.equal(over.status, 403);
+  assert.match(over.data.error, /only the master admin can issue/i);
+  const small = await call('POST', '/admin/users',
     { email: 'rolesmall@example.com', password: 'secret123', initialBalance: 100 }, agentAToken);
+  assert.equal(small.status, 403);
+  const ok = await call('POST', '/admin/users',
+    { email: 'rolezero@example.com', password: 'secret123', initialBalance: 0 }, agentAToken);
   assert.equal(ok.status, 201);
   assert.equal(ok.data.user.parentId, agentAId);
 });

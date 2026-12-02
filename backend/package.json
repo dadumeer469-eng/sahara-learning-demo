@@ -7,7 +7,7 @@
   "private": true,
   "scripts": {
     "start": "node server/index.js",
-    "test": "node --test tests/api.test.js tests/realdata.test.js tests/exchange.test.js tests/positions.test.js tests/scraped.test.js tests/scraped-bet-validation.test.js tests/live-all.test.js tests/livepush.test.js tests/admin.test.js tests/agent.test.js tests/agent-role-routing.test.js tests/admin-payments-roles.test.js tests/turso.test.js tests/live-store.test.js tests/admin-reports.test.js tests/cbvs-verify.test.js tests/cbvs-slice2.test.js tests/cbvs-slice4.test.js tests/speed-fix.test.js tests/ball-lag.test.js tests/bot-refresh-chunked.test.js tests/betlock-betpath.test.js tests/betlock-source.test.js tests/betlock-integration.test.js tests/instant-bet.test.js"
+    "test": "node --test tests/api.test.js tests/realdata.test.js tests/exchange.test.js tests/positions.test.js tests/scraped.test.js tests/scraped-bet-validation.test.js tests/live-all.test.js tests/livepush.test.js tests/admin.test.js tests/agent.test.js tests/agent-role-routing.test.js tests/admin-payments-roles.test.js tests/turso.test.js tests/live-store.test.js tests/admin-reports.test.js tests/cbvs-verify.test.js tests/cbvs-slice2.test.js tests/cbvs-slice4.test.js tests/speed-fix.test.js tests/ball-lag.test.js tests/bot-refresh-chunked.test.js tests/betlock-betpath.test.js tests/betlock-source.test.js tests/betlock-integration.test.js tests/instant-bet.test.js tests/admin-exchange-ops.test.js"
   },
   "type": "commonjs",
   "version": "0.1.0",

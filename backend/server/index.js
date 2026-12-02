@@ -20,6 +20,7 @@ const agents = require('./agents');
 const { createRealDataPoller, isTodayPkt } = require('./realdata');
 const { createLiveStore } = require('./liveStore');
 const adminReports = require('./adminReports');
+const adminExchange = require('./adminExchange');
 const exchange = require('./exchange');
 const verifyService = require('./verifyService');
 const sourceHealth = require('./sourceHealth');
@@ -506,27 +507,25 @@ route('GET', '/admin/transactions', (req, res) => {
 });
 
 route('POST', '/admin/topup', async (req, res) => {
-  const staff = requireStaff(req, res); if (!staff) return;
+  // OWNER RULE (2 Dec 2026, 07:50 PKT): demo money is issued ONLY by
+  // the master admin — no user self-deposit, no payment gateway, no
+  // agent deposits. This endpoint is a pure credit ADD, so it is
+  // master-only (requireAdmin — agents get 403). The old agent path
+  // (agents topping up own-downline players from remaining credit) was
+  // Module 14's "agent deposits" line; the owner explicitly overrode
+  // it. Agent withdrawals live on POST /admin/deduct (removal, not
+  // issuance) and are unchanged.
+  const admin = requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(b.userId || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts' });
-  // Agents top up only their own players, and only up to their
-  // remaining credit (child credit can never exceed the parent's).
-  if (!agents.isMaster(staff)) {
-    if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
-      return send(res, 403, { error: 'you can only top up players in your own downline' });
-    }
-  }
   const amount = Math.floor(Number(b.amount));
   if (!amount || amount <= 0 || amount > 100000) {
     return send(res, 400, { error: 'amount must be 1..100000 credits' });
   }
-  if (!agents.isMaster(staff) && amount > agents.remainingCredit(db, staff)) {
-    return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
-  }
   const balance = changeBalance(target, amount, 'topup', 'Admin top-up of play credits (no real payment)');
-  logAdmin(staff, 'topup', `${target.email} +${amount}`);
+  logAdmin(admin, 'topup', `${target.email} +${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -589,6 +588,16 @@ async function createAccountRoute(req, res, caller, preBody) {
   const initialBalance = b.initialBalance === undefined ? 0 : b.initialBalance;
   if (!Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
     return send(res, 400, { error: 'initialBalance must be an integer 0..100000 credits' });
+  }
+  // OWNER RULE (2 Dec 2026, 07:50 PKT): demo money is issued ONLY by
+  // the master admin. An agent creating a player with initial credits
+  // would be issuing money, so a non-master caller may only create
+  // with initialBalance 0 — the master funds the player afterwards.
+  // (The remaining-credit check below still applies when the MASTER
+  // creates a player under a named agent: master-issued money routed
+  // through an agent's pool must fit that pool.)
+  if (!agents.isMaster(caller) && initialBalance > 0) {
+    return send(res, 403, { error: 'only the master admin can issue demo credits' });
   }
   // Resolve the parent: agent -> itself; master creating an agent ->
   // master; master creating a player -> the named agent, else master.
@@ -710,14 +719,16 @@ route('POST', '/admin/deduct', async (req, res) => {
 // POST /admin/users/:id/credit — the admin panel's single add/withdraw
 // endpoint (2026-12-01: user self top-up is gone, money moves ONLY
 // through the admin panel). Body {amount, reason?}: a positive amount
-// ADDS funds, a negative amount WITHDRAWS them. Master admin: any
-// player or agent. An agent: only players in its own downline, and an
-// add must fit its remaining credit (child credit can never exceed the
-// parent's — research §1). Guards: a withdrawal can never take a
-// balance below 0; topping up an agent can never exceed that agent's
-// credit limit; the admin account and internal bots are never targets.
-// Every call writes a wallet transaction row (via changeBalance) and an
-// audit-log entry with before/after balances.
+// ADDS funds, a negative amount WITHDRAWS them.
+// OWNER RULE (2 Dec 2026, 07:50 PKT): demo money is issued ONLY by the
+// master admin — agents can NEVER add credits (this overrides Module
+// 14's "agent deposits" line). A positive amount from a non-master is
+// refused with 403 before any state change. Withdrawals (negative
+// amount) are NOT issuance — an agent may still pull credits back from
+// a player in its own downline (balance floor still applies). Master
+// admin: any player or agent. The admin account and internal bots are
+// never targets. Every call writes a wallet transaction row (via
+// changeBalance) and an audit-log entry with before/after balances.
 route('POST', '/admin/users/:id/credit', async (req, res, params) => {
   const staff = requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
@@ -731,12 +742,13 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
     return send(res, 400, { error: 'amount must be a non-zero integer -1000000..1000000 credits' });
   }
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
+  // Issuing credits is master-only (owner rule 2 Dec 2026, 07:50).
+  if (amount > 0 && !agents.isMaster(staff)) {
+    return send(res, 403, { error: 'only the master admin can issue demo credits' });
+  }
   if (!agents.isMaster(staff)) {
     if (target.role !== 'user' || !agents.isInDownline(db, staff, target.id)) {
       return send(res, 403, { error: 'you can only adjust players in your own downline' });
-    }
-    if (amount > 0 && amount > agents.remainingCredit(db, staff)) {
-      return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
     }
   } else if (target.role === 'agent' && amount > 0) {
     // Master topping up an agent: balance can never exceed the agent's
@@ -2430,6 +2442,37 @@ route('GET', '/admin/verify/market-locks', (req, res) => {
     markets: sourceHealth.getMarketStatus(liveStore),
     history: liveStore.getLockHistory(100),
   });
+});
+
+// ---- Exchange Ops dashboard (worker D, master admin only) -------------
+// GET /admin/exchange/overview | /admin/exchange/exposure?by=market|user
+// | /admin/exchange/settlements?status=pending|settled|void — see
+// server/adminExchange.js for the figure definitions. All three are
+// master-only (requireAdmin — agents get 403, unauthenticated 401) and
+// every read is audit-logged to admin_audit_log. Read-only: no money
+// moves, no lock changes, no odds are touched here.
+route('GET', '/admin/exchange/overview', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  logAdmin(admin, 'exchange.overview', 'Exchange Ops overview read');
+  return send(res, 200, { ok: true, ...adminExchange.exchangeOverview(db, liveStore) });
+});
+
+route('GET', '/admin/exchange/exposure', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const by = (new URL(req.url, 'http://localhost').searchParams.get('by') || 'market').trim();
+  const out = adminExchange.exchangeExposure(db, liveStore, by);
+  if (out.error) return send(res, 400, { error: out.error });
+  logAdmin(admin, 'exchange.exposure', `Exposure read by=${by}`);
+  return send(res, 200, { ok: true, ...out });
+});
+
+route('GET', '/admin/exchange/settlements', (req, res) => {
+  const admin = requireAdmin(req, res); if (!admin) return;
+  const status = (new URL(req.url, 'http://localhost').searchParams.get('status') || 'pending').trim();
+  const out = adminExchange.exchangeSettlements(db, liveStore, status);
+  if (out.error) return send(res, 400, { error: out.error });
+  logAdmin(admin, 'exchange.settlements', `Settlements read status=${status}`);
+  return send(res, 200, { ok: true, ...out });
 });
 
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';

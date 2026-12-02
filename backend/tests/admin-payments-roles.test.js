@@ -3,8 +3,11 @@
 // Covers POST /admin/users/:id/credit (add/withdraw, master + agent
 // scoping, below-zero guard, audit + wallet rows) and POST
 // /admin/users/:id/role (promote player->agent, promote to master_admin,
-// demote guards, audit). Same harness style as tests/admin.test.js:
-// temp SAHARA_DB, server on an ephemeral port.
+// demote guards, audit). OWNER RULE (2 Dec 2026, 07:50 PKT): demo money
+// is issued ONLY by the master admin — agent credit ADDS are 403 (the
+// old "within remaining credit" add is gone); agent withdrawals from
+// their own downline stay allowed. Same harness style as
+// tests/admin.test.js: temp SAHARA_DB, server on an ephemeral port.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
@@ -94,21 +97,28 @@ test('admin credit: validation + admin/bot/missing targets refused', async () =>
   assert.equal((await call('POST', '/admin/users/user-bot-1/credit', { amount: 100 }, adminToken)).status, 400);
 });
 
-test('admin credit: non-admin is 403; agent scoped to its own downline + remaining credit', async () => {
+test('admin credit: non-admin is 403; agents cannot ADD credits (owner rule 2 Dec 2026), withdrawals stay scoped', async () => {
   const playerToken = await loginAs('plainplayer@example.com', 'secret123');
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/credit`, { amount: 100 }, playerToken)).status, 403);
-  // Agent adds to its own player (within remaining credit: 50000 - 500 used).
+  // OWNER RULE (2 Dec 2026, 07:50 PKT): demo money is issued ONLY by
+  // the master admin. An agent adding credits to its own player is
+  // refused with 403 and no state change — the old "within remaining
+  // credit" add is gone (it was Module 14's "agent deposits" line).
   const up = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 500 }, agentToken);
-  assert.equal(up.status, 200);
-  assert.equal(up.data.balance, 1000);
-  // Agent withdrawing from its own player is allowed (balance floor still applies).
+  assert.equal(up.status, 403);
+  assert.match(up.data.error, /only the master admin can issue/i);
+  const users = await call('GET', '/admin/users', null, adminToken);
+  assert.equal(users.data.find((u) => u.id === agentPlayerId).balance, 500, 'refused add moved nothing');
+  // Agent withdrawing from its own player is still allowed (removal,
+  // not issuance — the balance floor still applies).
   const down = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: -200 }, agentToken);
   assert.equal(down.status, 200);
-  assert.equal(down.data.balance, 800);
+  assert.equal(down.data.balance, 300);
   // Agent cannot touch a player outside its downline.
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/credit`, { amount: 100 }, agentToken)).status, 403);
-  // Agent cannot add more than its remaining credit (49500 - 800 used... 800 balance).
-  assert.equal((await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 99999 }, agentToken)).status, 400);
+  // Agent cannot add more than its remaining credit either — the
+  // refusal is now 403 (issuance), not 400 (cap).
+  assert.equal((await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 99999 }, agentToken)).status, 403);
   // Agent cannot adjust another agent, and cannot use the role endpoint.
   assert.equal((await call('POST', `/admin/users/${agentId}/credit`, { amount: 100 }, agentToken)).status, 403);
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/role`, { role: 'agent' }, agentToken)).status, 403);
