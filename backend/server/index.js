@@ -2171,6 +2171,13 @@ route('POST', '/exchange/offer', async (req, res) => {
         verifiedAt: verification.verifiedAt,
         snapshotMatchKey: verification.snapshotMatchKey,
         snapshotReceivedAt: verification.snapshotReceivedAt,
+        // Bet-lock: snapshot identity (seq/instanceId/version) so the
+        // 201 receipt + verification_log.response_json prove exactly
+        // which push the bet was verified against. Undefined when the
+        // receipt predates the fields — JSON drops undefined values.
+        snapshotSeq: verification.snapshotSeq,
+        snapshotInstanceId: verification.snapshotInstanceId,
+        snapshotVersion: verification.snapshotVersion,
       },
     };
     finishAudit('VERIFIED', null, verification, 201, body);

@@ -238,12 +238,17 @@ test('Slice 4 fail-closed: verifyOffer throws 409 for no/stale/suspended snapsho
     () => verifyService.verifyOffer(db, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
     (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
     'suspended selection -> RATE_UNAVAILABLE');
-  // Snapshot-level ballRunning flag also fails closed.
+  // Snapshot-level ballRunning flag also fails closed. The bet-lock
+  // engine locks the market on a ball-running snapshot, so the refusal
+  // now carries the explicit MARKET_LOCKED code (still a 409 refusal —
+  // the fail-closed property is unchanged, only the reason is more
+  // specific). The fresh snapshot posted at the end of this test
+  // clears the lock again (reactivation gate).
   await postSnapshot(sampleSnapshot({ ballRunning: true }));
   assert.throws(
     () => verifyService.verifyOffer(db, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
-    (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
-    'ball-running snapshot -> RATE_UNAVAILABLE');
+    (err) => err.status === 409 && err.code === 'MARKET_LOCKED',
+    'ball-running snapshot -> MARKET_LOCKED');
   await postSnapshot(sampleSnapshot());
 });
 
