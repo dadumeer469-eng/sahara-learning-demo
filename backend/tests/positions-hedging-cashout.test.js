@@ -390,6 +390,71 @@ test('cashout quote: stale snapshot -> 409, never a quote from cached odds', asy
   await postSnapshot(snapshotFor(home, 'StaleQ B')); // fresh snapshot restores the market
 });
 
+test('cashout quote: selection lookup — unique leg resolves, fresh + quoteAt present', async () => {
+  const { eventId, home, away } = await openFixture('SelQ A', 'SelQ B');
+  const tok = await makeUser('selq-user@example.com');
+  const back = await offer({ eventId, selection: home, side: 'back', odds: 3.75, stake: 100 }, tok);
+  assert.equal(back.status, 201);
+  const pairId = back.data.pairs[0].id;
+  const q = await quote({ eventId, market: 'Match Winner', selection: home, side: 'back', stake: 100 }, tok);
+  assert.equal(q.status, 200, JSON.stringify(q.data));
+  assert.equal(q.data.pairId, pairId, 'selection lookup resolves the same leg as pairId');
+  assert.equal(q.data.estimatedAmount, -2);
+  assert.equal(q.data.fresh, true, 'quote is fresh by construction (verified snapshot)');
+  assert.ok(typeof q.data.quoteAt === 'string' && q.data.quoteAt.length > 0, 'quoteAt present');
+  assert.ok(!Number.isNaN(Date.parse(q.data.quoteAt)), 'quoteAt is an ISO timestamp');
+});
+
+test('cashout quote: selection lookup — several legs on one selection -> 400 CASHOUT_AMBIGUOUS', async () => {
+  const { eventId, home } = await openFixture('AmbQ A', 'AmbQ B');
+  const tok = await makeUser('ambq-user@example.com');
+  const first = await offer({ eventId, selection: home, side: 'back', odds: 3.75, stake: 100 }, tok);
+  assert.equal(first.status, 201);
+  const second = await offer({ eventId, selection: home, side: 'back', odds: 3.75, stake: 50 }, tok);
+  assert.equal(second.status, 201, 'second leg on the same selection matches too');
+  const q = await quote({ eventId, market: 'Match Winner', selection: home, side: 'back', stake: 50 }, tok);
+  assert.equal(q.status, 400, JSON.stringify(q.data));
+  assert.equal(q.data.code, 'CASHOUT_AMBIGUOUS');
+  // The precise path still works: pairId addresses one leg exactly.
+  const byId = await quote({ pairId: first.data.pairs[0].id, stake: 50 }, tok);
+  assert.equal(byId.status, 200, JSON.stringify(byId.data));
+  assert.equal(byId.data.pairId, first.data.pairs[0].id);
+});
+
+test('cashout quote: selection lookup — no leg -> 404, incomplete lookup -> 400', async () => {
+  const { eventId, home, away } = await openFixture('NoLegQ A', 'NoLegQ B');
+  const tok = await makeUser('nolegq-user@example.com');
+  const back = await offer({ eventId, selection: home, side: 'back', odds: 3.75, stake: 100 }, tok);
+  assert.equal(back.status, 201);
+  const noLeg = await quote({ eventId, market: 'Match Winner', selection: away, side: 'back', stake: 100 }, tok);
+  assert.equal(noLeg.status, 404, 'no open leg on the other selection');
+  const wrongSide = await quote({ eventId, market: 'Match Winner', selection: home, side: 'lay', stake: 100 }, tok);
+  assert.equal(wrongSide.status, 404, 'user is the backer, not the layer');
+  const partial = await quote({ eventId, market: 'Match Winner', selection: home }, tok);
+  assert.equal(partial.status, 400, 'side missing from the lookup');
+});
+
+test('cashout execute: selection lookup — full cash-out without pairId locks the P/L', async () => {
+  const { eventId, home } = await openFixture('SelX A', 'SelX B');
+  const tok = await makeUser('selx-user@example.com');
+  const back = await offer({ eventId, selection: home, side: 'back', odds: 3.75, stake: 100 }, tok);
+  assert.equal(back.status, 201);
+  const pairId = back.data.pairs[0].id;
+  const before = balanceOf('selx-user@example.com');
+  const ex = await cashout(
+    { eventId, market: 'Match Winner', selection: home, side: 'back', stake: 100 },
+    tok, 'selx-key-001-unique-abcde',
+  );
+  assert.equal(ex.status, 200, JSON.stringify(ex.data));
+  assert.equal(ex.data.pairId, pairId, 'execute resolved the same leg as the quote');
+  assert.equal(ex.data.cashOutStake, 100);
+  assert.equal(ex.data.oppositeSide, 'lay');
+  assert.equal(balanceOf('selx-user@example.com'), before - 276,
+    'only the opposite leg escrow leaves the balance — the original 100 stake is NOT refunded');
+  assert.equal(pairsFor(eventId).filter((p) => p.status === 'open').length, 2,
+    'original pair + opposite hedge pair both stay open until settlement');
+});
+
 test('cashout quote: 404 for another user pair, 400 for a missing pairId', async () => {
   const { eventId, home } = await openFixture('QuoteAuth A', 'QuoteAuth B');
   const tokA = await makeUser('quote-a@example.com');

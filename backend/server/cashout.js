@@ -83,6 +83,38 @@ function openLegForUser(db, userId, pairId) {
   };
 }
 
+// Resolve a leg by (event, market, selection, side) — the shape the
+// trading UI sends (worker E's CashoutQuoteRequest has no pairId).
+// Exactly one open leg must match: none -> null (caller 404s),
+// several -> 400 (ambiguous: the caller must pass pairId). `side` is
+// the USER's side on the leg: back/lay (Match Winner/Bookmaker) or
+// yes/no (Fancy, where `selection` is the ROW name and yes=backer).
+// Coordinator integration fix, 2 Dec 2026: the UI is per-selection,
+// the cash-out API was pairId-only, so a selection-shaped quote
+// always 400'd. This fallback keeps pairId as the precise path.
+function openLegForSelection(db, userId, q) {
+  const eventId = q && typeof q.eventId === 'string' ? q.eventId : '';
+  const market = q && typeof q.market === 'string' ? q.market : '';
+  const selection = q && typeof q.selection === 'string' ? q.selection : '';
+  const side = q && typeof q.side === 'string' ? q.side : '';
+  if (!eventId || !market || !selection || !side) return null;
+  const isFancy = market === 'Fancy';
+  const wantBacker = isFancy ? side === 'yes' : side === 'back';
+  const wantLayer = isFancy ? side === 'no' : side === 'lay';
+  if (!wantBacker && !wantLayer) return null;
+  const rows = db.prepare(
+    "SELECT * FROM exchange_pairs WHERE event_id = ? AND market = ? AND selection = ? AND status = 'open'",
+  ).all(eventId, market, selection);
+  const mine = rows.filter((p) => (wantBacker && p.backer_id === userId)
+    || (wantLayer && p.layer_id === userId));
+  if (mine.length === 0) return null;
+  if (mine.length > 1) {
+    throw new HttpError(400,
+      'several open legs match this selection — cash out one leg by pairId', 'CASHOUT_AMBIGUOUS');
+  }
+  return openLegForUser(db, userId, mine[0].id);
+}
+
 // How much of a leg has already been cashed out (successful cash-outs
 // only): the sum of `cashOutStake` over the user's VERIFIED cash-out
 // audit rows for this pair. No new table — the verification_log rows
@@ -154,16 +186,27 @@ function freshOppositePrice(db, liveStore, ev, leg) {
 // built on a stale price. Pure read path: no escrow moves, no writes.
 function quoteCashout(db, liveStore, user, body) {
   const pairId = body && typeof body.pairId === 'string' ? body.pairId : '';
-  if (!pairId) throw new HttpError(400, 'pairId is required');
-  const leg = openLegForUser(db, user.id, pairId);
-  if (!leg) {
-    // Distinguish "no such pair / not yours" (404) from "already
-    // settled" (409) so the caller knows whether to retry.
-    const pair = db.prepare('SELECT * FROM exchange_pairs WHERE id = ?').get(pairId);
-    if (pair && pair.status !== 'open') {
-      throw new HttpError(409, 'this position is already settled — nothing to cash out', 'CASHOUT_NOT_OPEN');
+  let leg = null;
+  if (pairId) {
+    leg = openLegForUser(db, user.id, pairId);
+    if (!leg) {
+      // Distinguish "no such pair / not yours" (404) from "already
+      // settled" (409) so the caller knows whether to retry.
+      const pair = db.prepare('SELECT * FROM exchange_pairs WHERE id = ?').get(pairId);
+      if (pair && pair.status !== 'open') {
+        throw new HttpError(409, 'this position is already settled — nothing to cash out', 'CASHOUT_NOT_OPEN');
+      }
+      throw new HttpError(404, 'open position not found');
     }
-    throw new HttpError(404, 'open position not found');
+  } else {
+    // Selection lookup (trading UI shape): resolve the unique open leg.
+    // A body with neither pairId nor a complete selection lookup is a
+    // 400 — the old "pairId is required" behaviour is kept for it.
+    const hasLookup = body && typeof body.eventId === 'string' && typeof body.market === 'string'
+      && typeof body.selection === 'string' && typeof body.side === 'string';
+    if (!hasLookup) throw new HttpError(400, 'pairId or eventId+market+selection+side is required');
+    leg = openLegForSelection(db, user.id, body);
+    if (!leg) throw new HttpError(404, 'open position not found');
   }
   const ev = liveStore.getEvent(leg.eventId);
   if (!ev) throw new HttpError(404, 'event not found');
@@ -231,6 +274,13 @@ function quoteCashout(db, liveStore, user, body) {
     snapshotSeq: fresh.snapshotSeq,
     snapshotInstanceId: fresh.snapshotInstanceId,
     snapshotVersion: fresh.snapshotVersion,
+    // Fresh BY CONSTRUCTION: the opposite price above was just re-read
+    // from a verified fresh snapshot (stale/locked -> 409 above), so
+    // this quote is fresh at quoteAt. The UI gates Confirm on
+    // fresh:true — without it no quote could ever be confirmed
+    // (coordinator integration fix, 2 Dec 2026).
+    fresh: true,
+    quoteAt: nowIso(),
     guarantee: 'none',
     note: CASHOUT_NOTE,
     settlesAtEventEnd: true,
@@ -247,9 +297,15 @@ function quoteCashout(db, liveStore, user, body) {
 // IDEMPOTENCY_CONFLICT), exactly like the offer route.
 function cashoutFingerprint(userId, body) {
   const pairId = body && typeof body.pairId === 'string' ? body.pairId : '';
+  // Selection-lookup requests carry no pairId: fingerprint the
+  // selection tuple instead, so two different selections under one key
+  // still conflict while an identical retry still replays.
+  const key = pairId || [
+    body && body.eventId, body && body.market, body && body.selection, body && body.side,
+  ].filter((x) => typeof x === 'string' && x).join('~');
   const stake = body && body.stake !== undefined && body.stake !== null
     ? Math.floor(Number(body.stake)) : 'full';
-  const raw = ['cashout', userId, pairId, stake].join('|');
+  const raw = ['cashout', userId, key, stake].join('|');
   return crypto.createHash('sha256').update(raw).digest('hex').slice(0, 32);
 }
 
