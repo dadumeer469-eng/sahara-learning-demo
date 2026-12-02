@@ -313,7 +313,10 @@ test('fancy full loop: yes/no matched at the line, settled by the row result', a
   await postSnapshot(sampleSnapshot());
   const yes = await fancyOffer(yesTok, { eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'yes', odds: 157, stake: 100 });
   assert.equal(yes.status, 201, JSON.stringify(yes.data));
-  assert.equal(yes.data.matchedPairs, 0);
+  // Instant fill: the yes is house-filled at once (house No @ 156),
+  // so it is matched, not resting for the No to fill.
+  assert.equal(yes.data.matchedPairs, 1);
+  assert.equal(yes.data.pairs[0].layer_id, 'user-house');
   // No at 156 vs resting Yes at 157: |157-156| = 1 <= 1% of 156 = 1.56.
   const no = await fancyOffer(noTok, { eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'no', odds: 156, stake: 100 });
   assert.equal(no.status, 201, JSON.stringify(no.data));

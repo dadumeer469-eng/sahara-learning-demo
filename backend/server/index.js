@@ -38,8 +38,12 @@ const agents = require('./agents');
 const { createRealDataPoller, isTodayPkt } = require('./realdata');
 const { createLiveStore } = require('./liveStore');
 const adminReports = require('./adminReports');
+const adminExchange = require('./adminExchange');
 const exchange = require('./exchange');
+const cashout = require('./cashout');
 const verifyService = require('./verifyService');
+const valuation = require('./valuation');
+const sourceHealth = require('./sourceHealth');
 const { attachLivePush } = require('./livePush');
 
 const PORT = process.env.PORT || 4000;
@@ -146,8 +150,55 @@ async function requireAdmin(req, res) {
 // Money movement: ONE Firestore transaction (user doc + ledger row
 // together, negative balance aborts). The caller's stale `user` row is
 // NOT trusted — applyBalance re-reads the balance inside the txn.
-async function changeBalance(user, amount, type, note) {
-  return applyBalance(user.id, amount, type, note);
+async function changeBalance(user, amount, type, note, actorEmail) {
+  return applyBalance(user.id, amount, type, note, actorEmail);
+}
+
+
+// Agent <-> own-downline-player transfer (owner rule, 2 Dec 2026
+// 08:32 PKT): an agent moves demo credits with a player in its own
+// downline ONLY, funded from the agent's OWN balance — the agent
+// NEVER creates money. amount > 0: agent -> player (add);
+// amount < 0: player -> agent (withdraw). Both legs use type
+// 'agent_transfer' (NOT 'topup'/'deduct', so the issuance audit never
+// counts a transfer as new money) with a shared transfer id in the
+// notes, so the two ledger rows audit as one move. Order is
+// fail-closed: the debit leg runs first, so a crash between the legs
+// can only destroy money, never create it; if the credit leg throws,
+// the debit is reversed best-effort and the error propagates.
+// Returns the PLAYER's new balance. Callers must have already
+// enforced scope (own downline player) and funding (agent balance
+// covers an add; player balance covers a withdraw).
+async function agentTransfer(staff, target, amount, transferId) {
+  if (amount > 0) {
+    // Add: debit the agent first, then credit the player.
+    await changeBalance(staff, -amount, 'agent_transfer',
+      `Agent transfer ${transferId}: ${amount} to player ${target.email} (funded from agent balance)`, staff.email);
+    try {
+      return await changeBalance(target, amount, 'agent_transfer',
+        `Agent transfer ${transferId}: ${amount} from agent ${staff.email}`, staff.email);
+    } catch (err) {
+      try {
+        await changeBalance(staff, amount, 'agent_transfer',
+          `Agent transfer ${transferId}: reversal after failed player credit`, staff.email);
+      } catch { /* keep original error */ }
+      throw err;
+    }
+  }
+  // Withdraw: debit the player first, then credit the agent.
+  const playerBalance = await changeBalance(target, amount, 'agent_transfer',
+    `Agent transfer ${transferId}: ${-amount} to agent ${staff.email} (withdrawal by agent)`, staff.email);
+  try {
+    await changeBalance(staff, -amount, 'agent_transfer',
+      `Agent transfer ${transferId}: ${-amount} from player ${target.email}`, staff.email);
+  } catch (err) {
+    try {
+      await changeBalance(target, -amount, 'agent_transfer',
+        `Agent transfer ${transferId}: reversal after failed agent credit`, staff.email);
+    } catch { /* keep original error */ }
+    throw err;
+  }
+  return playerBalance;
 }
 
 // Audit log: best-effort, never throws — a logging failure must never
@@ -175,6 +226,44 @@ async function fanOutAncestorBlocked(target, blocked) {
     }
     await updateDoc('users', uid, { ancestor_blocked: value });
   }
+}
+
+// ---- bet-lock (BE-B, 2 Dec 2026): lock transitions -------------------
+// A transition is { matchKey, eventId, market, locked, reason,
+// source, at }. Every real transition is (a) written to the
+// market_lock_history audit table (best-effort, never throws into the
+// bet/ingest path) and (b) broadcast to WebSocket clients as
+// { type: 'market-lock', ... } — broadcastMarketLock is implemented by
+// BE-A in server/livePush.js; the call is guarded so ingest/admin
+// paths never crash when it is absent (this tree predates it).
+// Firestore port (merge, 2 Dec 2026): fire-and-forget addDoc — the
+// history write must never break the bet path, so it is never awaited.
+function recordLockHistory(t) {
+  addDoc('market_lock_history', {
+    id: id('lock'), match_key: t.matchKey, event_id: t.eventId || null,
+    market: t.market, action: t.locked ? 'lock' : 'unlock',
+    reason: t.reason || null, source: t.source || null,
+    created_at: t.at || nowIso(),
+  }).catch(() => { /* history must never break the bet path */ });
+}
+function emitLockTransition(t) {
+  recordLockHistory(t);
+  try {
+    if (livePush && typeof livePush.broadcastMarketLock === 'function') {
+      livePush.broadcastMarketLock({
+        type: 'market-lock', matchKey: t.matchKey, eventId: t.eventId || null,
+        market: t.market, locked: t.locked, reason: t.reason || null, at: t.at || nowIso(),
+      });
+    }
+  } catch { /* WS broadcast must never break ingest/admin paths */ }
+}
+// Run the staleness sweep and emit every transition it produces.
+// Returns the transitions (usually []).
+function sweepAndEmitLocks() {
+  let transitions = [];
+  try { transitions = liveStore.sweepStaleLocks() || []; } catch { transitions = []; }
+  for (const t of transitions) emitLockTransition(t);
+  return transitions;
 }
 
 const adminUserRow = (u) => ({
@@ -450,27 +539,22 @@ route('GET', '/admin/transactions', async (req, res) => {
 });
 
 route('POST', '/admin/topup', async (req, res) => {
-  const staff = await requireStaff(req, res); if (!staff) return;
+  // ADMIN-ONLY ISSUANCE (owner rule, 2 Dec 2026 07:50 PKT): demo money
+  // is issued ONLY by the master admin. Agents cannot top up anyone —
+  // the old agent branch (own downline, remaining-credit cap) is
+  // REMOVED, not just narrowed. No user self-deposit exists anywhere.
+  const admin = await requireAdmin(req, res); if (!admin) return;
   const b = await readBody(req);
   const target = await getUserById(String(b.userId || ''));
   if (!target) return send(res, 404, { error: 'user not found' });
   if (target.is_bot) return send(res, 400, { error: 'cannot top up internal bot accounts' });
-  // Agents top up only their own players, and only up to their
-  // remaining credit (child credit can never exceed the parent's).
-  if (!agents.isMaster(staff)) {
-    if (target.role !== 'user' || !(await agents.isInDownline(staff, target.id))) {
-      return send(res, 403, { error: 'you can only top up players in your own downline' });
-    }
-  }
+
   const amount = Math.floor(Number(b.amount));
   if (!amount || amount <= 0 || amount > 100000) {
     return send(res, 400, { error: 'amount must be 1..100000 credits' });
   }
-  if (!agents.isMaster(staff) && amount > (await agents.remainingCredit(staff))) {
-    return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
-  }
-  const balance = await changeBalance(target, amount, 'topup', 'Admin top-up of play credits (no real payment)');
-  await logAdmin(staff, 'topup', `${target.email} +${amount}`);
+  const balance = await changeBalance(target, amount, 'topup', `Admin top-up of play credits by ${admin.email} (no real payment)`, admin.email);
+  await logAdmin(admin, 'topup', `${target.email} +${amount}`);
   return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
 });
 
@@ -536,6 +620,13 @@ async function createAccountRoute(req, res, caller, preBody) {
   const initialBalance = b.initialBalance === undefined ? 0 : b.initialBalance;
   if (!Number.isInteger(initialBalance) || initialBalance < 0 || initialBalance > 100000) {
     return send(res, 400, { error: 'initialBalance must be an integer 0..100000 credits' });
+  }
+  // ADMIN-ONLY ISSUANCE (owner rule, 2 Dec 2026 07:50 PKT): only the
+  // master admin may fund an initial balance. An agent creating a
+  // player passes 0 (a positive value is refused, not silently
+  // dropped, so the caller knows the rule).
+  if (!agents.isMaster(caller) && initialBalance > 0) {
+    return send(res, 400, { error: 'only the master admin can set an initial balance' });
   }
   // Resolve the parent: agent -> itself; master creating an agent ->
   // master; master creating a player -> the named agent, else master.
@@ -648,6 +739,15 @@ route('PATCH', '/admin/users/:id/block', async (req, res, params) => {
 
 // POST /admin/deduct — subtract credits from a user. Refuses
 // invalid amounts, missing users, admin/bot targets, and overdrafts.
+// OWNER RULE (2 Dec 2026, 08:32 PKT): the master admin deducts from
+// anyone (removal from the system). An agent may deduct ONLY from a
+// player in its own downline — and that is a TRANSFER, not a removal:
+// the amount lands in the agent's own balance (agentTransfer). The
+// old agent branch was removed at the Exchange Engine merge
+// (admin-only both directions) because it ran through requireAdmin
+// and 403'd before the downline check — this restores D's design and
+// extends it to the transfer model. Denied attempts are audit-logged
+// and move no money.
 route('POST', '/admin/deduct', async (req, res) => {
   const staff = await requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
@@ -661,27 +761,50 @@ route('POST', '/admin/deduct', async (req, res) => {
     return send(res, 400, { error: 'cannot deduct from the admin account or internal bot accounts' });
   }
   if (!agents.isMaster(staff) && (target.role !== 'user' || !(await agents.isInDownline(staff, target.id)))) {
+    await logAdmin(staff, 'deduct.denied', `${staff.email} tried to deduct ${amount} from ${target.email} — not a player in own downline`);
     return send(res, 403, { error: 'you can only deduct from players in your own downline' });
   }
   if (amount > target.balance) {
     return send(res, 400, { error: 'amount exceeds the user balance — balance cannot go below 0' });
   }
-  const balance = await changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits');
+  let balance; let agentBalance;
+  if (!agents.isMaster(staff)) {
+    // Agent withdrawal: player -> agent transfer (agent balance grows).
+    balance = await agentTransfer(staff, target, -amount, id('xfer'));
+    const freshStaff = await getUserById(staff.id);
+    agentBalance = freshStaff ? freshStaff.balance : undefined;
+  } else {
+    balance = await changeBalance(target, -amount, 'deduct', 'Admin deduction of play credits');
+  }
   await logAdmin(staff, 'deduct', `${target.email} -${amount}`);
-  return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
+  return send(res, 200, {
+    userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true,
+    ...(agentBalance !== undefined ? { agentBalance } : {}),
+  });
 });
 
 // POST /admin/users/:id/credit — the admin panel's single add/withdraw
 // endpoint (2026-12-01: user self top-up is gone, money moves ONLY
 // through the admin panel). Body {amount, reason?}: a positive amount
-// ADDS funds, a negative amount WITHDRAWS them. Master admin: any
-// player or agent. An agent: only players in its own downline, and an
-// add must fit its remaining credit (child credit can never exceed the
-// parent's — research §1). Guards: a withdrawal can never take a
-// balance below 0; topping up an agent can never exceed that agent's
-// credit limit; the admin account and internal bots are never targets.
-// Every call writes a wallet transaction row (via changeBalance) and an
-// audit-log entry with before/after balances.
+// ADDS funds, a negative amount WITHDRAWS them.
+// OWNER RULES: demo money is ISSUED only by the master admin (2 Dec
+// 2026, 07:50 PKT). An agent may add to / withdraw from a player in
+// its own downline ONLY (2 Dec 2026, 08:32 PKT) — not from another
+// agent's player, not from an unassigned player, not from another
+// agent, not from itself — and an agent's add is FUNDED FROM THE
+// AGENT'S OWN BALANCE (the admin funds the agent's balance first; the
+// agent never creates money). Agent moves are transfers
+// (agentTransfer, type 'agent_transfer'), never issuance. The agent
+// branch was removed at the Exchange Engine merge (requireAdmin 403'd
+// agents before the downline check); this restores D's design and
+// extends it to the transfer model. Denied attempts are audit-logged
+// and move no money. Guards: a withdrawal can never take a balance
+// below 0; an agent add can never exceed the agent's own balance;
+// topping up an agent can never exceed that agent's credit limit; the
+// admin account and internal bots are never targets. Every call writes
+// wallet transaction rows (via changeBalance), balanced ledger entries
+// with the acting staff member, and an audit-log entry with
+// before/after balances.
 route('POST', '/admin/users/:id/credit', async (req, res, params) => {
   const staff = await requireStaff(req, res); if (!staff) return;
   const b = await readBody(req);
@@ -697,10 +820,15 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
   const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
   if (!agents.isMaster(staff)) {
     if (target.role !== 'user' || !(await agents.isInDownline(staff, target.id))) {
+      await logAdmin(staff, amount > 0 ? 'user.credit.add.denied' : 'user.credit.withdraw.denied',
+        `${staff.email} tried to ${amount > 0 ? `add ${amount} to` : `withdraw ${-amount} from`} ${target.email} — not a player in own downline`);
       return send(res, 403, { error: 'you can only adjust players in your own downline' });
     }
-    if (amount > 0 && amount > (await agents.remainingCredit(staff))) {
-      return send(res, 400, { error: 'amount exceeds your remaining credit limit' });
+    // Agent adds are funded from the agent's OWN balance — an agent can
+    // never create demo money. The check uses a FRESH staff read: the
+    // route's `staff` row is from login time and may be stale.
+    if (amount > 0 && amount > (await getUserById(staff.id)).balance) {
+      return send(res, 400, { error: 'amount exceeds your balance — agents cannot create demo credits' });
     }
   } else if (target.role === 'agent' && amount > 0) {
     // Master topping up an agent: balance can never exceed the agent's
@@ -713,11 +841,23 @@ route('POST', '/admin/users/:id/credit', async (req, res, params) => {
     return send(res, 400, { error: 'withdrawal exceeds the user balance — balance cannot go below 0' });
   }
   const before = target.balance;
-  const balance = await changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
-    `Admin credit adjustment by ${staff.email}${reason ? `: ${reason}` : ''}`);
+  let balance; let agentBalance;
+  if (!agents.isMaster(staff)) {
+    // Agent move: transfer between the agent's balance and the player.
+    balance = await agentTransfer(staff, target, amount, id('xfer'));
+    const freshStaff = await getUserById(staff.id);
+    agentBalance = freshStaff ? freshStaff.balance : undefined;
+  } else {
+    balance = await changeBalance(target, amount, amount > 0 ? 'topup' : 'deduct',
+      `Admin credit adjustment by ${staff.email}${reason ? `: ${reason}` : ''}`, staff.email);
+  }
   await logAdmin(staff, amount > 0 ? 'user.credit.add' : 'user.credit.withdraw',
     `${target.email} ${amount > 0 ? '+' : ''}${amount} (balance ${before} -> ${balance})${reason ? ` — ${reason}` : ''}`);
-  return send(res, 200, { userId: target.id, email: target.email, balance, currency: 'DEMO', virtual: true });
+  return send(res, 200, {
+    userId: target.id, email: target.email, balance,
+    ...(agentBalance !== undefined ? { agentBalance } : {}),
+    currency: 'DEMO', virtual: true,
+  });
 });
 
 // DELETE /admin/users/:id — delete a user. Refuses the admin account and
@@ -1139,7 +1279,73 @@ const marketToggle = (toStatus) => async (req, res, params) => {
   // overwritten by the next Crex tick.
   const updated = liveStore.setMarketStatus(ev.id, params.marketName, toStatus);
   if (!updated) return send(res, 404, { error: 'market not found for this event' });
-  await logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${params.marketName}`);
+await logAdmin(admin, toStatus === 'suspended' ? 'market.suspend' : 'market.resume', `${ev.id} / ${params.marketName}`);
+  // Bet-lock (BE-B): the admin override also locks/unlocks the lock
+  // FLAG for this market (source 'admin'), so the bet path (BE-A) and
+  // the WS feed see the same state. The lock is keyed by matchKey:
+  // the snapshot row for this event's teams when one exists, else the
+  // slug derived from the team names (a lock pre-dating the first
+  // push still applies once the snapshot arrives). An admin override
+  // only flips the flag — it never changes odds or verification, and
+  // an admin resume never lifts a source-loss lock (same-source clear
+  // rule in liveStore.clearMarketLock).
+  try {
+    const row = liveStore.findRowForEvent(ev.home, ev.away);
+    const matchKey = row ? row.match_key : verifyService.matchKeyFor(ev.home, ev.away);
+    if (toStatus === 'suspended') {
+      if (params.marketName === 'Match Winner') {
+        // EVENT-WIDE suspend (owner 2 Dec 07:16): suspending Match
+        // Winner stops the WHOLE event — Fancy included. The mirror
+        // carries no Fancy entry, so a per-market flag alone could
+        // never block Fancy offers (the old gap, pinned by an
+        // integration test). Lock every known market of the event
+        // (lockAllMarkets: MW + every fancy row the snapshot names)
+        // AND the market-level 'Fancy' lock the bet path checks in
+        // verifyOffer / restingPriceIsFresh (marketLockFor 'Fancy').
+        // A later snapshot may name rows the suspend never saw — the
+        // 'Fancy' lock still blocks those bets (the per-row locks are
+        // for admin-endpoint visibility, not enforcement).
+        const transitions = liveStore.lockAllMarkets(matchKey,
+          { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
+        const fancy = liveStore.setMarketLock(matchKey, 'Fancy',
+          { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
+        if (fancy.changed && fancy.lock) {
+          transitions.push({
+            matchKey, eventId: ev.id, market: 'Fancy',
+            locked: true, reason: 'ADMIN_SUSPEND', source: 'admin',
+            at: fancy.lock.lockedAt,
+          });
+        }
+        for (const t of transitions) emitLockTransition(t);
+      } else {
+        const r = liveStore.setMarketLock(matchKey, params.marketName,
+          { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
+        if (r.changed && r.lock) {
+          emitLockTransition({
+            matchKey, eventId: ev.id, market: params.marketName,
+            locked: true, reason: 'ADMIN_SUSPEND', source: 'admin', at: r.lock.lockedAt,
+          });
+        }
+      }
+    } else if (params.marketName === 'Match Winner') {
+      // Event-wide resume: clear EVERY admin lock on the event (MW +
+      // 'Fancy' + every fancy row the suspend set), including rows the
+      // snapshot no longer names. Source-loss locks survive (same-
+      // source clear rule) — a row whose feed is still down stays
+      // locked until its own fresh snapshot re-opens it.
+      for (const t of liveStore.clearLocksForMatch(matchKey, { source: 'admin' })) {
+        emitLockTransition(t);
+      }
+    } else {
+      const r = liveStore.clearMarketLock(matchKey, params.marketName, { source: 'admin' });
+      if (r.changed && r.lock) {
+        emitLockTransition({
+          matchKey, eventId: ev.id, market: params.marketName,
+          locked: false, reason: r.lock.reason, source: 'admin', at: nowIso(),
+        });
+      }
+    }
+  } catch { /* lock-flag failure must never break the admin toggle */ }
   return send(res, 200, { eventId: ev.id, market: updated.market, status: updated.status });
 };
 route('POST', '/admin/events/:id/markets/:marketName/suspend', marketToggle('suspended'));
@@ -1166,6 +1372,38 @@ route('POST', '/admin/events/:id/settle', async (req, res, params) => {
   liveStore.markFinished(ev.id, { homeScore, awayScore, winner });
   await logAdmin(admin, 'event.settle', `${ev.id} winner=${winner}`);
   return send(res, 200, { eventId: ev.id, winner, settledBets: settled });
+});
+
+// POST /admin/events/:id/correct — CORRECTED result (Exchange Engine
+// settlement hardening). The event must already be finished. The
+// settlement layer reverses the previous settlement (reversal ledger
+// entries, escrow refunded, commission reversed) and re-settles with
+// the new winner — history is never silently overwritten. Body:
+// { winner } or { void: true, reason }. A correction to the SAME
+// result is a no-op (settledBets 0, corrected false). Master only.
+route('POST', '/admin/events/:id/correct', async (req, res, params) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const ev = liveStore.getEvent(String(params.id || ''));
+  if (!ev || !ev.id.startsWith('cbz-')) return send(res, 404, { error: 'event not found' });
+  if (ev.status !== 'finished') return send(res, 400, { error: 'only a finished event can be corrected' });
+  try {
+    if (b.void === true) {
+      const reason = typeof b.reason === 'string' ? b.reason.slice(0, 200) : '';
+      const settled = await settleEventVoid(db, changeBalance, ev, { reason });
+      liveStore.markFinished(ev.id, { winner: null, void: true, reason });
+      await logAdmin(admin, 'event.correct.void', `${ev.id} — ${reason || 'no result'}`);
+      return send(res, 200, { eventId: ev.id, corrected: settled > 0, settledBets: settled });
+    }
+    const winner = typeof b.winner === 'string' ? b.winner.trim() : '';
+    if (!winner) return send(res, 400, { error: 'winner is required (or void: true)' });
+    const settled = await settleEvent(db, changeBalance, ev, winner, { winner });
+    liveStore.markFinished(ev.id, { winner });
+    await logAdmin(admin, 'event.correct', `${ev.id} corrected winner=${winner}`);
+    return send(res, 200, { eventId: ev.id, winner, corrected: settled > 0, settledBets: settled });
+  } catch (err) {
+    return send(res, 400, { error: err.message || 'correction failed' });
+  }
 });
 
 route('GET', '/admin/exposure', async (req, res) => {
@@ -1293,7 +1531,7 @@ route('POST', '/admin/promotions/:id/grant', async (req, res, params) => {
     balance = await runTx(async (tx) => {
       const fresh = await txGet(tx, 'users', target.id);
       if (!fresh) throw new Error('user not found');
-      const after = await txApplyBalanceKnown(tx, fresh, promo.bonus_amount, 'bonus', `Promo: ${promo.title}`);
+      const after = await txApplyBalanceKnown(tx, fresh, promo.bonus_amount, 'bonus', `Promo: ${promo.title} by ${admin.email}`, admin.email);
       txCreate(tx, 'promo_grants', `${promo.id}_${target.id}`, {
         promotion_id: promo.id, user_id: target.id, created_at: nowIso(),
       });
@@ -1371,6 +1609,9 @@ const SETTING_VALIDATORS = {
   maintenance_mode: (v) => v === 0 || v === 1 || typeof v === 'boolean',
   announcement: (v) => typeof v === 'string' && v.length <= 200,
   commission_ceiling: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 90,
+  // Exchange Engine Module 12: base exchange commission % on net
+  // positive market winnings (0 = commission-free, the default).
+  exchange_commission_pct: (v) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 50,
   liability_ceiling: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
   site_max_win: (v) => Number.isInteger(v) && v >= 0 && v <= 100000000,
   verify_paused: (v) => v === 0 || v === 1 || typeof v === 'boolean',
@@ -1401,6 +1642,57 @@ route('POST', '/admin/settings', async (req, res) => {
   await writeSetting(key, stored);
   await logAdmin(admin, 'settings.update', `${key}=${stored}`);
   return send(res, 200, { settings: await getSettings() });
+});
+
+// ---- double-entry ledger + exchange commission (Exchange Engine
+// Modules 11-12, master admin only) -------------------------------
+// GET /admin/ledger/reconcile — the reconciliation helper the admin
+// dashboard worker calls: proves sum(debits) == sum(credits), every
+// transaction has a ledger entry, and no balance is negative.
+// GET /admin/ledger/issuance — admin-issued demo credit audit: which
+// admin, to whom, how much (newest first).
+// GET/POST/DELETE /admin/commission/overrides — master-admin market
+// and user commission-rate overrides (user > market > base rate).
+const ledger = require('./ledger');
+const commission = require('./commission');
+route('GET', '/admin/ledger/reconcile', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  return send(res, 200, await ledger.reconcileLedger(db));
+});
+route('GET', '/admin/ledger/issuance', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  const limit = Number(queryParams(req).get('limit'));
+  return send(res, 200, await ledger.issuanceAudit(db, Number.isFinite(limit) ? limit : 100));
+});
+route('GET', '/admin/commission/overrides', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  return send(res, 200, await commission.listOverrides(db));
+});
+route('POST', '/admin/commission/overrides', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  const b = await readBody(req);
+  const scopeType = String(b.scopeType || '');
+  const scopeId = String(b.scopeId || '');
+  if (scopeType === 'user' && !(await getUserById(scopeId))) {
+    return send(res, 404, { error: 'user not found' });
+  }
+  if (scopeType === 'market' && !['Match Winner', 'Fancy'].includes(scopeId)) {
+    return send(res, 400, { error: "market override scopeId must be 'Match Winner' or 'Fancy'" });
+  }
+  try {
+    const row = await commission.setOverride(db, scopeType, scopeId, Number(b.rate), admin.id);
+    await logAdmin(admin, 'commission.override.set', `${scopeType}:${scopeId} = ${row.rate}%`);
+    return send(res, 200, row);
+  } catch (err) {
+    return send(res, 400, { error: err.message });
+  }
+});
+route('DELETE', '/admin/commission/overrides/:scopeType/:scopeId', async (req, res, params) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  const removed = await commission.clearOverride(db, String(params.scopeType || ''), String(params.scopeId || ''));
+  if (!removed) return send(res, 404, { error: 'override not found' });
+  await logAdmin(admin, 'commission.override.clear', `${params.scopeType}:${params.scopeId}`);
+  return send(res, 200, { removed: true });
 });
 
 route('GET', '/admin/audit-log', async (req, res) => {
@@ -1558,14 +1850,14 @@ route('POST', '/admin/agents/:id/credit', async (req, res, params) => {
     if (target.balance + amount > (target.credit_limit || 0)) {
       return send(res, 400, { error: 'top-up would exceed the agent credit limit' });
     }
-    const balance = await changeBalance(target, amount, 'agent_credit', `Agent credit top-up by master${reason ? `: ${reason}` : ''}`);
+    const balance = await changeBalance(target, amount, 'agent_credit', `Agent credit top-up by ${admin.email}${reason ? `: ${reason}` : ''}`, admin.email);
     await logAdmin(admin, 'agent.credit.topup', `${target.email} +${amount}${reason ? ` — ${reason}` : ''}`);
     return send(res, 200, { agentId: target.id, email: target.email, balance });
   }
   if (amount > target.balance) {
     return send(res, 400, { error: 'top-down exceeds the agent balance' });
   }
-  const balance = await changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by master${reason ? `: ${reason}` : ''}`);
+  const balance = await changeBalance(target, -amount, 'agent_credit', `Agent credit top-down by ${admin.email}${reason ? `: ${reason}` : ''}`, admin.email);
   await logAdmin(admin, 'agent.credit.topdown', `${target.email} -${amount}${reason ? ` — ${reason}` : ''}`);
   return send(res, 200, { agentId: target.id, email: target.email, balance });
 });
@@ -1999,11 +2291,19 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
   // Status + balance delta in ONE transaction (guarded: only the
   // expected old status can be corrected — a concurrent correction
   // loses the race and is reported instead of double-paying).
+  // Ledger floor (Module 11): a correction can never take a balance
+  // below zero — if the owner already spent the winnings, the admin
+  // must deduct them first (fail-closed, 400, nothing half-applied).
+  let floorBlocked = false;
   const corrected = await runTx(async (tx) => {
     const fresh = await txGet(tx, 'bets', bet.id);
     if (!fresh || fresh.status !== bet.status) return false;
     // Reads before writes (Firestore forbids reads-after-writes).
     const owner = delta !== 0 ? await txGet(tx, 'users', fresh.user_id) : null;
+    if (owner && delta < 0 && -delta > (owner.balance || 0)) {
+      floorBlocked = true;
+      return false;
+    }
     txUpdate(tx, 'bets', fresh.id, { status: newStatus, settled_at: nowIso() });
     if (owner) {
       await txApplyBalanceKnown(tx, owner, delta, 'correction',
@@ -2011,6 +2311,7 @@ route('POST', '/admin/bets/:id/correct', async (req, res, params) => {
     }
     return true;
   });
+  if (floorBlocked) return send(res, 400, { error: 'correction would take the balance below zero — deduct the spent winnings first' });
   if (!corrected) return send(res, 400, { error: 'bet result changed since it was read — re-check and retry' });
   // Reversing commission entries: only for agents whose settlement for
   // the original settlement week was already generated — otherwise the
@@ -2250,19 +2551,30 @@ route('POST', '/exchange/offer', async (req, res) => {
     // left are the durable bet records themselves (offer + escrow +
     // pairs), which is what SAVE-ONLY-ON-BET requires. No slow poll,
     // no snapshot read.
-    const { offer, pairs, verification, balance } = await exchange.createOffer(db, liveStore, changeBalance, user, b, {
-      skipAudit: true, idempotencyKey: idemKey || null, requestFingerprint: fingerprint,
+    // INSTANT BET PLACEMENT (owner 2 Dec 2026, 07:22): route-placed
+    // offers are filled instantly by the house when the book cannot
+    // fill them, so they never rest unmatched. Liquidity bots call
+    // createOffer directly WITHOUT instantFill — unchanged.
+    const { offer, pairs, verification, balance, instantMatched } = await exchange.createOffer(db, liveStore, changeBalance, user, b, {
+      skipAudit: true, instantFill: true, idempotencyKey: idemKey || null, requestFingerprint: fingerprint,
     });
     // LOW-LOAD: the balance comes from the placement transaction itself
     // (post-debit, post-refund) — no extra user-doc re-read after the tx.
     const body = {
-      offer, matchedPairs: pairs.length, pairs,
+      offer, matchedPairs: pairs.length, pairs, instantMatched: !!instantMatched,
       balance, currency: 'DEMO', virtual: true,
       verification: {
         state: 'VERIFIED',
         verifiedAt: verification.verifiedAt,
         snapshotMatchKey: verification.snapshotMatchKey,
         snapshotReceivedAt: verification.snapshotReceivedAt,
+        // Bet-lock: snapshot identity (seq/instanceId/version) so the
+        // 201 receipt + verification_log.response_json prove exactly
+        // which push the bet was verified against. Undefined when the
+        // receipt predates the fields — JSON drops undefined values.
+        snapshotSeq: verification.snapshotSeq,
+        snapshotInstanceId: verification.snapshotInstanceId,
+        snapshotVersion: verification.snapshotVersion,
       },
     };
     await finishAudit('VERIFIED', null, verification, 201, body);
@@ -2294,6 +2606,63 @@ route('GET', '/exchange/positions', async (req, res) => {
   const eventId = queryParams(req).get('eventId') || undefined;
   return send(res, 200, await exchange.positionsForUser(db, user.id, eventId, liveStore));
 });
+
+// Cash out (exchange-A, server/cashout.js): close (part of) an open
+// matched pair leg by placing the opposite-side offer through the
+// normal createOffer path (instantFill). Demo money only — the
+// opposite offer's escrow comes out of the user's already
+// admin-issued balance; there is NO deposit/top-up path here.
+route('POST', '/exchange/cashout/quote', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  try {
+    return send(res, 200, await cashout.quoteCashout(db, liveStore, user, b));
+  } catch (err) {
+    if (err instanceof exchange.HttpError) {
+      return send(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+    }
+    throw err;
+  }
+});
+
+route('POST', '/exchange/cashout', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
+  const b = await readBody(req);
+  // Idempotency-Key is REQUIRED for cash-out: without it a retried
+  // request could place the opposite offer twice.
+  const idemKey = typeof req.headers['idempotency-key'] === 'string'
+    ? req.headers['idempotency-key'].trim() : '';
+  if (!idemKey) {
+    return send(res, 400, { error: 'Idempotency-Key is required for cash out' });
+  }
+  if (idemKey.length < 8 || idemKey.length > 128) {
+    return send(res, 400, { error: 'Idempotency-Key must be 8-128 characters' });
+  }
+  try {
+    const response = await cashout.executeCashout(db, liveStore, changeBalance, user, b, idemKey);
+    return send(res, 200, response);
+  } catch (err) {
+    if (err instanceof exchange.HttpError) {
+      return send(res, err.status, { error: err.message, ...(err.code ? { code: err.code } : {}) });
+    }
+    throw err;
+  }
+});
+
+// Real-time floating P/L valuation (worker C): mark-to-market value of
+// the logged-in user's open matched positions at the LATEST VERIFIED
+// snapshot prices. Recomputed on every read from liveStore — no timers,
+// no new tables, no WS changes. Floating (unrealised) P/L is kept
+// strictly separate from settled (realised) P/L; see the formulas in
+// server/valuation.js. Optional ?eventId= filters to one event.
+// Balances shown are admin-issued demo credits only (no deposits,
+// no payment gateway, no self-top-up — owner 2 Dec 2026).
+route('GET', '/exchange/valuation', async (req, res) => {
+  const user = await requireUser(req, res); if (!user) return;
+  const eventId = queryParams(req).get('eventId') || undefined;
+  return send(res, 200, await valuation.recomputeValuation(db, liveStore, user.id, eventId));
+});
+
 
 route('GET', '/exchange/book/:eventId', async (req, res, params) => {
   if (!params.eventId.startsWith('cbz-')) {
@@ -2449,6 +2818,63 @@ route('GET', '/admin/verify/scraper', async (req, res) => {
   });
 });
 
+// ---- bet-lock admin endpoints (BE-B, master admin only) -------------
+// GET /admin/verify/source-health — scraper source health (live /
+// degraded / down / blocked) from the in-memory store; see
+// server/sourceHealth.js for the status rules. The staleness sweep
+// runs first so a feed that died since the last tick reports its
+// locks immediately instead of waiting for the 10s interval.
+// GET /admin/verify/market-locks — current locked markets (with
+// reason/source/lockedAt) + newest-first lock/unlock history (100).
+// Both are master-only (requireAdmin); agents get 403.
+route('GET', '/admin/verify/source-health', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  sweepAndEmitLocks();
+  return send(res, 200, { ok: true, ...sourceHealth.getSourceHealth(liveStore) });
+});
+
+route('GET', '/admin/verify/market-locks', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  sweepAndEmitLocks();
+  return send(res, 200, {
+    ok: true,
+    locks: liveStore.getCurrentLocks(),
+    markets: sourceHealth.getMarketStatus(liveStore),
+    history: liveStore.getLockHistory(100),
+  });
+});
+
+// ---- Exchange Ops dashboard (worker D, master admin only) -------------
+// GET /admin/exchange/overview | /admin/exchange/exposure?by=market|user
+// | /admin/exchange/settlements?status=pending|settled|void — see
+// server/adminExchange.js for the figure definitions. All three are
+// master-only (requireAdmin — agents get 403, unauthenticated 401) and
+// every read is audit-logged to admin_audit_log. Read-only: no money
+// moves, no lock changes, no odds are touched here.
+route('GET', '/admin/exchange/overview', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  logAdmin(admin, 'exchange.overview', 'Exchange Ops overview read');
+  return send(res, 200, { ok: true, ...(await adminExchange.exchangeOverview(db, liveStore)) });
+});
+
+route('GET', '/admin/exchange/exposure', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  const by = (new URL(req.url, 'http://localhost').searchParams.get('by') || 'market').trim();
+  const out = await adminExchange.exchangeExposure(db, liveStore, by);
+  if (out.error) return send(res, 400, { error: out.error });
+  logAdmin(admin, 'exchange.exposure', `Exposure read by=${by}`);
+  return send(res, 200, { ok: true, ...out });
+});
+
+route('GET', '/admin/exchange/settlements', async (req, res) => {
+  const admin = await requireAdmin(req, res); if (!admin) return;
+  const status = (new URL(req.url, 'http://localhost').searchParams.get('status') || 'pending').trim();
+  const out = await adminExchange.exchangeSettlements(db, liveStore, status);
+  if (out.error) return send(res, 400, { error: out.error });
+  logAdmin(admin, 'exchange.settlements', `Settlements read status=${status}`);
+  return send(res, 200, { ok: true, ...out });
+});
+
 const SCRAPER_KEY = process.env.SCRAPER_KEY || 'sahara-demo-scraper-key';
 
 // Snapshot rows from the live store already have the public shape
@@ -2491,6 +2917,160 @@ const liveAllRow = (snap) => {
     data,
   };
 };
+
+// ---- bet-lock (BE-B, §4): source sync / fail-closed -----------------
+// Global last-seen scraper instanceId (this process). A different
+// instanceId on any push / flags heartbeat means the scraper restarted
+// (or a second process is interleaving): snapshots still served from
+// the dead instance are unverified until the new instance pushes a
+// fresh verified snapshot for that match. A server restart wipes the
+// in-memory store with it, so there is nothing stale to lock then.
+let lastSeenScraperInstanceId = null;
+
+// Snapshot-flag locks, per-market granularity (§4): market-level
+// suspended / ball-running / marketClosed locks 'Match Winner'; a
+// fancy row with ballRunning locks only that row; a settled row
+// (result !== null) locks only that row. Returns [{ market, reason }].
+// Per-selection suspended/ballRunning is NOT locked here — CBVS
+// verification already refuses those selections individually, and
+// locking the whole market for one dead selection would over-block.
+// (All selections dead => the market itself is dead => locked.)
+function flagLocksFromSnapshot(body) {
+  const out = [];
+  if (!body || typeof body !== 'object') return out;
+  if (body.marketClosed === true) {
+    out.push({ market: 'Match Winner', reason: 'MARKET_CLOSED' });
+  } else if (body.suspended === true) {
+    out.push({ market: 'Match Winner', reason: 'MARKET_SUSPENDED' });
+  } else if (body.ballRunning === true) {
+    out.push({ market: 'Match Winner', reason: 'BALL_RUNNING' });
+  } else if (body.matchOdds && Array.isArray(body.matchOdds.selections)
+    && body.matchOdds.selections.length > 0
+    && body.matchOdds.selections.every((s) => s && (s.suspended === true || s.ballRunning === true))) {
+    const allSuspended = body.matchOdds.selections.every((s) => s && s.suspended === true);
+    out.push({ market: 'Match Winner', reason: allSuspended ? 'MARKET_SUSPENDED' : 'BALL_RUNNING' });
+  }
+  const fancy = Array.isArray(body.fancy) ? body.fancy : [];
+  for (const row of fancy) {
+    if (!row || typeof row.name !== 'string' || !row.name) continue;
+    if (row.result !== null && row.result !== undefined) {
+      out.push({ market: row.name, reason: 'FANCY_SETTLED' });
+    } else if (row.ballRunning === true) {
+      out.push({ market: row.name, reason: 'BALL_RUNNING' });
+    }
+  }
+  return out;
+}
+
+// Markets whose flags are CLEAR in this snapshot — candidates for
+// reactivation. A fancy row ABSENT from the snapshot is NOT clearable:
+// the scraper drops suspended fancy rows entirely, so absence means
+// "still suspect", never "open".
+function clearableMarketsFromSnapshot(body) {
+  const out = [];
+  if (!body || typeof body !== 'object') return out;
+  if (body.marketClosed !== true && body.suspended !== true && body.ballRunning !== true) {
+    out.push('Match Winner');
+  }
+  const fancy = Array.isArray(body.fancy) ? body.fancy : [];
+  for (const row of fancy) {
+    if (!row || typeof row.name !== 'string' || !row.name) continue;
+    if (row.ballRunning !== true && (row.result === null || row.result === undefined)) {
+      out.push(row.name);
+    }
+  }
+  return out;
+}
+
+// Reactivation gate (§4): a fresh snapshot clears a source-loss lock
+// ONLY when (a) the snapshot carries the market/selection IDs —
+// matchOdds selections include one of the match's own teams, (b) the
+// market status is OPEN at market level, and (c) the snapshot is
+// fresh (it arrived just now; a stale updatedAt means a replayed or
+// queued push, which never reactivates). NEVER on browser connection
+// alone — this runs only on a real snapshot push, in the ingest path.
+function verifySnapshotForReactivation(body) {
+  if (!body || typeof body !== 'object') return false;
+  const sels = body.matchOdds && Array.isArray(body.matchOdds.selections)
+    ? body.matchOdds.selections : [];
+  if (sels.length === 0) return false;
+  const teamsPresent = sels.some((s) => s && typeof s.team === 'string'
+    && (verifyService.teamsEqual(s.team, body.home) || verifyService.teamsEqual(s.team, body.away)));
+  if (!teamsPresent) return false;
+  if (body.marketClosed === true || body.suspended === true || body.ballRunning === true) return false;
+  if (typeof body.updatedAt === 'string') {
+    const at = new Date(body.updatedAt).getTime();
+    // 120s tolerance for PC clock skew (the scraper warns past 60s);
+    // a push whose own timestamp is older than that is a replay.
+    if (Number.isFinite(at) && Date.now() - at > 120000) return false;
+  }
+  return true;
+}
+
+// Reconnect handling (§4): a new scraper instanceId appeared. Record
+// it, then lock every match still served by the dead instance's
+// snapshots — EXCEPT excludeMatchKey, whose fresh push just arrived
+// (its own reactivation runs in handleScrapedPushLocks below). Only
+// the affected matches are suspended, never the whole feed. Returns
+// the transitions that actually changed.
+function handleScraperReconnect(oldInstanceId, newInstanceId, excludeMatchKey) {
+  const transitions = [];
+  if (!oldInstanceId || !newInstanceId || oldInstanceId === newInstanceId) return transitions;
+  sourceHealth.recordScraperReconnect(newInstanceId);
+  for (const snap of liveStore.latestSnapshots()) {
+    if (excludeMatchKey && snap.matchKey === excludeMatchKey) continue;
+    if (snap.instanceId && snap.instanceId === oldInstanceId) {
+      transitions.push(...liveStore.lockAllMarkets(snap.matchKey, {
+        reason: 'SOURCE_RECONNECT', source: 'source-loss',
+      }));
+    }
+  }
+  return transitions;
+}
+
+// Full per-push lock handling for POST /api/scraped-rates. Runs AFTER
+// the snapshot is stored + broadcast. Order matters:
+//   1. reconnect — new instanceId locks matches still on the old one;
+//   2. snapshot flags — lock markets the snapshot itself reports
+//      suspended / ball-running / settled (per-market granularity);
+//   3. reactivation — a fresh VERIFIED snapshot clears source-loss
+//      locks for markets whose flags are now clear (never on a
+//      reconnect alone, never when the market is not OPEN).
+// Returns the transitions that actually changed (caller emits them).
+// Pure store work + history/broadcast by the caller — never throws
+// into the ingest path (the caller wraps in try/catch as well).
+function handleScrapedPushLocks(matchKey, body) {
+  const transitions = [];
+  const newInstanceId = typeof body.instanceId === 'string' && body.instanceId
+    ? body.instanceId : null;
+  if (newInstanceId && lastSeenScraperInstanceId
+    && newInstanceId !== lastSeenScraperInstanceId) {
+    transitions.push(...handleScraperReconnect(
+      lastSeenScraperInstanceId, newInstanceId, matchKey));
+  }
+  if (newInstanceId) lastSeenScraperInstanceId = newInstanceId;
+  for (const { market, reason } of flagLocksFromSnapshot(body)) {
+    const r = liveStore.setMarketLock(matchKey, market, { reason, source: 'source-loss' });
+    if (r.changed && r.lock) {
+      transitions.push({
+        matchKey, eventId: r.lock.eventId, market,
+        locked: true, reason, source: 'source-loss', at: r.lock.lockedAt,
+      });
+    }
+  }
+  if (verifySnapshotForReactivation(body)) {
+    for (const market of clearableMarketsFromSnapshot(body)) {
+      const r = liveStore.clearMarketLock(matchKey, market, { source: 'source-loss' });
+      if (r.changed && r.lock) {
+        transitions.push({
+          matchKey, eventId: r.lock.eventId, market,
+          locked: false, reason: r.lock.reason, source: 'source-loss', at: nowIso(),
+        });
+      }
+    }
+  }
+  return transitions;
+}
 
 route('POST', '/api/scraped-rates', async (req, res) => {
   if (req.headers['x-scraper-key'] !== SCRAPER_KEY) {
@@ -2575,6 +3155,18 @@ route('POST', '/api/scraped-rates', async (req, res) => {
   // A slow or dead Firestore can never make this push abort or time out.
   const stored = liveStore.ingestSnapshot(b);
   if (livePush) livePush.broadcast(stored);
+  // Bet-lock (BE-B, §4): source-loss lock handling for this push —
+  // reconnect detection, snapshot-flag locks, reactivation after
+  // verification — plus the staleness sweep for every other match
+  // (a dead feed locks matches even when no push arrives at all).
+  // Best-effort: a failure here must never fail the push or the
+  // broadcast above.
+  try {
+    for (const t of handleScrapedPushLocks(matchKey, b)) emitLockTransition(t);
+    sweepAndEmitLocks();
+  } catch (err) {
+    console.error('[betlock] ingest lock handling failed:', err.message);
+  }
   // Fancy settle sweep (B-5): a fresh snapshot that marks a fancy row
   // settled (result !== null) closes the open fancy bets on that row.
   // ASYNC on purpose — a sweep failure (or a slow Firestore write) must
@@ -2636,6 +3228,35 @@ route('POST', '/api/scraped-flags', async (req, res) => {
     return send(res, 400, { error: 'version must be a string' });
   }
   const stored = liveStore.ingestFlags(b);
+  // Bet-lock (BE-B, §4): a flags heartbeat from a new scraper
+  // instance is also a reconnect announcement — matches still served
+  // by the dead instance lock until the new instance pushes a fresh
+  // verified snapshot for them. (No reactivation here: a heartbeat
+  // carries no snapshot, so it can never verify a market.)
+  try {
+    const newInstanceId = typeof b.instanceId === 'string' && b.instanceId ? b.instanceId : null;
+    if (newInstanceId && lastSeenScraperInstanceId && newInstanceId !== lastSeenScraperInstanceId) {
+      for (const t of handleScraperReconnect(lastSeenScraperInstanceId, newInstanceId, null)) {
+        emitLockTransition(t);
+      }
+      // Flags-only match (no snapshot yet): its Match Winner locks
+      // too — its data is from the dead instance or absent.
+      if (!liveStore.getSnapshot(matchKey)) {
+        const r = liveStore.setMarketLock(matchKey, 'Match Winner',
+          { reason: 'SOURCE_RECONNECT', source: 'source-loss' });
+        if (r.changed && r.lock) {
+          emitLockTransition({
+            matchKey, eventId: r.lock.eventId, market: 'Match Winner',
+            locked: true, reason: 'SOURCE_RECONNECT', source: 'source-loss',
+            at: r.lock.lockedAt,
+          });
+        }
+      }
+    }
+    if (newInstanceId) lastSeenScraperInstanceId = newInstanceId;
+  } catch (err) {
+    console.error('[betlock] flags lock handling failed:', err.message);
+  }
   return send(res, 200, { ok: true, matchKey, receivedAt: stored.receivedAt });
 });
 
@@ -2792,6 +3413,15 @@ if (require.main === module) {
       console.log('Real cricket data poller started (Crex live-status feed, 10s poll).');
       console.log(`[exchange] bot refresh ${process.env.SAHARA_BOT_REFRESH === '1' ? 'ENABLED (SAHARA_BOT_REFRESH=1)' : 'DISABLED (set SAHARA_BOT_REFRESH=1 to re-enable)'} — see onPoll in server/index.js.`);
     }
+    // Bet-lock (BE-B, §4): staleness sweep — a dead scraper feed
+    // locks the affected matches even when no push arrives to trigger
+    // it. 10s, unref'd (the HTTP server keeps the process alive).
+    const lockSweep = setInterval(() => {
+      try { sweepAndEmitLocks(); } catch (err) {
+        console.error('[betlock] stale sweep failed:', err.message);
+      }
+    }, 10000);
+    lockSweep.unref();
   });
 }
 

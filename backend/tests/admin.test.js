@@ -146,9 +146,11 @@ test('per-user max_stake is enforced on exchange offers', async () => {
   assert.match(over.data.error, /per-account limit/i);
   const ok = await placeOffer(ev, 100);
   assert.equal(ok.status, 201);
-  // Clean up: cancel the offer so it does not pollute later tests, then clear the limit.
+  // Instant bet placement: the offer is house-matched at once, so it
+  // can no longer be cancelled (nothing rests to refund) — and no
+  // cleanup cancel is needed. Clear the limit instead.
   const cancelled = await call('POST', `/exchange/cancel/${ok.data.offer.id}`, {}, token);
-  assert.equal(cancelled.status, 200);
+  assert.equal(cancelled.status, 400);
   await call('PATCH', `/admin/users/${learnerId}/limits`, { maxStake: null }, adminToken);
 });
 

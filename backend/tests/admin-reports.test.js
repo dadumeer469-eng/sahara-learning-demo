@@ -12,7 +12,14 @@ const crypto = require('node:crypto');
 const { server, liveStore } = require('../server/index');
 const { setDoc } = require('../server/firestore');
 const adminReports = require('../server/adminReports');
-const { seedBase, makeIngest, makeCall } = require('./helpers');
+const { seedBase, makeIngest, makeCall, changeBalance } = require('./helpers');
+const { createOffer } = require('../server/exchange');
+const { getUserById } = require('../server/firestore');
+// Direct (non-route) offers bypass instant fill — the bot path — so a
+// test that needs one player to REST for another player to match posts
+// it directly here. Route posts are house-filled at once (owner 2 Dec
+// 2026) and never meet each other.
+const directOffer = async (userId, body) => createOffer(null, liveStore, changeBalance, await getUserById(userId), body, {});
 
 const ingest = makeIngest(liveStore);
 
@@ -90,14 +97,17 @@ test('setup: admin login + two players + live match + fresh scraped rates', asyn
 });
 
 test('match report: two players match each other — admin nets 0, winner/loser listed, bet has rate + time', async () => {
-  const b1 = await offer(p1.token, { eventId: 'cbz-770001', selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 1000 });
-  assert.equal(b1.status, 201, JSON.stringify(b1.data));
+  // p1's back rests (direct offer) so p2's lay fills it player-vs-
+  // player; a route post would be house-filled at once instead.
+  const b1 = await directOffer(p1.id, { eventId: 'cbz-770001', selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 1000 });
+  assert.equal(b1.offer.status, 'open');
   const b2 = await offer(p2.token, { eventId: 'cbz-770001', selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 1000 });
   assert.equal(b2.status, 201, JSON.stringify(b2.data));
   assert.equal(b2.data.matchedPairs, 1, 'the lay must fill the resting back');
-  // A fancy offer (resting, unmatched) must also appear in the report.
+  // A fancy offer (now house-matched, not resting) must also appear in the report.
   const f1 = await offer(p1.token, { eventId: 'cbz-770001', market: 'Fancy', selection: '20 Over Real Alpha', side: 'yes', odds: 157, stake: 500 });
   assert.equal(f1.status, 201, JSON.stringify(f1.data));
+  assert.equal(f1.data.instantMatched, true);
   // Settle: Real Alpha wins.
   await ingest(fakeRealPayload({ matchId: 770001, state: 'Complete', status: 'Real Alpha won by 5 wickets' }));
   const rep = await adminReports.matchReport(liveStore, 'cbz-770001', null);
@@ -114,13 +124,16 @@ test('match report: two players match each other — admin nets 0, winner/loser 
   assert.equal(rep.losers[0].email, 'report-p2@example.com');
   assert.equal(rep.losers[0].net, -1000, 'layer loses the stake');
   // Every bet carries user + RATE + time/date; fancy included.
-  const pair = rep.bets.find((b) => b.kind === 'pair');
+  // (The fancy pair is also in the report now — it was house-matched
+  // — so pick the Match Winner pair explicitly.)
+  const pair = rep.bets.find((b) => b.kind === 'pair' && b.market === 'Match Winner');
   assert.ok(pair, 'matched pair missing from the report');
   assert.equal(pair.odds, 2.0);
   assert.equal(pair.stake, 1000);
   assert.equal(pair.winner, 'backer');
   assert.ok(pair.createdAt && pair.settledAt, 'pair needs time + date');
-  const fancy = rep.bets.find((b) => b.kind === 'offer' && b.market === 'Fancy');
+  // The house's own fancy offer (No @ 156) is in the report too — pick p1's.
+  const fancy = rep.bets.find((b) => b.kind === 'offer' && b.market === 'Fancy' && b.userEmail === 'report-p1@example.com');
   assert.ok(fancy, 'fancy offer missing from the report');
   assert.equal(fancy.selection, '20 Over Real Alpha');
   assert.equal(fancy.odds, 157);
@@ -153,8 +166,14 @@ test('per-user per-match P/L + unified history (user detail)', async () => {
   const row = pl.matches.find((m) => m.eventId === 'cbz-770001');
   assert.ok(row, 'p1 match row missing');
   assert.equal(row.net, 1000);
-  assert.equal(row.staked, 1000, 'pair stake only — the resting fancy offer is openStake, not staked');
-  assert.equal(row.openStake, 0, 'resting fancy offer escrow refunded when the match settled');
+  // Staked is now 1500: the Match Winner pair (1000) + the fancy pair
+  // (500) — the fancy offer is house-matched, not resting, so it is
+  // staked, not openStake.
+  assert.equal(row.staked, 1500, 'MW pair stake + fancy pair stake');
+  // The fancy pair stays OPEN (its row never settled), so its 500
+  // stake is still open — the old 0 only held when the fancy offer
+  // was a resting offer whose escrow was refunded at settlement.
+  assert.equal(row.openStake, 500, 'open fancy pair stake');
   assert.equal(pl.totals.net, 1000);
   const hist = await adminReports.unifiedHistoryForUser(liveStore, p1.id);
   assert.ok(hist.some((h) => h.kind === 'pair' && h.odds === 2.0 && h.realised === 1000));
@@ -228,9 +247,10 @@ test('Slice 0b: agent match report hides house figures + bot rows, keeps own dow
   await seedScraped();
   await ingest(fakeRealPayload({ matchId: 770004, state: 'In Progress', status: 'Real Alpha innings in progress' }));
   // ap1 (agent's player) backs Real Alpha; p2 (outside the downline)
-  // lays — a matched player-vs-player pair.
-  const b1 = await offer(ap1.token, { eventId: 'cbz-770004', selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 1000 });
-  assert.equal(b1.status, 201, JSON.stringify(b1.data));
+  // lays — a matched player-vs-player pair. ap1's back rests (direct
+  // offer) so p2's lay fills it; a route post would be house-filled.
+  const b1 = await directOffer(ap1.id, { eventId: 'cbz-770004', selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 1000 });
+  assert.equal(b1.offer.status, 'open');
   const b2 = await offer(p2.token, { eventId: 'cbz-770004', selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 1000 });
   assert.equal(b2.status, 201, JSON.stringify(b2.data));
   assert.equal(b2.data.matchedPairs, 1, 'the lay must fill the resting back');

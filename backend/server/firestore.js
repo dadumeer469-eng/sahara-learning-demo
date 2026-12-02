@@ -144,6 +144,8 @@ const COLLECTIONS = [
   'users', 'transactions', 'bets', 'exchange_offers', 'exchange_pairs',
   'verification_log', 'admin_settings', 'admin_audit_log', 'topup_requests',
   'promotions', 'promo_grants', 'commission_entries', 'settlements',
+  'settlement_records', 'commission_charges', 'commission_overrides',
+  'market_lock_history',
 ];
 const col = (name) => db.collection(name);
 
@@ -264,7 +266,12 @@ function txDelete(tx, collName, id) {
 // balance, aborts (throws, zero writes) on a negative balance, and writes
 // the balance update + the ledger row together. Returns balanceAfter.
 // `note` is stored verbatim; `type` is one of the legacy ledger types.
-async function txApplyBalance(tx, userId, amount, type, note) {
+// Optional 5th arg actorEmail: the acting staff/system account whose
+// email is written on the ledger row (actor_email) — the bet-lock
+// ledger named its actor on every row; the Firestore port dropped it
+// and the agent-money tests pin it. Null when nobody acted (system
+// settlement/seed rows).
+async function txApplyBalance(tx, userId, amount, type, note, actorEmail) {
   const user = await txGet(tx, 'users', userId);
   if (!user) {
     const err = new Error(`user not found: ${userId}`);
@@ -285,6 +292,7 @@ async function txApplyBalance(tx, userId, amount, type, note) {
     amount,
     balance_after: balanceAfter,
     note: note || null,
+    actor_email: actorEmail || null,
     created_at: nowIso(),
     created_date: createdDateFor(nowIso()),
   });
@@ -292,15 +300,15 @@ async function txApplyBalance(tx, userId, amount, type, note) {
 }
 
 // Standalone single-user balance change: one transaction (user + ledger).
-async function applyBalance(userId, amount, type, note) {
-  return runTx((tx) => txApplyBalance(tx, userId, amount, type, note));
+async function applyBalance(userId, amount, type, note, actorEmail) {
+  return runTx((tx) => txApplyBalance(tx, userId, amount, type, note, actorEmail));
 }
 
 // Balance write for a user row ALREADY READ inside the current
 // transaction (no extra read — Firestore forbids reads after writes,
 // so multi-write transactions must pre-read every user they touch).
 // Same invariant: negative balance aborts with zero writes.
-async function txApplyBalanceKnown(tx, userRow, amount, type, note) {
+async function txApplyBalanceKnown(tx, userRow, amount, type, note, actorEmail) {
   if (!userRow) {
     const err = new Error('user not found');
     err.code = 'USER_NOT_FOUND';
@@ -320,6 +328,7 @@ async function txApplyBalanceKnown(tx, userRow, amount, type, note) {
     amount,
     balance_after: balanceAfter,
     note: note || null,
+    actor_email: actorEmail || null,
     created_at: nowIso(),
     created_date: createdDateFor(nowIso()),
   });

@@ -11,6 +11,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const { server, liveStore } = require('../server/index');
+const { getUserById } = require('../server/firestore');
 const {
   seedBase, insertBet, makeIngest, fakeRealPayload, makeCall,
 } = require('./helpers');
@@ -299,17 +300,28 @@ test('(d) kill-switch: a player under a BLOCKED agent gets 403 on betting endpoi
   await call('POST', `/exchange/cancel/${again.data.offer.id}`, {}, playerAToken);
 });
 
-test('(e) caps: an agent creating a player above its remaining credit is refused', async () => {
-  // Agent A: limit 100000, downline already holds thousands in balances
-  // + open stakes, so remaining credit is well under 100000.
+test('(e) caps: only the master admin can fund an initial balance', async () => {
+  // ADMIN-ONLY ISSUANCE (owner rule, 2 Dec 2026 07:50 PKT): an agent
+  // creating a player with ANY initial balance is refused — the old
+  // remaining-credit cap is gone with agent issuance.
   const over = await call('POST', '/admin/users',
     { email: 'rolewhale@example.com', password: 'secret123', initialBalance: 100000 }, agentAToken);
   assert.equal(over.status, 400);
-  assert.match(over.data.error, /remaining credit/i);
-  const ok = await call('POST', '/admin/users',
+  assert.match(over.data.error, /only the master admin can set an initial balance/i);
+  const small = await call('POST', '/admin/users',
     { email: 'rolesmall@example.com', password: 'secret123', initialBalance: 100 }, agentAToken);
-  assert.equal(ok.status, 201);
-  assert.equal(ok.data.user.parentId, agentAId);
+  assert.equal(small.status, 400);
+  assert.match(small.data.error, /only the master admin can set an initial balance/i);
+  const zero = await call('POST', '/admin/users',
+    { email: 'rolezero@example.com', password: 'secret123' }, agentAToken);
+  assert.equal(zero.status, 201);
+  assert.equal(zero.data.user.parentId, agentAId);
+  assert.equal(zero.data.user.balance, 0);
+  // The master admin can still fund an initial balance.
+  const funded = await call('POST', '/admin/users',
+    { email: 'rolefunded@example.com', password: 'secret123', parentId: agentAId, initialBalance: 100 }, adminToken);
+  assert.equal(funded.status, 201);
+  assert.equal(funded.data.user.balance, 100);
 });
 
 test('agent callers cannot act on agents: deduct / limits / delete / block', async () => {
@@ -326,8 +338,15 @@ test('agent callers cannot act on agents: deduct / limits / delete / block', asy
   assert.equal((await call('DELETE', `/admin/users/${agentBId}`, null, agentAToken)).status, 403);
   // Block another agent (already refused by the role check — pin it).
   assert.equal((await call('PATCH', `/admin/users/${agentBId}/block`, { blocked: true }, agentAToken)).status, 403);
-  // Sanity: an agent CAN still deduct from / set limits on its own player.
+  // Sanity: an agent CAN deduct from its own player (owner rule 2 Dec
+  // 2026, 08:32 PKT) — the amount is a transfer to the agent's own
+  // balance — but CAN still set limits on its own player (limits are
+  // not money movement).
+  const balBefore = (await getUserById(playerAId)).balance;
+  const agentBalBefore = (await getUserById(agentAId)).balance;
   assert.equal((await call('POST', '/admin/deduct', { userId: playerAId, amount: 1 }, agentAToken)).status, 200);
+  assert.equal((await getUserById(playerAId)).balance, balBefore - 1);
+  assert.equal((await getUserById(agentAId)).balance, agentBalBefore + 1);
   assert.equal((await call('PATCH', `/admin/users/${playerAId}/limits`, { maxWin: null }, agentAToken)).status, 200);
 });
 

@@ -1,10 +1,15 @@
 'use strict';
 // Admin-only payments + role promotion tests (virtual credits only).
-// Covers POST /admin/users/:id/credit (add/withdraw, master + agent
-// scoping, below-zero guard, audit + wallet rows) and POST
+// Covers POST /admin/users/:id/credit (add/withdraw — master admin:
+// anyone; agent: own downline players only, funded from the agent's
+// own balance, owner rule 2 Dec 2026 08:32 PKT; below-zero guard,
+// audit + wallet rows + ledger issuance audit) and POST
 // /admin/users/:id/role (promote player->agent, promote to master_admin,
-// demote guards, audit). Same harness style as tests/admin.test.js:
-// Firestore (seedBase), server on an ephemeral port.
+// demote guards, audit). OWNER RULE (2 Dec 2026, 07:50 PKT): demo money
+// is ISSUED only by the master admin — an agent can never create
+// money; its adds are transfers from its own balance (see
+// tests/agent-money.test.js for the full matrix). Same harness style as
+// tests/admin.test.js: Firestore (seedBase), server on an ephemeral port.
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const { server, liveStore } = require('../server/index');
@@ -84,35 +89,56 @@ test('admin credit: validation + admin/bot/missing targets refused', async () =>
   assert.equal((await call('POST', '/admin/users/user-bot-1/credit', { amount: 100 }, adminToken)).status, 400);
 });
 
-test('admin credit: non-admin is 403; agent scoped to its own downline + remaining credit', async () => {
+test('admin credit: non-admin rules — players 403; agents move money only with their own players, funded from their own balance', async () => {
+  // Owner rules (2 Dec 2026, 07:50 + 08:32 PKT): demo money is ISSUED
+  // only by the master admin, but an agent may add to / withdraw from
+  // a player in its own downline — an add is funded from the agent's
+  // own balance (payagent starts at 5000), a withdrawal returns to it.
   const playerToken = await loginAs('plainplayer@example.com', 'secret123');
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/credit`, { amount: 100 }, playerToken)).status, 403);
-  // Agent adds to its own player (within remaining credit: 50000 - 500 used).
-  const up = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 500 }, agentToken);
-  assert.equal(up.status, 200);
-  assert.equal(up.data.balance, 1000);
-  // Agent withdrawing from its own player is allowed (balance floor still applies).
+  // Agent adds 500 to its own player: allowed, agent balance drops.
+  const add = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 500 }, agentToken);
+  assert.equal(add.status, 200, JSON.stringify(add.data));
+  assert.equal(add.data.balance, 1000);
+  assert.equal(add.data.agentBalance, 4500);
+  // Agent withdrawing from its own player: allowed, agent balance grows.
   const down = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: -200 }, agentToken);
-  assert.equal(down.status, 200);
+  assert.equal(down.status, 200, JSON.stringify(down.data));
   assert.equal(down.data.balance, 800);
-  // Agent cannot touch a player outside its downline.
+  assert.equal(down.data.agentBalance, 4700);
+  // Agent cannot touch a player outside its downline, either direction.
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/credit`, { amount: 100 }, agentToken)).status, 403);
-  // Agent cannot add more than its remaining credit (49500 - 800 used... 800 balance).
-  assert.equal((await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 99999 }, agentToken)).status, 400);
+  assert.equal((await call('POST', `/admin/users/${plainPlayerId}/credit`, { amount: -100 }, agentToken)).status, 403);
   // Agent cannot adjust another agent, and cannot use the role endpoint.
   assert.equal((await call('POST', `/admin/users/${agentId}/credit`, { amount: 100 }, agentToken)).status, 403);
+  assert.equal((await call('POST', `/admin/users/${agentId}/credit`, { amount: -100 }, agentToken)).status, 403);
   assert.equal((await call('POST', `/admin/users/${plainPlayerId}/role`, { role: 'agent' }, agentToken)).status, 403);
+  // Balances after the allowed agent moves: player 500 +500 -200 = 800.
+  const users = await call('GET', '/admin/users', null, adminToken);
+  assert.equal(users.data.find((u) => u.id === agentPlayerId).balance, 800);
+  // The master admin can still credit the agent's player (issuance).
+  const up = await call('POST', `/admin/users/${agentPlayerId}/credit`, { amount: 500, reason: 'admin-only top-up' }, adminToken);
+  assert.equal(up.status, 200);
+  assert.equal(up.data.balance, 1300);
+  // ...and the issuance is audited in the ledger with the admin.
+  const issuance = await call('GET', '/admin/ledger/issuance?limit=50', null, adminToken);
+  assert.equal(issuance.status, 200);
+  const entry = issuance.data.find((e) => e.user_id === agentPlayerId && e.amount === 500);
+  assert.ok(entry, 'issuance ledger entry expected');
+  assert.equal(entry.actor_email, 'admin@sahara.local');
 });
 
 test('admin credit: topping up an agent respects the agent credit limit', async () => {
-  // Agent: limit 50000, balance 5000 -> +46000 is refused, +1000 is fine.
+  // Agent: limit 50000, balance 4700 (5000 initial - 500 agent-funded
+  // add + 200 agent withdrawal in the previous test) -> +46000 is
+  // refused, +1000 is fine.
   assert.equal((await call('POST', `/admin/users/${agentId}/credit`, { amount: 46000 }, adminToken)).status, 400);
   const up = await call('POST', `/admin/users/${agentId}/credit`, { amount: 1000 }, adminToken);
   assert.equal(up.status, 200);
-  assert.equal(up.data.balance, 6000);
+  assert.equal(up.data.balance, 5700);
   const down = await call('POST', `/admin/users/${agentId}/credit`, { amount: -1000 }, adminToken);
   assert.equal(down.status, 200);
-  assert.equal(down.data.balance, 5000);
+  assert.equal(down.data.balance, 4700);
 });
 
 test('role: promote player -> agent (parent defaults to master admin)', async () => {
@@ -178,7 +204,7 @@ test('role: promote to master_admin creates an additional root admin', async () 
 });
 
 test('role: demote agent -> player is refused with downline or balance, then succeeds clean', async () => {
-  // payagent still has a player under it and a 5000 balance.
+  // payagent still has a player under it and a 4700 balance.
   assert.equal((await call('POST', `/admin/users/${agentId}/role`, { role: 'player' }, adminToken)).status, 400);
   // A fresh agent with no players but a balance is refused on balance.
   const rich = await call('POST', '/admin/agents',

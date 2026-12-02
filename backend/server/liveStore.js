@@ -39,6 +39,28 @@ const SNAPSHOT_PRUNE_MS = 2 * 3600 * 1000; // same 2h window as the old lazy DB 
 const EVENT_PRUNE_MS = 24 * 3600 * 1000; // live/upcoming not refreshed for a day
 const FINISHED_PRUNE_MS = 7 * 24 * 3600 * 1000; // finished matches kept a week
 
+// Bet-lock (BE-B, 2 Dec 2026) — market lock state. Live lock state is
+// IN MEMORY ONLY (this store); the DB table market_lock_history
+// (server/db.js) is audit/history only, never read by the bet path.
+//   * lock key: `${matchKey}\0${market}` — market is 'Match Winner'
+//     or a fancy row's verbatim name.
+//   * source: 'admin' | 'source-loss' | 'manual'.
+//   * FAIL-CLOSED precedence: an 'admin' lock always wins (an admin
+//     suspension is never silently replaced by a source-loss lock, and
+//     a source-loss recovery never clears an admin lock). A
+//     non-admin set only places/refreshes a lock when no lock exists
+//     or the existing lock has the same source. A clear only clears a
+//     lock whose source matches the requested source — an admin resume
+//     must NOT re-enable a market whose feed is still down, and a
+//     feed recovery must NOT lift an admin suspension.
+//   * setMarketLock / clearMarketLock return { changed, lock }:
+//     `changed` is true only when the lock map actually changed (so
+//     the caller — server/index.js — broadcasts + writes history
+//     only on real transitions); `lock` is the lock record now in
+//     effect (set) or the removed record (clear), or null.
+const STALE_LOCK_AGE_SEC = 60; // same 60s freshness bound as CBVS
+const LOCK_HISTORY_CAP = 200;
+
 // Public snapshot shape — identical to the old scrapedRow() in
 // server/index.js (GET /api/scraped-rates contract, see
 // SCRAPED_MARKET_SHAPE.md): matchKey, home, away, receivedAt,
@@ -102,6 +124,36 @@ function createLiveStore() {
   // eventId (cbz-*) -> served-shape event + _fancy, _marketOverrides,
   //   _updatedAt internals.
   const events = new Map();
+  // Bet-lock (BE-B) — market locks, in memory only:
+  //   locks: `${matchKey}\0${market}` -> { matchKey, eventId, market,
+  //     locked: true, reason, source, lockedAt }
+  //   lockHistory: newest-first [{ matchKey, eventId, market,
+  //     action: 'lock'|'unlock', reason, source, at }], capped at 200.
+  const locks = new Map();
+  const lockHistory = [];
+
+  function lockKeyFor(matchKey, market) {
+    return `${String(matchKey || '').toLowerCase()}\u0000${String(market || '')}`;
+  }
+
+  function resolveEventIdForLock(matchKey, eventId) {
+    if (eventId) return eventId;
+    const row = snapshots.get(String(matchKey || '').toLowerCase());
+    if (!row) return null;
+    // Same team-name match as eventForScrapedRow below (mirror live
+    // events only — scraped-only rows get no event).
+    for (const ev of events.values()) {
+      if (ev.status !== 'live') continue;
+      if ((teamsEqual(ev.home, row.home) && teamsEqual(ev.away, row.away))
+        || (teamsEqual(ev.home, row.away) && teamsEqual(ev.away, row.home))) return ev.id;
+    }
+    return null;
+  }
+
+  function recordLockHistory(entry) {
+    lockHistory.unshift(entry);
+    if (lockHistory.length > LOCK_HISTORY_CAP) lockHistory.length = LOCK_HISTORY_CAP;
+  }
 
   function pruneSnapshots() {
     const cutoff = Date.now() - SNAPSHOT_PRUNE_MS;
@@ -356,6 +408,232 @@ function createLiveStore() {
       if (!entry) return false;
       entry.receivedAt = iso;
       return true;
+    },
+
+    // ------------------------------------------------------- market locks
+    // Bet-lock (BE-B, 2 Dec 2026) — exact API the bet-path agent
+    // (BE-A) codes against. Live state only; history is audit-only.
+    //
+    // setMarketLock(matchKey, market, { reason, source, eventId }):
+    //   places (or refreshes, same source) the lock. An 'admin' lock
+    //   always wins; a non-admin set never overwrites an 'admin' lock
+    //   (returns { changed: false, lock: <existing> }). Returns
+    //   { changed, lock } where lock is the record now in effect.
+    setMarketLock(matchKey, market, opts = {}) {
+      const key = String(matchKey || '').trim().toLowerCase();
+      const mkt = String(market || '');
+      if (!key || !mkt) return { changed: false, lock: null };
+      const source = opts.source || 'manual';
+      const reason = typeof opts.reason === 'string' ? opts.reason : null;
+      const lk = lockKeyFor(key, mkt);
+      const existing = locks.get(lk) || null;
+      if (existing && existing.source === 'admin' && source !== 'admin') {
+        return { changed: false, lock: { ...existing } };
+      }
+      // Idempotency: the same lock (same source, same reason) is a
+      // no-op — otherwise every 10s staleness sweep would re-record
+      // and re-broadcast a lock that never changed. A different reason
+      // from the same source IS a change (e.g. SOURCE_STALE ->
+      // BALL_RUNNING when the fresh snapshot reports the flag).
+      if (existing && existing.source === source && existing.reason === reason) {
+        return { changed: false, lock: { ...existing } };
+      }
+      const at = new Date().toISOString();
+      const lock = {
+        matchKey: key, eventId: resolveEventIdForLock(key, opts.eventId || null),
+        market: mkt, locked: true, reason, source, lockedAt: at,
+      };
+      locks.set(lk, lock);
+      recordLockHistory({
+        matchKey: key, eventId: lock.eventId, market: mkt,
+        action: 'lock', reason, source, at,
+      });
+      return { changed: true, lock: { ...lock } };
+    },
+
+    // clearMarketLock(matchKey, market, { source }): clears the lock
+    // ONLY when its source matches the requested source (an admin
+    // resume never lifts a source-loss lock and vice versa). When no
+    // source is given, any lock is cleared. Returns { changed, lock }
+    // where lock is the removed record (or the still-present record
+    // when the clear was refused, or null when nothing was locked).
+    clearMarketLock(matchKey, market, opts = {}) {
+      const lk = lockKeyFor(matchKey, market);
+      const existing = locks.get(lk) || null;
+      if (!existing) return { changed: false, lock: null };
+      if (opts.source && existing.source !== opts.source) {
+        return { changed: false, lock: { ...existing } };
+      }
+      locks.delete(lk);
+      const at = new Date().toISOString();
+      recordLockHistory({
+        matchKey: existing.matchKey, eventId: existing.eventId,
+        market: existing.market, action: 'unlock',
+        reason: existing.reason, source: opts.source || existing.source, at,
+      });
+      return { changed: true, lock: { ...existing } };
+    },
+
+    isMarketLocked(matchKey, market) {
+      return locks.has(lockKeyFor(matchKey, market));
+    },
+
+    getMarketLock(matchKey, market) {
+      const lock = locks.get(lockKeyFor(matchKey, market));
+      return lock ? { ...lock } : null;
+    },
+
+    // Newest-first lock/unlock history (cap 200, see LOCK_HISTORY_CAP).
+    getLockHistory(limit) {
+      const n = limit === undefined || limit === null
+        ? LOCK_HISTORY_CAP : Math.max(0, Math.floor(limit));
+      return lockHistory.slice(0, n).map((e) => ({ ...e }));
+    },
+
+    // All currently-locked markets (newest lock first), for the admin
+    // /admin/verify/market-locks endpoint.
+    getCurrentLocks() {
+      return [...locks.values()]
+        .sort((a, b) => (a.lockedAt < b.lockedAt ? 1 : -1))
+        .map((l) => ({ ...l }));
+    },
+
+    // Markets a match can carry, from its latest snapshot: 'Match
+    // Winner' plus every fancy row name. A match with no snapshot
+    // still has 'Match Winner' (admin locks pre-date the first push).
+    marketsForMatch(matchKey) {
+      const row = snapshots.get(String(matchKey || '').toLowerCase());
+      const out = ['Match Winner'];
+      const fancy = row && row.data && Array.isArray(row.data.fancy) ? row.data.fancy : [];
+      for (const r of fancy) {
+        if (r && typeof r.name === 'string' && r.name && !out.includes(r.name)) out.push(r.name);
+      }
+      return out;
+    },
+
+    // Lock every market of one match with the same reason/source
+    // (stale feed / reconnect: the whole match is unverified).
+    // Returns the transitions that actually changed, each
+    // { matchKey, eventId, market, locked: true, reason, source, at }
+    // (the caller broadcasts them + writes the DB history row).
+    lockAllMarkets(matchKey, opts = {}) {
+      const key = String(matchKey || '').trim().toLowerCase();
+      const transitions = [];
+      for (const market of this.marketsForMatch(key)) {
+        const r = this.setMarketLock(key, market, opts);
+        if (r.changed && r.lock) {
+          transitions.push({
+            matchKey: key, eventId: r.lock.eventId, market,
+            locked: true, reason: r.lock.reason, source: r.lock.source,
+            at: r.lock.lockedAt,
+          });
+        }
+      }
+      return transitions;
+    },
+
+    // Clear every lock for one match whose source matches (admin
+    // resume of an EVENT-WIDE suspend, owner 2 Dec 07:16: suspending
+    // Match Winner locks the whole event, so resuming it must clear
+    // the Fancy lock and every fancy-row lock the suspend set — not
+    // just 'Match Winner'. Locks the current snapshot no longer names
+    // (a fancy row the scraper dropped while suspended) are cleared
+    // too — the loop walks the lock map, not the snapshot. A
+    // non-matching source is never cleared (an admin resume never
+    // lifts a source-loss lock). Returns the transitions that actually
+    // changed, each { matchKey, eventId, market, locked: false,
+    // reason, source, at } (the caller broadcasts them + writes the
+    // DB history row).
+    clearLocksForMatch(matchKey, opts = {}) {
+      const key = String(matchKey || '').trim().toLowerCase();
+      if (!key) return [];
+      const transitions = [];
+      for (const lock of [...locks.values()]) {
+        if (lock.matchKey !== key) continue;
+        if (opts.source && lock.source !== opts.source) continue;
+        const r = this.clearMarketLock(key, lock.market, opts);
+        if (r.changed && r.lock) {
+          transitions.push({
+            matchKey: key, eventId: r.lock.eventId, market: lock.market,
+            locked: false, reason: r.lock.reason,
+            source: opts.source || r.lock.source, at: new Date().toISOString(),
+          });
+        }
+      }
+      return transitions;
+    },
+
+    // Per-match market status for admin / WS use: one entry per match
+    // that has a snapshot OR a lock, with every market's lock state.
+    // { matchKey, eventId, markets: [{ market, locked, reason,
+    //   source, lockedAt }] } — `reason`/`source`/`lockedAt` are null
+    // when the market is open.
+    getMarketStatus() {
+      pruneSnapshots();
+      const keys = new Set([...snapshots.keys()]);
+      for (const lock of locks.values()) keys.add(lock.matchKey);
+      const out = [];
+      for (const key of [...keys].sort()) {
+        const row = snapshots.get(key) || null;
+        let eventId = null;
+        if (row) {
+          const ev = this.eventForScrapedRow(row);
+          eventId = ev ? ev.id : null;
+        }
+        const markets = [];
+        const seen = new Set();
+        for (const market of this.marketsForMatch(key)) {
+          seen.add(market);
+          const lock = locks.get(lockKeyFor(key, market)) || null;
+          if (lock && !eventId) eventId = lock.eventId;
+          markets.push({
+            market, locked: Boolean(lock),
+            reason: lock ? lock.reason : null,
+            source: lock ? lock.source : null,
+            lockedAt: lock ? lock.lockedAt : null,
+          });
+        }
+        // Locks for markets the snapshot no longer names (e.g. a fancy
+        // row the scraper dropped while suspended) still report.
+        for (const lock of locks.values()) {
+          if (lock.matchKey !== key || seen.has(lock.market)) continue;
+          seen.add(lock.market);
+          if (!eventId) eventId = lock.eventId;
+          markets.push({
+            market: lock.market, locked: true,
+            reason: lock.reason, source: lock.source, lockedAt: lock.lockedAt,
+          });
+        }
+        out.push({ matchKey: key, eventId, markets });
+      }
+      return out;
+    },
+
+    // Staleness sweep (§4 fail-closed): every match whose snapshot is
+    // older than STALE_LOCK_AGE_SEC (60s) gets ALL its markets locked
+    // with reason SOURCE_STALE, source 'source-loss'. Only the
+    // affected match is suspended, never the whole feed. Returns the
+    // transitions that actually changed (caller broadcasts + writes
+    // history). Pure store op — no broadcast / DB write in here.
+    sweepStaleLocks(nowMs) {
+      pruneSnapshots();
+      const now = typeof nowMs === 'number' ? nowMs : Date.now();
+      const transitions = [];
+      for (const row of snapshots.values()) {
+        const ageSec = (now - new Date(row.received_at).getTime()) / 1000;
+        if (ageSec <= STALE_LOCK_AGE_SEC) continue;
+        transitions.push(...this.lockAllMarkets(row.match_key, {
+          reason: 'SOURCE_STALE', source: 'source-loss',
+        }));
+      }
+      return transitions;
+    },
+
+    // Test helper: drop all lock state (lets HTTP tests start clean
+    // without rebuilding the store).
+    clearLocks() {
+      locks.clear();
+      lockHistory.length = 0;
     },
 
     // ------------------------------------------------------------- events

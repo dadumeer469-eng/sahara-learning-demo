@@ -218,12 +218,17 @@ test('Slice 4 fail-closed: verifyOffer throws 409 for no/stale/suspended snapsho
     verifyService.verifyOffer(null, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
     (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
     'suspended selection -> RATE_UNAVAILABLE');
-  // Snapshot-level ballRunning flag also fails closed.
+  // Snapshot-level ballRunning flag also fails closed. The bet-lock
+  // engine locks the market on a ball-running snapshot, so the refusal
+  // now carries the explicit MARKET_LOCKED code (still a 409 refusal —
+  // the fail-closed property is unchanged, only the reason is more
+  // specific). The fresh snapshot posted at the end of this test
+  // clears the lock again (reactivation gate).
   await postSnapshot(sampleSnapshot({ ballRunning: true }));
   await assert.rejects(
     verifyService.verifyOffer(null, liveStore, ev, 'Match Winner', 'Abu Dhabi Knight Riders', 'back', 3.75),
-    (err) => err.status === 409 && err.code === 'RATE_UNAVAILABLE',
-    'ball-running snapshot -> RATE_UNAVAILABLE');
+    (err) => err.status === 409 && err.code === 'MARKET_LOCKED',
+    'ball-running snapshot -> MARKET_LOCKED');
   await postSnapshot(sampleSnapshot());
 });
 
@@ -254,10 +259,10 @@ test('Slice 4 pause: admin_settings verify_paused=1 -> 409 VERIFICATION_PAUSED; 
 // with 500 instead of a false success. A second child on the real
 // Firestore proves the path comes back: login works and an offer with
 // no snapshot reaches verification (409 RATE_UNAVAILABLE).
-// (An earlier draft pointed the second child at a local emulator on
-// 127.0.0.1:8081 — reverted: no emulator runs on this VM, the sandbox
-// blocks its gRPC transport (other_tcp: Deny), so that child could
-// never log in. The real project is the restore proof here.)
+// (An earlier draft pointed the second child at the real project —
+// reverted: the local emulator DOES run on this VM (started with
+// -Djava.net.preferIPv4Stack=true), so the restore child points at it
+// and the login + offer path prove the outage is over.)
 async function startChildServer(extraEnv) {
   const childEnv = { ...process.env, ...extraEnv };
   if (!extraEnv.FIRESTORE_EMULATOR_HOST) delete childEnv.FIRESTORE_EMULATOR_HOST;
@@ -326,7 +331,7 @@ test('Slice 4 DB failure: Firestore down -> offer 500s fail-closed, live feed st
   // no events in its liveStore, so validation 404s — which itself proves
   // the request got PAST the Firestore-backed auth (a still-down
   // Firestore would 500 in getUser before validation runs).
-  const up = await startChildServer({});
+  const up = await startChildServer({ FIRESTORE_EMULATOR_HOST: '127.0.0.1:8081' });
   try {
     const upCall = childCall(up.base);
     const login = await upCall('POST', '/auth/login', { email: 'bettor4@example.com', password: 'secret123' });

@@ -8,11 +8,15 @@ const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 
 const { server, liveStore } = require('../server/index');
-const { queryRows } = require('../server/firestore');
-const { refreshBotLiquidity } = require('../server/exchange');
+const { queryRows, getUserByEmail } = require('../server/firestore');
+const { refreshBotLiquidity, createOffer } = require('../server/exchange');
 const {
   seedBase, changeBalance, makeIngest, fakeRealPayload, makeCall, getUser,
 } = require('./helpers');
+// Direct (non-route) offers bypass instant fill — the bot path — so a
+// test that needs an offer to REST in the book posts it directly here
+// (instantFill defaults false). Route posts are house-filled at once.
+const directOffer = async (email, body) => createOffer(null, liveStore, changeBalance, await getUserByEmail(email), body, {});
 
 const ingest = makeIngest(liveStore);
 
@@ -79,24 +83,29 @@ const restingCount = async (eventId) => (await queryRows('exchange_offers', {
   filters: [['eventId', '==', eventId]],
 })).filter((o) => o.status === 'open' || o.status === 'partially_matched').length;
 
-test('back offer locks stake as escrow and rests in the book', async () => {
+test('back offer locks stake as escrow and is instantly matched by the house', async () => {
+  // Instant bet placement (owner 2 Dec 2026): a route offer with no
+  // counterparty is filled at once by the house — it never rests open.
   const r = await call('POST', '/exchange/offer',
     { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 500 }, tokens.a);
   assert.equal(r.status, 201);
   assert.equal(r.data.balance, 4500);
   assert.equal(r.data.offer.escrowLocked, 500);
-  assert.equal(r.data.offer.escrowHeld, 500);
-  assert.equal(r.data.offer.sizeMatched, 0);
-  assert.equal(r.data.offer.sizeRemaining, 500);
-  assert.equal(r.data.offer.status, 'open');
-  assert.equal(r.data.matchedPairs, 0);
+  assert.equal(r.data.offer.escrowHeld, 0, 'fully matched — no escrow held');
+  assert.equal(r.data.offer.sizeMatched, 500);
+  assert.equal(r.data.offer.sizeRemaining, 0);
+  assert.equal(r.data.offer.status, 'matched');
+  assert.equal(r.data.instantMatched, true);
+  assert.equal(r.data.matchedPairs, 1);
+  assert.equal(r.data.pairs[0].layer_id, 'user-house', 'house is the counterparty');
+  assert.equal(r.data.pairs[0].odds, 2.0);
   const book = await call('GET', `/exchange/book/${EV}`);
-  assert.equal(book.data.totalMatched, 0);
-  assert.deepEqual(book.data.book['Real Alpha'].availableToLay, [{ odds: 2.0, amount: 500 }]);
+  assert.equal(book.data.totalMatched, 500);
+  assert.deepEqual(book.data.book['Real Alpha'].availableToLay, [], 'nothing rests');
   assert.deepEqual(book.data.book['Real Alpha'].availableToBack, []);
 });
 
-test('lay offer locks liability and fully matches the resting back at its price', async () => {
+test('lay offer locks liability and is instantly matched by the house', async () => {
   const r = await call('POST', '/exchange/offer',
     { eventId: EV, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 500 }, tokens.b);
   assert.equal(r.status, 201);
@@ -104,26 +113,32 @@ test('lay offer locks liability and fully matches the resting back at its price'
   assert.equal(r.data.offer.escrowLocked, 500);
   assert.equal(r.data.balance, 4500);
   assert.equal(r.data.matchedPairs, 1);
+  assert.equal(r.data.instantMatched, true);
   assert.equal(r.data.offer.status, 'matched');
   assert.equal(r.data.offer.sizeMatched, 500);
+  assert.equal(r.data.pairs[0].backer_id, 'user-house', 'house backs the lay');
   const pairs = await queryRows('exchange_pairs', { filters: [['eventId', '==', EV]] });
   const pair = pairs[0];
   assert.equal(pair.odds, 2.0);
   assert.equal(pair.stake, 500);
   assert.equal(pair.liability, 500);
   const book = await call('GET', `/exchange/book/${EV}`);
-  assert.equal(book.data.totalMatched, 500);
-  assert.equal(book.data.book['Real Alpha'].totalMatched, 500);
+  // Two house pairs now (A's back + B's lay), 500 each.
+  assert.equal(book.data.totalMatched, 1000);
+  assert.equal(book.data.book['Real Alpha'].totalMatched, 1000);
 });
 
 test('price improvement: taker lay matched at resting back odds, excess liability refunded', async () => {
   // The resting back is at 1.8 this time, so the snapshot must show
   // 1.8 as the scraped back price for Real Alpha or the offer is 409.
   await seedScraped(1.8, 2.0, 2.0, 2.0);
-  // C rests a back at 1.8; D lays at 2.0 and is matched at 1.8.
-  const c = await call('POST', '/exchange/offer',
-    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 1.8, stake: 300 }, tokens.c);
-  assert.equal(c.data.balance, 4700);
+  // C rests a back at 1.8 (direct offer — a route post would be
+  // house-filled at once and never rest); D lays at 2.0 and is
+  // matched at 1.8.
+  const c = await directOffer('c@example.com',
+    { eventId: EV, selection: 'Real Alpha', side: 'back', odds: 1.8, stake: 300 });
+  assert.equal(c.offer.status, 'open');
+  assert.equal(await wallet(tokens.c), 4700);
   const d = await call('POST', '/exchange/offer',
     { eventId: EV, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 300 }, tokens.d);
   assert.equal(d.data.matchedPairs, 1);
@@ -137,14 +152,19 @@ test('price improvement: taker lay matched at resting back odds, excess liabilit
 });
 
 test('partial fill, then cancel refunds only the unmatched remainder', async () => {
-  const e = await call('POST', '/exchange/offer',
-    { eventId: EV, selection: 'Real Beta', side: 'back', odds: 2.0, stake: 1000 }, tokens.e);
-  assert.equal(e.data.balance, 4000);
-  const f = await call('POST', '/exchange/offer',
-    { eventId: EV, selection: 'Real Beta', side: 'lay', odds: 2.0, stake: 400 }, tokens.f);
-  assert.equal(f.data.balance, 4600); // liability round(400*1) = 400
+  // Partial fills still exist on the direct (bot) path: E's back rests
+  // there, F's lay fills 400 of it, the 600 remainder is cancelled.
+  // (A route post would be house-filled in full and never partial.)
+  const e = await directOffer('e@example.com',
+    { eventId: EV, selection: 'Real Beta', side: 'back', odds: 2.0, stake: 1000 });
+  assert.equal(e.offer.status, 'open');
+  assert.equal(await wallet(tokens.e), 4000);
+  const f = await directOffer('f@example.com',
+    { eventId: EV, selection: 'Real Beta', side: 'lay', odds: 2.0, stake: 400 });
+  assert.equal(f.offer.status, 'matched');
+  assert.equal(await wallet(tokens.f), 4600); // liability round(400*1) = 400
   const mine = await call('GET', '/exchange/my-offers', null, tokens.e);
-  const offer = mine.data.find((o) => o.id === e.data.offer.id);
+  const offer = mine.data.find((o) => o.id === e.offer.id);
   assert.equal(offer.status, 'partially_matched');
   assert.equal(offer.sizeMatched, 400);
   assert.equal(offer.sizeRemaining, 600);
@@ -193,7 +213,10 @@ test('settlement: matched pairs pay the pot to the winning side', async () => {
   const open = await queryRows('exchange_pairs', { filters: [['status', '==', 'open']] });
   assert.equal(open.length, 0);
   const book = await call('GET', `/exchange/book/${EV}`);
-  assert.equal(book.data.totalMatched, 1200); // volume is history — survives settlement
+  // Volume is history — survives settlement. 1700, not the old 1200:
+  // each route offer now has its own house pair (A 500 + B 500) on top
+  // of the shared C/D pair (300) and E/F pair (400).
+  assert.equal(book.data.totalMatched, 1700);
 });
 
 test('void match refunds both sides of a matched pair in full', async () => {
@@ -220,7 +243,10 @@ test('liquidity bots price from the scraped snapshot and never match each other'
   await ingest(fakeRealPayload({ matchId: 990003, state: 'Preview', status: 'Match starts soon' }));
   const ev3 = 'cbz-990003';
   await seedScraped(2.0, 2.0, 2.0, 2.0);
-  const bots = await queryRows('users', { filters: [['isBot', '==', true]] });
+  // The house is also is_bot, but not a market bot (see seedBase) —
+  // count only the bot-market-* liquidity bots.
+  const bots = (await queryRows('users', { filters: [['isBot', '==', true]] }))
+    .filter((b) => String(b.email || '').startsWith('bot-market-'));
   assert.equal(bots.length, 2);
   const r1 = await refreshBotLiquidity(null, liveStore, changeBalance);
   assert.ok(r1.posted >= 4, `expected >= 4 bot offers, got ${r1.posted}`);
@@ -288,23 +314,28 @@ test('bots post nothing without a fresh snapshot (no scraped rate = no show)', a
 test('matching re-validates the resting price — a stale resting offer never fills', async () => {
   await ingest(fakeRealPayload({ matchId: 990004, state: 'Preview', status: 'Match starts soon' }));
   const ev4 = 'cbz-990004';
-  // A backs Real Alpha @2.0 while the scraped price is 2.0 -> rests.
+  // A backs Real Alpha @2.0 while the scraped price is 2.0 -> rests
+  // (direct offer — a route post would be house-filled at once).
   await seedScraped(2.0, 2.0, 2.0, 2.0);
-  const a = await call('POST', '/exchange/offer',
-    { eventId: ev4, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 500 }, tokens.a);
-  assert.equal(a.status, 201);
-  assert.equal(a.data.offer.status, 'open');
+  const a = await directOffer('a@example.com',
+    { eventId: ev4, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 500 });
+  assert.equal(a.offer.status, 'open');
   // The scraped price moves to 2.5. B lays at the new price: the lay is
-  // accepted (it matches the fresh scraped rate) but A's resting back
-  // is now stale, so NO pair forms — a bet must never execute at a
-  // price that no longer matches the live scraped rate (B-3).
+  // accepted (it matches the fresh scraped rate) and is house-filled,
+  // but A's resting back is now stale, so NO pair forms with A — a bet
+  // must never execute at a price that no longer matches the live
+  // scraped rate (B-3).
   await seedScraped(2.5, 2.5, 2.0, 2.0);
   const b = await call('POST', '/exchange/offer',
     { eventId: ev4, selection: 'Real Alpha', side: 'lay', odds: 2.5, stake: 500 }, tokens.b);
   assert.equal(b.status, 201);
-  assert.equal(b.data.matchedPairs, 0);
+  assert.equal(b.data.matchedPairs, 1, 'B is house-filled; the pair is with the house, not A');
+  assert.equal(b.data.pairs[0].backer_id, 'user-house');
+  const aPairs = (await queryRows('exchange_pairs', { filters: [['eventId', '==', ev4]] }))
+    .filter((p) => p.backer_offer_id === a.offer.id || p.layer_offer_id === a.offer.id).length;
+  assert.equal(aPairs, 0, 'no pair ever formed with the stale resting offer');
   const aOffers = (await call('GET', '/exchange/my-offers', null, tokens.a)).data;
-  assert.equal(aOffers.find((o) => o.id === a.data.offer.id).status, 'open');
+  assert.equal(aOffers.find((o) => o.id === a.offer.id).status, 'open');
   // The price comes back to 2.0: C lays at 2.0 and fills A's back.
   await seedScraped(2.0, 2.0, 2.0, 2.0);
   const c = await call('POST', '/exchange/offer',
@@ -312,5 +343,5 @@ test('matching re-validates the resting price — a stale resting offer never fi
   assert.equal(c.status, 201);
   assert.equal(c.data.matchedPairs, 1);
   const aOffers2 = (await call('GET', '/exchange/my-offers', null, tokens.a)).data;
-  assert.equal(aOffers2.find((o) => o.id === a.data.offer.id).status, 'matched');
+  assert.equal(aOffers2.find((o) => o.id === a.offer.id).status, 'matched');
 });

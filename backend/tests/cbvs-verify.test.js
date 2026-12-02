@@ -260,15 +260,17 @@ test('CBVS case 9: same Idempotency-Key + same body -> replay, single escrow, on
   const key = 'cbvs-replay-1';
   const body = { eventId: EV, selection: 'MI Emirates', side: 'back', odds: 1.35, stake: 100 };
   const beforeBal = await balanceOf('bettor@example.com');
-  const openBefore = (await queryRows('exchange_offers', { filters: [['userId', '==', bettorId], ['status', '==', 'open']] })).length;
+  const offersBefore = (await queryRows('exchange_offers', { filters: [['userId', '==', bettorId]] })).length;
   const first = await offer(body, { 'Idempotency-Key': key });
   assert.equal(first.status, 201, JSON.stringify(first.data));
   const second = await offer(body, { 'Idempotency-Key': key });
   assert.equal(second.status, 201, JSON.stringify(second.data));
   assert.deepEqual(second.data, first.data, 'replay returns the original response verbatim');
   assert.equal(await balanceOf('bettor@example.com'), beforeBal - 100, 'escrow debited exactly once');
-  const openAfter = (await queryRows('exchange_offers', { filters: [['userId', '==', bettorId], ['status', '==', 'open']] })).length;
-  assert.equal(openAfter, openBefore + 1, 'exactly one new open offer for the replayed request');
+  // Instant fill: the single offer ends 'matched', not 'open' — count
+  // all offers, not just open ones.
+  const offersAfter = (await queryRows('exchange_offers', { filters: [['userId', '==', bettorId]] })).length;
+  assert.equal(offersAfter, offersBefore + 1, 'exactly one new offer for the replayed request');
   const rows = await logRows([['userId', '==', bettorId], ['idempotencyKey', '==', key]]);
   assert.equal(rows.length, 1, 'exactly one audit row for the key');
   assert.equal(rows[0].result, 'VERIFIED');

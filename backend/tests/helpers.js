@@ -62,14 +62,34 @@ async function seedBase() {
       balance: 1000000, role: 'user', commission_pct: 0, is_bot: true,
     });
   }
+  // House (instant-fill counterparty): the internal account that takes
+  // the opposite side of route-placed offers. Seeded EXACTLY like the
+  // bet-lock boot seed (backend/server/db.js on the bet-lock branch):
+  // id 'user-house', is_bot TRUE (excluded from the agent tree, the
+  // human bettor counts and the rankings, like the market bots),
+  // 10,000,000 float + a 'txn-seed-house' bonus row. The market bots
+  // are the two 'bot-market-*' users; the house is NOT one of them.
+  await setDoc('users', 'user-house', {
+    ...base,
+    id: 'user-house', email: 'house@sahara.local', username: 'house',
+    firstname: 'House', lastname: 'Sahara', country: 'PK',
+    password_hash: hashPassword(crypto.randomBytes(16).toString('hex')),
+    balance: 10000000, role: 'user', commission_pct: 0, is_bot: true,
+  });
+  await setDoc('transactions', 'txn-seed-house', {
+    id: 'txn-seed-house', user_id: 'user-house', type: 'bonus',
+    amount: 10000000, balance_after: 10000000,
+    note: 'House instant-fill float (play credits)', created_at: createdAt,
+    created_date: createdDateFor(createdAt),
+  });
   await setDoc('admin_settings', 'config', { ...SETTING_DEFAULTS });
 }
 
 // Old signature kept for the ported tests: changeBalance(userRow, amount,
 // type, note). The new implementation re-reads the balance inside a
 // Firestore transaction (never trusts the passed row's stale balance).
-async function changeBalance(user, amount, type, note) {
-  return applyBalance(user.id, amount, type, note);
+async function changeBalance(user, amount, type, note, actorEmail) {
+  return applyBalance(user.id, amount, type, note, actorEmail);
 }
 
 // Create a user directly in Firestore (bypasses POST /admin/users —
