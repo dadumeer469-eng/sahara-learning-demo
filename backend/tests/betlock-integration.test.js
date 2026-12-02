@@ -184,8 +184,12 @@ test('integration: fresh snapshot unlocks and the bet lands with receipt identit
   assert.equal(balanceOf('bettor-int@example.com'), 4900, 'escrow taken exactly once');
 });
 
-// --- admin suspend: MW blocked, Fancy NOT blocked (documented gap) --------
-test('integration: admin suspend blocks Match Winner but not Fancy (per-market suspend)', async () => {
+// --- admin suspend: Match Winner AND Fancy blocked (EVENT-WIDE) -----
+// Owner decision 2 Dec 07:16 — suspending Match Winner stops the WHOLE
+// event, Fancy included. The old per-market behaviour (Fancy 201) is
+// gone: the suspend path now locks every market of the event plus the
+// market-level 'Fancy' lock the bet path checks.
+test('integration: admin suspend blocks Match Winner AND Fancy (event-wide suspend)', async () => {
   const susp = await call('POST', `/admin/events/${EV}/markets/Match Winner/suspend`, {}, adminToken);
   assert.equal(susp.status, 200, JSON.stringify(susp.data));
   assert.equal(susp.data.status, 'suspended');
@@ -193,32 +197,80 @@ test('integration: admin suspend blocks Match Winner but not Fancy (per-market s
     (m) => m.type === 'market-lock' && m.market === 'Match Winner' && m.locked === true && m.reason === 'ADMIN_SUSPEND',
     'WS market-lock (admin suspend)');
   assert.ok(lockMsg, 'admin suspend broadcast received');
+  const fancyLockMsg = await waitFor(
+    (m) => m.type === 'market-lock' && m.market === 'Fancy' && m.locked === true && m.reason === 'ADMIN_SUSPEND',
+    'WS market-lock Fancy (admin suspend, event-wide)');
+  assert.ok(fancyLockMsg, 'admin suspend broadcasts the Fancy lock too');
   const locks = await call('GET', '/admin/verify/market-locks', null, adminToken);
   const mw = (locks.data.locks || []).find((l) => l.market === 'Match Winner');
   assert.ok(mw && mw.source === 'admin', 'admin lock visible with source=admin');
+  const fancyLock = (locks.data.locks || []).find((l) => l.market === 'Fancy');
+  assert.ok(fancyLock && fancyLock.source === 'admin' && fancyLock.reason === 'ADMIN_SUSPEND',
+    'admin endpoint shows the event-wide Fancy lock');
   // Match Winner itself is refused (mirror suspend -> 400, pre-existing).
   const mwOffer = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(mwOffer.status, 400, JSON.stringify(mwOffer.data));
-  // DOCUMENTED GAP (owner decision pending): suspending Match Winner
-  // does NOT suspend Fancy — the lock is per-market, and the mirror
-  // carries no Fancy entry. The Fancy bet lands here; if the owner
-  // wants "suspend MW => whole event stops", the suspend path must
-  // lock all markets. This test pins the current behaviour so a
-  // future change is a deliberate decision, not an accident.
+  // Fancy is refused too now — 409 MARKET_LOCKED, no escrow taken.
+  const before = balanceOf('bettor-int@example.com');
   const fancy = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'yes', odds: 157, stake: 100 });
-  assert.equal(fancy.status, 201, JSON.stringify(fancy.data));
+  assert.equal(fancy.status, 409, JSON.stringify(fancy.data));
+  assert.equal(fancy.data.code, 'MARKET_LOCKED');
+  assert.equal(balanceOf('bettor-int@example.com'), before, 'no escrow taken on a locked Fancy market');
 });
 
-// --- admin resume re-opens Match Winner ------------------------------------
-test('integration: admin resume re-opens Match Winner', async () => {
+// --- admin resume re-opens Match Winner AND Fancy ------------------------
+test('integration: admin resume re-opens Match Winner and Fancy', async () => {
   const res = await call('POST', `/admin/events/${EV}/markets/Match Winner/resume`, {}, adminToken);
   assert.equal(res.status, 200, JSON.stringify(res.data));
   assert.equal(res.data.status, 'open');
   await waitFor(
     (m) => m.type === 'market-lock' && m.market === 'Match Winner' && m.locked === false,
     'WS market-unlock (admin resume)');
+  await waitFor(
+    (m) => m.type === 'market-lock' && m.market === 'Fancy' && m.locked === false,
+    'WS market-unlock Fancy (admin resume, event-wide)');
+  const locks = await call('GET', '/admin/verify/market-locks', null, adminToken);
+  assert.equal((locks.data.locks || []).filter((l) => l.matchKey === MATCH_KEY).length, 0,
+    'resume clears every admin lock on the event');
   const r = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
   assert.equal(r.status, 201, JSON.stringify(r.data));
+  const fancy = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'yes', odds: 157, stake: 100 });
+  assert.equal(fancy.status, 201, JSON.stringify(fancy.data));
+});
+
+// --- fancy-only suspend must NOT lock Match Winner -----------------------
+// No admin path can suspend Fancy alone (the mirror carries no Fancy
+// entry — suspending it is a 404), and a feed-driven lock on ONE fancy
+// row locks only that row. Match Winner stays bettable in both cases.
+test('integration: fancy-only lock never locks Match Winner', async () => {
+  // One fancy row ball-running: only that row locks.
+  await postSnapshot(sampleSnapshot({
+    fancy: [
+      { name: '20 Over ADKR', no: { price: 156, amount: '100' }, yes: { price: 157, amount: '100' }, result: null, ballRunning: true },
+      { name: '17 Over ADKR', no: { price: 118, amount: '100' }, yes: { price: 119, amount: '100' }, result: null },
+    ],
+  }));
+  const rowLock = await waitFor(
+    (m) => m.type === 'market-lock' && m.market === '20 Over ADKR' && m.locked === true && m.reason === 'BALL_RUNNING',
+    'WS market-lock (fancy row ball running)');
+  assert.ok(rowLock, 'fancy row lock broadcast received');
+  const mw = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
+  assert.equal(mw.status, 201, JSON.stringify(mw.data));
+  // The ball-running row itself is refused (snapshot flags, not a lock).
+  const before = balanceOf('bettor-int@example.com');
+  const rowBet = await offer({ eventId: EV, market: 'Fancy', selection: '20 Over ADKR', side: 'yes', odds: 157, stake: 100 });
+  assert.equal(rowBet.status, 409, JSON.stringify(rowBet.data));
+  assert.equal(balanceOf('bettor-int@example.com'), before, 'no escrow on the ball-running row');
+  // The other fancy row stays open.
+  const other = await offer({ eventId: EV, market: 'Fancy', selection: '17 Over ADKR', side: 'yes', odds: 119, stake: 100 });
+  assert.equal(other.status, 201, JSON.stringify(other.data));
+  // Admin has no Fancy-only suspend: the mirror carries no Fancy entry.
+  const susp = await call('POST', `/admin/events/${EV}/markets/Fancy/suspend`, {}, adminToken);
+  assert.equal(susp.status, 404, JSON.stringify(susp.data));
+  const mw2 = await offer({ eventId: EV, selection: 'Abu Dhabi Knight Riders', side: 'back', odds: 3.75, stake: 100 });
+  assert.equal(mw2.status, 201, JSON.stringify(mw2.data));
+  // Clean up: fresh snapshot clears the row lock for later tests.
+  await postSnapshot(sampleSnapshot());
 });
 
 // --- source-health endpoint: shape + role gating ---------------------------

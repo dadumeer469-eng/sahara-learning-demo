@@ -378,12 +378,14 @@ function marketLockFor(liveStore, ev, market, snap) {
 //      finding #11 of the audit);
 //   2b. per-market lock (bet-lock engine): a locked market is a 409
 //      MARKET_LOCKED. Checked for BOTH markets — Fancy has no mirror
-//      market entry, so the lock is its only mirror-side gate, and a
-//      Fancy offer on an event whose Match Winner is suspended is
-//      still refused when the Fancy market itself is locked. The lock
-//      is re-checked at every enforcement point (route, createOffer,
-//      runMatching taker + resting), so a lock landing between quote
-//      and submit still refuses the bet.
+//      market entry, so the lock is its only mirror-side gate. Since
+//      the owner decision of 2 Dec 07:16 (event-wide suspend),
+//      suspending Match Winner also sets the 'Fancy' lock (plus every
+//      fancy-row lock) in the admin suspend path, so a Fancy offer on
+//      an event whose Match Winner is admin-suspended is refused
+//      here. The lock is re-checked at every enforcement point
+//      (route, createOffer, runMatching taker + resting), so a lock
+//      landing between quote and submit still refuses the bet.
 //   3. snapshot market flags clear (suspended / ballRunning /
 //      marketClosed — rain/dimmed overlay on the reference site);
 //   4. a FRESH snapshot exists and the selection/row exists with a

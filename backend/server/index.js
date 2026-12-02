@@ -1154,13 +1154,48 @@ const marketToggle = (toStatus) => async (req, res, params) => {
     const row = liveStore.findRowForEvent(ev.home, ev.away);
     const matchKey = row ? row.match_key : verifyService.matchKeyFor(ev.home, ev.away);
     if (toStatus === 'suspended') {
-      const r = liveStore.setMarketLock(matchKey, params.marketName,
-        { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
-      if (r.changed && r.lock) {
-        emitLockTransition({
-          matchKey, eventId: ev.id, market: params.marketName,
-          locked: true, reason: 'ADMIN_SUSPEND', source: 'admin', at: r.lock.lockedAt,
-        });
+      if (params.marketName === 'Match Winner') {
+        // EVENT-WIDE suspend (owner 2 Dec 07:16): suspending Match
+        // Winner stops the WHOLE event — Fancy included. The mirror
+        // carries no Fancy entry, so a per-market flag alone could
+        // never block Fancy offers (the old gap, pinned by an
+        // integration test). Lock every known market of the event
+        // (lockAllMarkets: MW + every fancy row the snapshot names)
+        // AND the market-level 'Fancy' lock the bet path checks in
+        // verifyOffer / restingPriceIsFresh (marketLockFor 'Fancy').
+        // A later snapshot may name rows the suspend never saw — the
+        // 'Fancy' lock still blocks those bets (the per-row locks are
+        // for admin-endpoint visibility, not enforcement).
+        const transitions = liveStore.lockAllMarkets(matchKey,
+          { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
+        const fancy = liveStore.setMarketLock(matchKey, 'Fancy',
+          { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
+        if (fancy.changed && fancy.lock) {
+          transitions.push({
+            matchKey, eventId: ev.id, market: 'Fancy',
+            locked: true, reason: 'ADMIN_SUSPEND', source: 'admin',
+            at: fancy.lock.lockedAt,
+          });
+        }
+        for (const t of transitions) emitLockTransition(t);
+      } else {
+        const r = liveStore.setMarketLock(matchKey, params.marketName,
+          { reason: 'ADMIN_SUSPEND', source: 'admin', eventId: ev.id });
+        if (r.changed && r.lock) {
+          emitLockTransition({
+            matchKey, eventId: ev.id, market: params.marketName,
+            locked: true, reason: 'ADMIN_SUSPEND', source: 'admin', at: r.lock.lockedAt,
+          });
+        }
+      }
+    } else if (params.marketName === 'Match Winner') {
+      // Event-wide resume: clear EVERY admin lock on the event (MW +
+      // 'Fancy' + every fancy row the suspend set), including rows the
+      // snapshot no longer names. Source-loss locks survive (same-
+      // source clear rule) — a row whose feed is still down stays
+      // locked until its own fresh snapshot re-opens it.
+      for (const t of liveStore.clearLocksForMatch(matchKey, { source: 'admin' })) {
+        emitLockTransition(t);
       }
     } else {
       const r = liveStore.clearMarketLock(matchKey, params.marketName, { source: 'admin' });

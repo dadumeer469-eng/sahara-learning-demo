@@ -532,6 +532,37 @@ function createLiveStore() {
       return transitions;
     },
 
+    // Clear every lock for one match whose source matches (admin
+    // resume of an EVENT-WIDE suspend, owner 2 Dec 07:16: suspending
+    // Match Winner locks the whole event, so resuming it must clear
+    // the Fancy lock and every fancy-row lock the suspend set — not
+    // just 'Match Winner'. Locks the current snapshot no longer names
+    // (a fancy row the scraper dropped while suspended) are cleared
+    // too — the loop walks the lock map, not the snapshot. A
+    // non-matching source is never cleared (an admin resume never
+    // lifts a source-loss lock). Returns the transitions that actually
+    // changed, each { matchKey, eventId, market, locked: false,
+    // reason, source, at } (the caller broadcasts them + writes the
+    // DB history row).
+    clearLocksForMatch(matchKey, opts = {}) {
+      const key = String(matchKey || '').trim().toLowerCase();
+      if (!key) return [];
+      const transitions = [];
+      for (const lock of [...locks.values()]) {
+        if (lock.matchKey !== key) continue;
+        if (opts.source && lock.source !== opts.source) continue;
+        const r = this.clearMarketLock(key, lock.market, opts);
+        if (r.changed && r.lock) {
+          transitions.push({
+            matchKey: key, eventId: r.lock.eventId, market: lock.market,
+            locked: false, reason: r.lock.reason,
+            source: opts.source || r.lock.source, at: new Date().toISOString(),
+          });
+        }
+      }
+      return transitions;
+    },
+
     // Per-match market status for admin / WS use: one entry per match
     // that has a snapshot OR a lock, with every market's lock state.
     // { matchKey, eventId, markets: [{ market, locked, reason,

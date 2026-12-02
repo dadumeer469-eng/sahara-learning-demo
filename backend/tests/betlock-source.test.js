@@ -168,6 +168,28 @@ test('lock API: source-loss set never overwrites an admin lock', () => {
   assert.equal(store.getMarketLock('m-vs-n', 'Match Winner').reason, 'ADMIN_SUSPEND_MANUAL');
 });
 
+test('lock API: clearLocksForMatch clears only the requested source for that match', () => {
+  const store = createLiveStore();
+  store.setMarketLock('a-vs-b', 'Match Winner', { reason: 'ADMIN_SUSPEND', source: 'admin' });
+  store.setMarketLock('a-vs-b', 'Fancy', { reason: 'ADMIN_SUSPEND', source: 'admin' });
+  store.setMarketLock('a-vs-b', '20 Over Runs', { reason: 'ADMIN_SUSPEND', source: 'admin' });
+  store.setMarketLock('a-vs-b', '10 Over Runs', { reason: 'BALL_RUNNING', source: 'source-loss' });
+  store.setMarketLock('c-vs-d', 'Match Winner', { reason: 'ADMIN_SUSPEND', source: 'admin' });
+  const transitions = store.clearLocksForMatch('a-vs-b', { source: 'admin' });
+  assert.equal(transitions.length, 3, 'only the three admin locks on a-vs-b clear');
+  assert.ok(transitions.every((t) => t.locked === false && t.source === 'admin'));
+  assert.deepEqual(transitions.map((t) => t.market).sort(),
+    ['20 Over Runs', 'Fancy', 'Match Winner']);
+  assert.equal(store.isMarketLocked('a-vs-b', 'Match Winner'), false);
+  assert.equal(store.isMarketLocked('a-vs-b', 'Fancy'), false);
+  assert.equal(store.isMarketLocked('a-vs-b', '20 Over Runs'), false);
+  assert.equal(store.isMarketLocked('a-vs-b', '10 Over Runs'), true,
+    'source-loss lock on the same match survives an admin clear');
+  assert.equal(store.isMarketLocked('c-vs-d', 'Match Winner'), true,
+    'admin lock on another match survives');
+  assert.equal(store.clearLocksForMatch('no-such-match', { source: 'admin' }).length, 0);
+});
+
 test('lock API: history capped at 200 entries', () => {
   const store = createLiveStore();
   for (let i = 0; i < 210; i += 1) {
@@ -440,12 +462,27 @@ test('HTTP: admin market suspend/resume flips the lock flag, stays audit-logged,
   assert.ok(adminLock, 'admin suspend sets the lock flag');
   assert.equal(adminLock.reason, 'ADMIN_SUSPEND');
   assert.equal(adminLock.source, 'admin');
+  // EVENT-WIDE suspend (owner 2 Dec 07:16): the suspend also locks
+  // Fancy and every fancy row the snapshot names — the whole event.
+  const eventLocks = locksFor(locks, 'toggle-home-vs-toggle-away');
+  const fancyLock = eventLocks.find((l) => l.market === 'Fancy');
+  assert.ok(fancyLock, 'admin suspend sets the event-wide Fancy lock');
+  assert.equal(fancyLock.reason, 'ADMIN_SUSPEND');
+  assert.equal(fancyLock.source, 'admin');
+  for (const row of ['20 Over Runs', '10 Over Runs']) {
+    const rowLock = eventLocks.find((l) => l.market === row);
+    assert.ok(rowLock, `admin suspend locks fancy row ${row}`);
+    assert.equal(rowLock.reason, 'ADMIN_SUSPEND');
+    assert.equal(rowLock.source, 'admin');
+  }
 
   // A fresh verified snapshot must NOT lift the admin lock.
   assert.equal((await postSnap(snap('toggle-home-vs-toggle-away', 'Toggle Home', 'Toggle Away'))).status, 200);
   locks = await getLocks();
   assert.ok(locksFor(locks, 'toggle-home-vs-toggle-away')
     .find((l) => l.market === 'Match Winner'), 'admin lock survives a fresh push');
+  assert.ok(locksFor(locks, 'toggle-home-vs-toggle-away')
+    .find((l) => l.market === 'Fancy'), 'event-wide Fancy lock survives a fresh push');
 
   const audit = db.prepare("SELECT COUNT(*) c FROM admin_audit_log WHERE action = 'market.suspend' AND detail LIKE '%cbz-990777%'").get().c;
   assert.ok(audit >= 1, 'suspend audit-logged');
