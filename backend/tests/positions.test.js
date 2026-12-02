@@ -17,6 +17,12 @@ const { server, liveStore } = require('../server/index');
 const { db } = require('../server/db');
 const { settleEvent, settleEventVoid, settleLineBets } = require('../server/settle');
 const { ingestPayload } = require('../server/realdata');
+const { createOffer } = require('../server/exchange');
+// Direct (non-route) offers bypass instant fill — the bot path — so a
+// test that needs an offer to REST in the book posts it directly here.
+// Route posts are house-filled at once (owner 2 Dec 2026).
+const userRow = (email) => db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+const directOffer = (email, body) => createOffer(db, liveStore, changeBalance, userRow(email), body, {});
 
 function changeBalance(user, amount, type, note) {
   const balanceAfter = user.balance + amount;
@@ -131,9 +137,11 @@ after(() => server.close());
 
 test('unmatched back offer: all ifWins zero, escrow reported separately', async () => {
   const ev = await openEvent('T20', 'Real Alpha', 'Real Beta');
-  const r = await offer(tokens.a,
+  // Direct offer so it rests unmatched (a route post would be
+  // house-filled at once and have no unmatched escrow).
+  const r = directOffer('a@example.com',
     { eventId: ev.id, selection: 'Real Alpha', side: 'back', odds: 2.0, stake: 500 });
-  assert.equal(r.status, 201);
+  assert.equal(r.offer.status, 'open');
   const pos = await positions(tokens.a, ev.id);
   assert.equal(pos.status, 200);
   assert.equal(pos.data.userId, userIdOf('a@example.com'));
@@ -174,11 +182,12 @@ test('matched back+lay at the same price mirrors P/L exactly', async () => {
 
 test('matched at improved odds uses the PAIR odds, not the taker odds', async () => {
   const ev = await openEvent('T20', 'Real Alpha', 'Real Beta', [1.8, 2.0, 2.0, 2.0]);
-  // A backs at 1.8 (resting); B lays at 2.0 and is matched at 1.8:
+  // A backs at 1.8 (resting, direct — a route post would be
+  // house-filled at once); B lays at 2.0 and is matched at 1.8:
   // pair odds 1.8, liability round(300 * 0.8) = 240 on a 300 stake.
-  const back = await offer(tokens.a,
+  const back = directOffer('a@example.com',
     { eventId: ev.id, selection: 'Real Alpha', side: 'back', odds: 1.8, stake: 300 });
-  assert.equal(back.status, 201);
+  assert.equal(back.offer.status, 'open');
   const lay = await offer(tokens.b,
     { eventId: ev.id, selection: 'Real Alpha', side: 'lay', odds: 2.0, stake: 300 });
   assert.equal(lay.status, 201);

@@ -30,7 +30,10 @@ test('turso: seed-on-fresh-DB creates admin, bots, settings, migrations', () => 
   assert.equal(admin.commission_pct, 50);
   assert.ok(verifyPassword('admin1234', admin.password_hash), 'admin password verifies');
   const bots = db.prepare("SELECT * FROM users WHERE is_bot = 1").all();
-  assert.equal(bots.length, 2, 'two liquidity bots seeded');
+  // Two liquidity bots + the house instant-fill account (also is_bot).
+  assert.equal(bots.filter((b) => b.email.startsWith('bot-market-')).length, 2, 'two liquidity bots seeded');
+  assert.equal(bots.length, 3, 'two liquidity bots + house');
+  assert.ok(db.prepare("SELECT * FROM users WHERE email = 'house@sahara.local'").get(), 'house seeded');
   for (const demo of ['demo@sahara.local', 'agent@sahara.local', 'player@sahara.local']) {
     assert.equal(db.prepare('SELECT id FROM users WHERE email = ?').get(demo), undefined, `${demo} must not exist`);
   }
@@ -105,7 +108,7 @@ test('turso: export -> import -> verify round-trip, nothing lost', () => {
   const dump = JSON.parse(fs.readFileSync(dumpFile, 'utf8'));
   assert.ok(dump.tables.users.count >= 4, 'users exported');
   assert.equal(dump.tables.bets.count, 2, 'both bets exported');
-  assert.equal(dump.tables.transactions.count, 5, 'all transactions exported (2 bot seeds + 3 spot)');
+  assert.equal(dump.tables.transactions.count, 6, 'all transactions exported (2 bot seeds + house seed + 3 spot)');
   assert.equal(dump.tables.exchange_pairs.count, 1, 'exchange pair exported');
   assert.equal(dump.tables.commission_entries.count, 1, 'commission entry exported');
 

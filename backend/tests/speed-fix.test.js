@@ -78,8 +78,8 @@ test('adminReports: bulk-loaded bundle returns exactly the same reports', () => 
   assert.equal(data.bets.length, 1);
   assert.equal(data.offers.length, 1);
   assert.equal(data.pairs.length, 1);
-  // 3 seeded (admin + 2 bots) + 4 seeded here.
-  assert.equal(data.users.size, 7);
+  // 4 seeded (admin + 2 bots + house) + 4 seeded here.
+  assert.equal(data.users.size, 8);
   for (const id of ['u-p1', 'u-p2', 'u-bot1', 'u-bot2']) assert.ok(data.users.has(id));
   assert.deepEqual(
     adminReports.matchSummaries(db, liveStore, null, data),

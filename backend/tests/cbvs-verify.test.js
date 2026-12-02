@@ -277,15 +277,17 @@ test('CBVS case 9: same Idempotency-Key + same body -> replay, single escrow, on
   const key = 'cbvs-replay-1';
   const body = { eventId: EV, selection: 'MI Emirates', side: 'back', odds: 1.35, stake: 100 };
   const beforeBal = balanceOf('bettor@example.com');
-  const openBefore = db.prepare("SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ? AND status = 'open'").get(bettorId).c;
+  const offersBefore = db.prepare('SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ?').get(bettorId).c;
   const first = await offer(body, { 'Idempotency-Key': key });
   assert.equal(first.status, 201, JSON.stringify(first.data));
   const second = await offer(body, { 'Idempotency-Key': key });
   assert.equal(second.status, 201, JSON.stringify(second.data));
   assert.deepEqual(second.data, first.data, 'replay returns the original response verbatim');
   assert.equal(balanceOf('bettor@example.com'), beforeBal - 100, 'escrow debited exactly once');
-  const openAfter = db.prepare("SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ? AND status = 'open'").get(bettorId).c;
-  assert.equal(openAfter, openBefore + 1, 'exactly one new open offer for the replayed request');
+  // Instant fill: the single offer ends 'matched', not 'open' — count
+  // all offers, not just open ones.
+  const offersAfter = db.prepare('SELECT COUNT(*) c FROM exchange_offers WHERE user_id = ?').get(bettorId).c;
+  assert.equal(offersAfter, offersBefore + 1, 'exactly one new offer for the replayed request');
   const rows = logRows('WHERE user_id = ? AND idempotency_key = ?', bettorId, key);
   assert.equal(rows.length, 1, 'exactly one audit row for the key');
   assert.equal(rows[0].result, 'VERIFIED');
